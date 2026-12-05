@@ -1,0 +1,965 @@
+//! Persistent manifest IDs bind each function to one physical Zigbee endpoint.
+use anyhow::{Result, ensure};
+use matter_frontend::Kind;
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
+use zigbee_devices::{Endpoint, tuya::Button};
+use zigbee_zcl::{Direction, Frame, foundation::Payload};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Source {
+    #[serde(default)]
+    pub tuya: Option<crate::tuya::Binding>,
+    #[serde(default)]
+    pub battery: Option<crate::battery::Installation>,
+    pub ieee: String,
+    pub endpoint: u8,
+    pub matter_endpoint: u16,
+    pub kind: Kind,
+    #[serde(default)]
+    pub phase: crate::meter::Phase,
+    #[serde(default)]
+    pub interview: Option<String>,
+    #[serde(default)]
+    pub identify: Option<matter_frontend::Presentation>,
+}
+pub struct Routes {
+    pub tuya: crate::tuya::Routes,
+    pub lighting: BTreeMap<u16, (u64, u8)>,
+    pub thermostats: BTreeMap<u16, ((u64, u8), matter_frontend::ThermostatCapabilities)>,
+    pub fans: BTreeMap<u16, ((u64, u8), matter_frontend::FanSequence)>,
+    pub meters: BTreeMap<(u16, u32, u32), crate::meter::Probe>,
+    pub features: matter_frontend::EndpointFeatures,
+    pub identify_peers: BTreeMap<u16, (u64, u8)>,
+    pub covers: BTreeMap<u16, crate::covers::CoverPeer>,
+    pub level_quirks: BTreeMap<u16, zigbee_devices::lighting::LightingQuirk>,
+    pub power: BTreeMap<u16, (u64, u8)>,
+    buttons: BTreeMap<(u64, u8), (u16, Button)>,
+    pub kinds: BTreeMap<u16, Kind>,
+    routes: BTreeMap<(u64, u8, u16), u16>,
+    wanted: BTreeSet<(u8, u16)>,
+}
+impl Routes {
+    pub fn new(sources: &[Source], dir: &std::path::Path) -> Result<Self> {
+        let mut tuya = crate::tuya::Routes::default();
+        let mut lighting = BTreeMap::new();
+        let mut thermostats = BTreeMap::new();
+        let mut fans = BTreeMap::new();
+        let mut features = matter_frontend::EndpointFeatures::default();
+        let mut measurement_peers = BTreeMap::new();
+        let mut electrical_peers = BTreeMap::new();
+        let mut electrical_ids = BTreeMap::new();
+        let mut air_peers = BTreeMap::new();
+        let mut air_ids = BTreeMap::new();
+        let mut identify_peers = BTreeMap::new();
+        let mut covers = BTreeMap::new();
+        let mut level_quirks = BTreeMap::new();
+        let mut meters = BTreeMap::new();
+        let mut power = BTreeMap::new();
+        let mut buttons = BTreeMap::new();
+        let mut kinds = BTreeMap::new();
+        let mut routes = BTreeMap::new();
+        let mut wanted = BTreeSet::new();
+        for s in sources {
+            let ieee = u64::from_str_radix(&s.ieee, 16)?;
+            ensure!(
+                ieee != 0
+                    && ieee != u64::MAX
+                    && (1..=240).contains(&s.endpoint)
+                    && (2..=0xfffe).contains(&s.matter_endpoint),
+                "invalid source or endpoint"
+            );
+            ensure!(
+                !matches!(
+                    s.kind,
+                    Kind::SoilMoisture(_)
+                        | Kind::DeviceConfiguration(_)
+                        | Kind::ModeSelect
+                        | Kind::AcVoltage(_)
+                ) || s.tuya.is_some(),
+                "function requires reviewed Tuya evidence"
+            );
+            ensure!(
+                s.phase == crate::meter::Phase::A || s.kind.meter().is_some() && s.tuya.is_none(),
+                "phase selection requires a standard meter"
+            );
+            let cluster = if s.tuya.is_some()
+                || s.battery.is_some()
+                || s.identify.is_some()
+                || matches!(
+                    s.kind,
+                    Kind::HeatThermostat(_)
+                        | Kind::Thermostat(_)
+                        | Kind::Fan(_)
+                        | Kind::AcActivePower(_)
+                        | Kind::ElectricalMeasurement(_)
+                        | Kind::CumulativeImportedEnergy(_)
+                        | Kind::CumulativeExportedEnergy(_)
+                        | Kind::Air(_)
+                        | Kind::Button
+                        | Kind::PositionAwareCover(_)
+                        | Kind::ColorTemperatureLight(_)
+                        | Kind::ExtendedColorLight(_)
+                        | Kind::DimmableOutlet
+                        | Kind::DimmableLight
+                        | Kind::OnOffLight
+                        | Kind::Outlet
+                        | Kind::Contact
+                        | Kind::WaterLeak
+                        | Kind::Occupancy(_)
+                ) {
+                let name = s
+                    .interview
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("function requires interview evidence"))?;
+                ensure!(
+                    std::path::Path::new(name).file_name() == Some(name.as_ref()),
+                    "invalid interview filename"
+                );
+                let report =
+                    ember_coordinator::interview_log::InterviewReport::open(&dir.join(name))?;
+                use ember_coordinator::interview_log::Observation;
+                ensure!(report.finished && report.entries.iter().any(|entry|matches!(&entry.observation, Observation::Target{ieee:target,..} if u64::from_str_radix(target,16).ok()==Some(ieee))),"interview belongs to another device");
+                let descriptor = ember_coordinator::catalogue_evidence::evidence(&report)?;
+                let observed = descriptor
+                    .endpoints
+                    .iter()
+                    .find(|e| e.id == s.endpoint)
+                    .ok_or_else(|| anyhow::anyhow!("missing interviewed endpoint"))?;
+                let servers: Vec<_> = observed.servers.iter().flatten().copied().collect();
+                let clients: Vec<_> = observed.clients.iter().flatten().copied().collect();
+                let ep = Endpoint {
+                    id: s.endpoint,
+                    profile: observed.profile.unwrap_or_default(),
+                    servers: &servers,
+                    clients: &clients,
+                };
+                if s.battery.is_some() {
+                    let battery = crate::battery::classify(&report, &ep)?.ok_or_else(|| {
+                        anyhow::anyhow!("interview did not establish primary battery profile")
+                    })?;
+                    ensure!(
+                        features
+                            .batteries
+                            .insert(s.matter_endpoint, battery)
+                            .is_none_or(|old| old == battery),
+                        "conflicting battery profile"
+                    );
+                    ensure!(
+                        routes
+                            .insert((ieee, s.endpoint, 1), s.matter_endpoint)
+                            .is_none_or(|old| old == s.matter_endpoint),
+                        "conflicting battery endpoint"
+                    );
+                    wanted.insert((s.endpoint, 1));
+                }
+                if let Some(method) = s.identify {
+                    ensure!(
+                        matches!(ep.profile, 0x0104 | 0xc05e) && servers.contains(&3),
+                        "missing interviewed Identify server"
+                    );
+                    ensure!(
+                        routes
+                            .insert((ieee, s.endpoint, 3), s.matter_endpoint)
+                            .is_none_or(|old| old == s.matter_endpoint),
+                        "duplicate physical Identify server"
+                    );
+                    ensure!(
+                        features
+                            .identification
+                            .insert(s.matter_endpoint, method)
+                            .is_none_or(|old| old == method),
+                        "conflicting Identify methods"
+                    );
+                    identify_peers.insert(s.matter_endpoint, (ieee, s.endpoint));
+                    if report.entries.iter().any(|entry| {
+                        matches!(&entry.observation,
+                        Observation::CommandsReceived {endpoint,cluster:3,commands}
+                        if *endpoint==s.endpoint && commands.contains(&0x40))
+                    }) {
+                        features.identification_effects.insert(s.matter_endpoint);
+                    }
+                    wanted.insert((s.endpoint, 3));
+                }
+                let maker = descriptor.manufacturer.as_deref().unwrap_or_default();
+                let model = descriptor.model.as_deref().unwrap_or_default();
+                let device_type = observed
+                    .device
+                    .ok_or_else(|| anyhow::anyhow!("missing endpoint device type"))?;
+                if let Some(binding) = &s.tuya {
+                    ensure!(
+                        s.identify.is_none() && s.battery.is_none(),
+                        "Tuya auxiliary features need separate reviewed evidence"
+                    );
+                    let projection = crate::tuya::Projection::new(
+                        (ieee, s.endpoint),
+                        &ep,
+                        maker,
+                        model,
+                        binding,
+                        s.kind,
+                    )?;
+                    if projection.cover.is_some() {
+                        features.cover_mode_masks.insert(s.matter_endpoint, 1);
+                    }
+                    if let Some(battery) =
+                        crate::tuya_sensors::battery(projection.device, &projection.property)
+                    {
+                        features.batteries.insert(s.matter_endpoint, battery);
+                    }
+                    if let Kind::AcVoltage(a) = s.kind {
+                        features.voltages.insert(s.matter_endpoint, a);
+                    }
+                    if let Some(radar) = projection.radar {
+                        features.radar.insert(s.matter_endpoint, radar);
+                    }
+                    if let Some(definition) = projection.mode_definition() {
+                        features.modes.insert(s.matter_endpoint, definition);
+                    }
+                    tuya.insert(s.matter_endpoint, projection)?;
+                    if let Some((path, a)) = s.kind.meter() {
+                        features
+                            .meters
+                            .entry(s.matter_endpoint)
+                            .or_default()
+                            .insert(path, a);
+                    }
+                } else {
+                    match s.kind {
+                        Kind::HeatThermostat(limits) => {
+                            ensure!(
+                                s.identify.is_some(),
+                                "thermostat requires an evidenced Identify server"
+                            );
+                            ensure!(
+                                crate::thermostat::classify(&report, &ep) == Some(limits),
+                                "missing standard heat-only thermostat evidence"
+                            );
+                            thermostats
+                                .insert(s.matter_endpoint, ((ieee, s.endpoint), limits.into()));
+                        }
+                        Kind::Thermostat(cap) => {
+                            ensure!(s.identify.is_some(), "thermostat requires Identify");
+                            ensure!(
+                                crate::thermostat::classify_extended(&report, &ep) == Some(cap),
+                                "missing thermostat capability evidence"
+                            );
+                            thermostats.insert(s.matter_endpoint, ((ieee, s.endpoint), cap));
+                        }
+                        Kind::Fan(sequence) => {
+                            ensure!(
+                                s.identify.is_some(),
+                                "fan device requires an evidenced Identify server"
+                            );
+                            ensure!(
+                                crate::fan::classify(&report, &ep) == Some(sequence),
+                                "missing manual fan mode evidence"
+                            );
+                            fans.insert(s.matter_endpoint, ((ieee, s.endpoint), sequence));
+                        }
+                        Kind::AcActivePower(_)
+                        | Kind::ElectricalMeasurement(_)
+                        | Kind::CumulativeImportedEnergy(_)
+                        | Kind::CumulativeExportedEnergy(_) => {
+                            let probe =
+                            crate::meter::Probe::new(s.kind, ieee, &ep,s.phase).ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "meter needs an interviewed server and valid calibrated range"
+                                )
+                            })?;
+                            ensure!(
+                                meters
+                                    .insert(
+                                        (s.matter_endpoint, probe.output.0, probe.output.1),
+                                        probe
+                                    )
+                                    .is_none(),
+                                "duplicate meter function"
+                            );
+                            features
+                                .meters
+                                .entry(s.matter_endpoint)
+                                .or_default()
+                                .insert(probe.output, probe.limits);
+                        }
+                        Kind::Air(substance) => ensure!(
+                            crate::air::supported(substance, &ep, maker, model),
+                            "interview did not establish the air measurement or its wire unit"
+                        ),
+                        Kind::Contact | Kind::WaterLeak | Kind::Occupancy(_) => {
+                            ensure!(
+                                s.phase == crate::meter::Phase::A
+                                    || s.kind.meter().is_some() && s.tuya.is_none(),
+                                "phase selection requires a standard meter"
+                            );
+                            let cluster = if matches!(s.kind, Kind::Occupancy(_)) {
+                                0x0406
+                            } else {
+                                zigbee_devices::ias::CLUSTER
+                            };
+                            ensure!(
+                                crate::detectors::classify(&report, &ep, cluster)? == Some(s.kind),
+                                "interview did not establish the selected detector type"
+                            );
+                        }
+                        Kind::PositionAwareCover(kind) => {
+                            ensure!(
+                                crate::covers::classify(&report, &ep) == Some(kind),
+                                "missing position-aware lift or shade motion evidence"
+                            );
+                            covers.insert(
+                                s.matter_endpoint,
+                                crate::covers::CoverPeer {
+                                    device: (ieee, s.endpoint),
+                                    kind,
+                                },
+                            );
+                            ensure!(
+                                routes
+                                    .insert((ieee, s.endpoint, 0x0100), s.matter_endpoint)
+                                    .is_none(),
+                                "duplicate shade motion function"
+                            );
+                            wanted.insert((s.endpoint, 0x0100));
+                        }
+                        Kind::Button => {
+                            let btn = Button::resolve(maker, model, &ep).ok_or_else(|| {
+                                anyhow::anyhow!("button fingerprint does not match")
+                            })?;
+                            buttons.insert((ieee, s.endpoint), (s.matter_endpoint, btn));
+                        }
+                        Kind::OnOffLight
+                        | Kind::ColorTemperatureLight(_)
+                        | Kind::ExtendedColorLight(_)
+                        | Kind::DimmableLight => {
+                            ensure!(
+                                zigbee_devices::StandardLights::builtin()?
+                                    .matches(&ep, device_type)
+                                    && Button::resolve(maker, model, &ep).is_none(),
+                                "not an interviewed light"
+                            );
+                            if let Some(limits) = s.kind.color() {
+                                ensure!(
+                                    crate::color::classify_features(&report, &ep)
+                                        .is_some_and(|physical| colour_subset(limits, physical)),
+                                    "selected colour capabilities or physical startup setting were not established by interview"
+                                );
+                                ensure!(
+                                    routes
+                                        .insert((ieee, s.endpoint, 0x300), s.matter_endpoint)
+                                        .is_none(),
+                                    "duplicate colour function"
+                                );
+                                wanted.insert((s.endpoint, 0x300));
+                            }
+                            if s.kind.dimmable() {
+                                ensure!(
+                                    servers.contains(&8) && servers.contains(&6),
+                                    "dimmable light needs On/Off and Level Control servers"
+                                );
+                                ensure!(
+                                    routes
+                                        .insert((ieee, s.endpoint, 8), s.matter_endpoint)
+                                        .is_none(),
+                                    "duplicate light level function"
+                                );
+                                wanted.insert((s.endpoint, 8));
+                                if let Some(quirk) =
+                                    zigbee_devices::lighting::LightingQuirk::resolve(
+                                        maker,
+                                        model,
+                                        &ep,
+                                        device_type,
+                                    )
+                                {
+                                    level_quirks.insert(s.matter_endpoint, quirk);
+                                }
+                            }
+                            if crate::lighting::classify(&report, &ep) {
+                                lighting.insert(s.matter_endpoint, (ieee, s.endpoint));
+                                features.lighting.insert(s.matter_endpoint);
+                            }
+                            power.insert(s.matter_endpoint, (ieee, s.endpoint));
+                        }
+                        Kind::Outlet | Kind::DimmableOutlet => {
+                            ensure!(
+                                zigbee_devices::outlet::Outlets::builtin()?
+                                    .resolve(maker, model, &ep, device_type)
+                                    .or_else(|| zigbee_devices::outlet::Outlet::standard(
+                                        &ep,
+                                        device_type
+                                    ))
+                                    .is_some()
+                                    || s.kind == Kind::DimmableOutlet
+                                        && crate::dimming::is_outlet(&ep, device_type),
+                                "not an interviewed outlet"
+                            );
+                            if s.kind == Kind::DimmableOutlet {
+                                ensure!(
+                                    servers.contains(&8),
+                                    "dimmable outlet requires Level Control"
+                                );
+                                ensure!(
+                                    routes
+                                        .insert((ieee, s.endpoint, 8), s.matter_endpoint)
+                                        .is_none(),
+                                    "duplicate outlet level function"
+                                );
+                                wanted.insert((s.endpoint, 8));
+                            }
+                            // Matter plug-in units use the same Lighting feature
+                            // as lights. The physical endpoint owns the timers,
+                            // global scene and power-on settings in either case.
+                            if crate::lighting::classify(&report, &ep) {
+                                lighting.insert(s.matter_endpoint, (ieee, s.endpoint));
+                                features.lighting.insert(s.matter_endpoint);
+                            }
+                            power.insert(s.matter_endpoint, (ieee, s.endpoint));
+                        }
+                        _ => ensure!(
+                            servers.contains(&u16::try_from(s.kind.cluster())?),
+                            "missing interviewed measurement server"
+                        ),
+                    }
+                }
+                if s.tuya.is_some() {
+                    0xef00
+                } else {
+                    match s.kind {
+                        Kind::AcActivePower(_) | Kind::ElectricalMeasurement(_) => {
+                            zigbee_devices::metering::ELECTRICAL_MEASUREMENT
+                        }
+                        Kind::CumulativeImportedEnergy(_) | Kind::CumulativeExportedEnergy(_) => {
+                            zigbee_devices::metering::METERING
+                        }
+                        Kind::Air(substance) => substance.cluster() as u16,
+                        Kind::Contact | Kind::WaterLeak => zigbee_devices::ias::CLUSTER,
+                        Kind::Occupancy(_) => 0x0406,
+                        Kind::PositionAwareCover(_) => 0x0102,
+                        Kind::Button
+                        | Kind::OnOffLight
+                        | Kind::ColorTemperatureLight(_)
+                        | Kind::ExtendedColorLight(_)
+                        | Kind::DimmableOutlet
+                        | Kind::DimmableLight
+                        | Kind::Outlet => 6,
+                        _ => u16::try_from(s.kind.cluster())?,
+                    }
+                }
+            } else {
+                u16::try_from(s.kind.cluster())?
+            };
+            if Kind::measurement(s.kind.cluster()) == Some(s.kind) {
+                ensure!(
+                    measurement_peers
+                        .insert(s.matter_endpoint, (ieee, s.endpoint))
+                        .is_none_or(|peer| peer == (ieee, s.endpoint)),
+                    "cannot combine measurements from different physical endpoints"
+                );
+                let primary = kinds.entry(s.matter_endpoint).or_insert(s.kind);
+                ensure!(
+                    Kind::measurement(primary.cluster()) == Some(*primary),
+                    "incompatible environmental endpoint functions"
+                );
+                // Manifest ordering must not change the primary device type.
+                if s.kind.cluster() < primary.cluster() {
+                    *primary = s.kind;
+                }
+                features
+                    .measurements
+                    .entry(s.matter_endpoint)
+                    .or_default()
+                    .insert(s.kind.cluster());
+            } else if let Kind::Air(substance) = s.kind {
+                let peer = (ieee, s.endpoint);
+                ensure!(
+                    air_peers
+                        .insert(peer, s.matter_endpoint)
+                        .is_none_or(|old| old == s.matter_endpoint),
+                    "air measurements on one physical endpoint must share a Matter endpoint"
+                );
+                ensure!(
+                    air_ids
+                        .insert(s.matter_endpoint, peer)
+                        .is_none_or(|old| old == peer),
+                    "one air endpoint cannot combine different physical sensors"
+                );
+                ensure!(
+                    matches!(
+                        kinds.entry(s.matter_endpoint).or_insert(s.kind),
+                        Kind::Air(_)
+                    ),
+                    "incompatible Matter endpoint functions"
+                );
+                features
+                    .concentrations
+                    .entry(s.matter_endpoint)
+                    .or_default()
+                    .push(substance);
+            } else if s.kind.electrical() {
+                let peer = (ieee, s.endpoint, s.phase);
+                if s.tuya.is_none() {
+                    ensure!(
+                        electrical_peers
+                            .insert(peer, s.matter_endpoint)
+                            .is_none_or(|old| old == s.matter_endpoint),
+                        "meter and outlet on the same physical endpoint must share a Matter endpoint"
+                    );
+                }
+                ensure!(
+                    electrical_ids
+                        .insert(s.matter_endpoint, peer)
+                        .is_none_or(|old| old == peer),
+                    "cannot combine meters from different physical endpoints"
+                );
+                let primary = kinds.entry(s.matter_endpoint).or_insert(s.kind);
+                ensure!(
+                    primary.electrical(),
+                    "incompatible electrical endpoint functions"
+                );
+                if matches!(s.kind, Kind::Outlet | Kind::DimmableOutlet)
+                    || (matches!(primary, Kind::CumulativeImportedEnergy(_))
+                        && matches!(s.kind, Kind::AcActivePower(_)))
+                {
+                    *primary = s.kind;
+                }
+            } else {
+                ensure!(
+                    kinds.insert(s.matter_endpoint, s.kind).is_none(),
+                    "duplicate Matter endpoint"
+                );
+            }
+            if s.tuya.is_none() {
+                ensure!(
+                    routes
+                        .insert((ieee, s.endpoint, cluster), s.matter_endpoint)
+                        .is_none_or(|_| s.kind.meter().is_some()),
+                    "duplicate physical function"
+                );
+            }
+            wanted.insert((s.endpoint, cluster));
+        }
+        ensure!(!kinds.is_empty(), "empty source list");
+        ensure!(
+            tuya.0
+                .keys()
+                .all(|id| !routes.values().any(|other| other == id)),
+            "cannot mix standard and Tuya observations on one Matter endpoint"
+        );
+        Ok(Self {
+            tuya,
+            lighting,
+            thermostats,
+            fans,
+            meters,
+            features,
+            identify_peers,
+            kinds,
+            routes,
+            wanted,
+            buttons,
+            level_quirks,
+            covers,
+            power,
+        })
+    }
+    pub fn meter_report(
+        &self,
+        report: &ember_coordinator::device_reports::Report,
+    ) -> Vec<(u16, u32, u32)> {
+        self.meters
+            .iter()
+            .filter(|(_, probe)| probe.relevant(report))
+            .map(|(&key, _)| key)
+            .collect()
+    }
+    pub fn interested(&self, ep: u8, cl: u16) -> bool {
+        self.wanted.contains(&(ep, cl)) || self.tuya.interested(ep, cl)
+    }
+    pub fn gesture(
+        &self,
+        report: &ember_coordinator::device_reports::Report,
+    ) -> Option<(u16, matter_frontend::Gesture)> {
+        let (id, button) = self.buttons.get(&(report.ieee, report.endpoint))?;
+        use matter_frontend::Gesture;
+        use zigbee_devices::tuya::ButtonAction;
+        let action = button.action(
+            report.profile,
+            report.cluster,
+            report.endpoint,
+            report.destination,
+            Frame::decode(&report.body).ok()?,
+        )?;
+        Some((
+            *id,
+            match action {
+                ButtonAction::Single => Gesture::Single,
+                ButtonAction::Double => Gesture::Double,
+                ButtonAction::Hold => Gesture::Hold,
+            },
+        ))
+    }
+    pub fn observe(
+        &self,
+        ieee: u64,
+        ep: u8,
+        cl: u16,
+        body: &[u8],
+    ) -> Vec<(matter_frontend::AttributePath, Option<i32>)> {
+        if cl == 6
+            && let Some(&id) = self.routes.get(&(ieee, ep, cl))
+            && self.lighting.contains_key(&id)
+        {
+            return crate::lighting::reports(id, body);
+        }
+        if cl == 1
+            && let Some(&id) = self.routes.get(&(ieee, ep, cl))
+            && let Some(&battery) = self.features.batteries.get(&id)
+        {
+            return crate::battery::reports(id, battery, body);
+        }
+        if cl == 0x201
+            && let Some(&id) = self.routes.get(&(ieee, ep, cl))
+            && let Some(limits) =
+                matter_frontend::ThermostatCapabilities::from_kind(self.kinds[&id])
+        {
+            return crate::thermostat::reports(id, limits, body);
+        }
+        if cl == 0x202
+            && let Some(&id) = self.routes.get(&(ieee, ep, cl))
+            && let Kind::Fan(sequence) = self.kinds[&id]
+        {
+            return crate::fan::reports(id, sequence, body);
+        }
+        if cl == 0x300
+            && let Some(&id) = self.routes.get(&(ieee, ep, cl))
+            && let Some(limits) = self.kinds[&id].color()
+        {
+            return crate::color::reports(id, limits, body)
+                .into_iter()
+                .map(|(path, value)| (path, Some(value)))
+                .collect();
+        }
+        if cl == 8
+            && let Some(&id) = self.routes.get(&(ieee, ep, cl))
+            && self.kinds[&id].dimmable()
+        {
+            return crate::dimming::reports(id, body)
+                .into_iter()
+                .map(|(path, value)| (path, Some(value)))
+                .collect();
+        }
+        if matches!(cl, 0x0100 | 0x0102)
+            && let Some(&id) = self.routes.get(&(ieee, ep, cl))
+            && let Kind::PositionAwareCover(kind) = self.kinds[&id]
+        {
+            return Frame::decode(body)
+                .map(|frame| crate::covers::observe(kind, id, cl, frame))
+                .unwrap_or_default();
+        }
+        self.observe_one(ieee, ep, cl, body).into_iter().collect()
+    }
+
+    fn observe_one(
+        &self,
+        ieee: u64,
+        ep: u8,
+        cl: u16,
+        body: &[u8],
+    ) -> Option<(matter_frontend::AttributePath, Option<i32>)> {
+        let id = *self.routes.get(&(ieee, ep, cl))?;
+        let f = Frame::decode(body).ok()?;
+        if f.header.direction != Direction::ServerToClient || f.header.manufacturer.is_some() {
+            return None;
+        }
+        if cl == 3 {
+            let Payload::ReportAttributes(attrs) = Payload::decode(f).ok()? else {
+                return None;
+            };
+            let attr = attrs
+                .iter()
+                .find(|a| a.id == 0 && a.value.data_type().id() == 0x21)?;
+            let seconds = u16::from_le_bytes(attr.value.as_bytes().try_into().ok()?);
+            return Some(((id, 3, 0), Some(i32::from(seconds))));
+        }
+        // Meter reporting and scaling use their own correlated read path. Never pass
+        // a meter attribute through the primary outlet's On/Off decoder.
+        if self
+            .meters
+            .iter()
+            .any(|((ep, _, _), p)| *ep == id && p.cluster == cl)
+        {
+            return None;
+        }
+        let kind = match self.kinds[&id] {
+            Kind::Air(_) => Kind::Air(
+                *self
+                    .features
+                    .concentrations
+                    .get(&id)?
+                    .iter()
+                    .find(|gas| gas.cluster() == u32::from(cl))?,
+            ),
+            kind if Kind::measurement(kind.cluster()) == Some(kind) => {
+                Kind::measurement(u32::from(cl))?
+            }
+            kind => kind,
+        };
+        let path = (id, kind.cluster(), 0);
+        if matches!(kind, Kind::Contact | Kind::WaterLeak) {
+            let observed = zigbee_devices::ias::observe(f, None);
+            let status = observed.status?;
+            // Alarm1 describes the primary detector; tamper and Alarm2 are separate.
+            let active = status & 1 != 0;
+            return Some((
+                path,
+                Some(i32::from(if kind == Kind::Contact {
+                    !active
+                } else {
+                    active
+                })),
+            ));
+        }
+        let Payload::ReportAttributes(attrs) = Payload::decode(f).ok()? else {
+            return None;
+        };
+        let attr = attrs.iter().find(|a| a.id == 0)?;
+        if matches!(kind, Kind::Occupancy(_)) {
+            return match (attr.value.data_type().id(), attr.value.as_bytes()) {
+                (0x18, [v @ 0..=1]) => Some((path, Some(i32::from(*v)))),
+                _ => None,
+            };
+        }
+        if matches!(
+            self.kinds[&id],
+            Kind::OnOffLight
+                | Kind::ColorTemperatureLight(_)
+                | Kind::ExtendedColorLight(_)
+                | Kind::DimmableLight
+                | Kind::Outlet
+                | Kind::DimmableOutlet
+        ) {
+            return match (attr.value.data_type().id(), attr.value.as_bytes()) {
+                (0x10, [v @ 0..=1]) => Some((path, Some(i32::from(*v)))),
+                _ => None,
+            };
+        }
+        if let Kind::Air(substance) = kind {
+            return crate::air::measured_value(
+                substance,
+                attr.value.data_type().id(),
+                attr.value.as_bytes(),
+            )
+            .map(|value| (path, Some(value)));
+        }
+        let value = measurement_value(kind, attr.value.data_type().id(), attr.value.as_bytes())?;
+        Some((path, value))
+    }
+}
+
+/// A manifest may choose a strict subset of physically evidenced colour modes.
+/// In particular, missing power-on CT support must not hide otherwise usable
+/// HS/XY controls, nor may it be replaced with a host-side startup guess.
+fn colour_subset(
+    selected: matter_frontend::ColorFeatures,
+    physical: matter_frontend::ColorFeatures,
+) -> bool {
+    selected.bits() != 0
+        && selected.bits() & !physical.bits() == 0
+        && (!selected.enhanced_hue || selected.hue_saturation)
+        && selected
+            .temperature
+            .is_none_or(|limits| physical.temperature == Some(limits))
+        && selected.startup_temperature == selected.temperature.is_some()
+        && (!selected.startup_temperature || physical.startup_temperature)
+}
+
+/// The outer option rejects malformed values. The inner option represents a
+/// correctly typed Zigbee unknown, which must clear the previous measurement.
+fn measurement_value(kind: Kind, ty: u8, bytes: &[u8]) -> Option<Option<i32>> {
+    let b = bytes.try_into().ok()?;
+    match kind {
+        Kind::Temperature | Kind::Pressure if ty == 0x29 => {
+            let value = i16::from_le_bytes(b);
+            if value == i16::MIN {
+                return Some(None);
+            }
+            if kind == Kind::Temperature && value < -27315 {
+                return None;
+            }
+            Some(Some(i32::from(value)))
+        }
+        Kind::Humidity | Kind::Illuminance | Kind::Flow if ty == 0x21 => {
+            let value = u16::from_le_bytes(b);
+            if value == u16::MAX {
+                return Some(None);
+            }
+            if kind == Kind::Humidity && value > 10000 {
+                return None;
+            }
+            Some(Some(i32::from(value)))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selected_colour_modes_are_a_real_subset_without_invented_startup() {
+        let physical = matter_frontend::ColorFeatures {
+            hue_saturation: true,
+            enhanced_hue: false,
+            xy: true,
+            temperature: Some(matter_frontend::ColorLimits {
+                min_mireds: 153,
+                max_mireds: 500,
+            }),
+            startup_temperature: false,
+        };
+        assert!(!colour_subset(physical, physical));
+        let selected = matter_frontend::ColorFeatures {
+            temperature: None,
+            ..physical
+        };
+        assert!(colour_subset(selected, physical));
+        assert!(!colour_subset(
+            matter_frontend::ColorFeatures {
+                enhanced_hue: true,
+                ..selected
+            },
+            physical
+        ));
+        assert!(!colour_subset(
+            matter_frontend::ColorFeatures {
+                startup_temperature: true,
+                ..physical
+            },
+            physical
+        ));
+        assert!(!colour_subset(
+            matter_frontend::ColorFeatures {
+                hue_saturation: false,
+                xy: false,
+                ..selected
+            },
+            physical
+        ));
+        let complete = matter_frontend::ColorFeatures {
+            startup_temperature: true,
+            ..physical
+        };
+        assert!(colour_subset(complete, complete));
+    }
+
+    fn source(kind: Kind, ieee: &str) -> Source {
+        Source {
+            phase: crate::meter::Phase::A,
+            tuya: None,
+            ieee: ieee.into(),
+            endpoint: 1,
+            matter_endpoint: 2,
+            kind,
+            interview: None,
+            identify: None,
+            battery: None,
+        }
+    }
+
+    #[test]
+    fn environmental_functions_share_identity_but_keep_values_independent() -> Result<()> {
+        let sources = [
+            source(Kind::Humidity, "1122334455660001"),
+            source(Kind::Temperature, "1122334455660001"),
+        ];
+        let routes = Routes::new(&sources, std::path::Path::new("."))?;
+        assert_eq!(routes.kinds[&2], Kind::Temperature);
+        assert_eq!(
+            routes.features.measurements[&2],
+            BTreeSet::from([0x402, 0x405])
+        );
+        let frame = [0x18, 1, 0x0a, 0, 0, 0x21, 0x88, 0x13];
+        assert_eq!(
+            routes.observe(0x1122334455660001, 1, 0x405, &frame),
+            vec![((2, 0x405, 0), Some(5000))]
+        );
+        assert!(
+            Routes::new(
+                &[
+                    source(Kind::Temperature, "1122334455660001"),
+                    source(Kind::Humidity, "1122334455660002")
+                ],
+                std::path::Path::new(".")
+            )
+            .is_err()
+        );
+        assert!(
+            Routes::new(
+                &[
+                    source(Kind::Temperature, "1122334455660001"),
+                    source(Kind::Temperature, "1122334455660001")
+                ],
+                std::path::Path::new(".")
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_unknown_clears_a_valid_sample_without_refreshing_old_state() -> Result<()> {
+        for (kind, ty, raw, unknown) in [
+            (Kind::Temperature, 0x29, 2150u16, 0x8000),
+            (Kind::Pressure, 0x29, 1013, 0x8000),
+            (Kind::Humidity, 0x21, 5000, 0xffff),
+            (Kind::Illuminance, 0x21, 10000, 0xffff),
+            (Kind::Flow, 0x21, 30, 0xffff),
+        ] {
+            let routes = Routes::new(
+                &[source(kind, "1122334455660001")],
+                std::path::Path::new("."),
+            )?;
+            let first = std::time::Instant::now();
+            let mut state = matter_frontend::Samples::new();
+            let mut latest = crate::observed::Latest::default();
+            for (value, at) in [
+                (raw, first),
+                (unknown, first + std::time::Duration::from_secs(1)),
+                (raw, first),
+            ] {
+                let mut frame = vec![0x18, 1, 0x0a, 0, 0, ty];
+                frame.extend(value.to_le_bytes());
+                for ((ep, cluster, attr), value) in
+                    routes.observe(0x1122334455660001, 1, kind.cluster() as u16, &frame)
+                {
+                    latest.merge(
+                        &mut state,
+                        ep,
+                        crate::observed::Observation {
+                            cluster,
+                            attr,
+                            value: value.map(i64::from),
+                            received: at,
+                        },
+                    );
+                }
+            }
+            assert!(
+                state.values().all(|sample| sample.value.is_none()),
+                "{kind:?} retained an obsolete measurement"
+            );
+        }
+        assert_eq!(
+            measurement_value(Kind::Humidity, 0x21, &10001u16.to_le_bytes()),
+            None
+        );
+        assert_eq!(
+            measurement_value(Kind::Temperature, 0x21, &0x8000u16.to_le_bytes()),
+            None
+        );
+        Ok(())
+    }
+}

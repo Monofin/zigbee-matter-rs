@@ -1,0 +1,476 @@
+{
+  "idl_sha256": "f7b9a8be07f6b9e6280b42a279dd57275919e2dd443734536a5c7248c805e0e9",
+  "paths": {
+    "AirQuality.airQuality": {
+      "cluster_id": 91,
+      "attribute_id": 0,
+      "writable": false
+    },
+    "BooleanState.stateValue": {
+      "cluster_id": 69,
+      "attribute_id": 0,
+      "writable": false
+    },
+    "BridgedDeviceBasicInformation.reachable": {
+      "cluster_id": 57,
+      "attribute_id": 17,
+      "writable": false
+    },
+    "CarbonDioxideConcentrationMeasurement": {
+      "cluster_id": 1037
+    },
+    "CarbonDioxideConcentrationMeasurement.measuredValue": {
+      "cluster_id": 1037,
+      "attribute_id": 0,
+      "writable": false
+    },
+    "CarbonMonoxideConcentrationMeasurement": {
+      "cluster_id": 1036
+    },
+    "ColorControl": {
+      "cluster_id": 768
+    },
+    "ColorControl.MoveToColor": {
+      "cluster_id": 768,
+      "command_id": 7
+    },
+    "ColorControl.MoveToColorTemperature": {
+      "cluster_id": 768,
+      "command_id": 10
+    },
+    "ColorControl.MoveToHue": {
+      "cluster_id": 768,
+      "command_id": 0
+    },
+    "ColorControl.MoveToHueAndSaturation": {
+      "cluster_id": 768,
+      "command_id": 6
+    },
+    "ColorControl.MoveToSaturation": {
+      "cluster_id": 768,
+      "command_id": 3
+    },
+    "ColorControl.StepColorTemperature": {
+      "cluster_id": 768,
+      "command_id": 76
+    },
+    "ColorControl.StepHue": {
+      "cluster_id": 768,
+      "command_id": 2
+    },
+    "ColorControl.StepSaturation": {
+      "cluster_id": 768,
+      "command_id": 5
+    },
+    "ColorControl.colorCapabilities": {
+      "cluster_id": 768,
+      "attribute_id": 16394,
+      "writable": false
+    },
+    "ColorControl.colorMode": {
+      "cluster_id": 768,
+      "attribute_id": 8,
+      "writable": false
+    },
+    "ColorControl.colorTempPhysicalMaxMireds": {
+      "cluster_id": 768,
+      "attribute_id": 16396,
+      "writable": false
+    },
+    "ColorControl.colorTempPhysicalMinMireds": {
+      "cluster_id": 768,
+      "attribute_id": 16395,
+      "writable": false
+    },
+    "ColorControl.colorTemperatureMireds": {
+      "cluster_id": 768,
+      "attribute_id": 7,
+      "writable": false
+    },
+    "ColorControl.currentHue": {
+      "cluster_id": 768,
+      "attribute_id": 0,
+      "writable": false
+    },
+    "ColorControl.currentSaturation": {
+      "cluster_id": 768,
+      "attribute_id": 1,
+      "writable": false
+    },
+    "ColorControl.currentX": {
+      "cluster_id": 768,
+      "attribute_id": 3,
+      "writable": false
+    },
+    "ColorControl.currentY": {
+      "cluster_id": 768,
+      "attribute_id": 4,
+      "writable": false
+    },
+    "ColorControl.startUpColorTemperatureMireds": {
+      "cluster_id": 768,
+      "attribute_id": 16400,
+      "writable": true
+    },
+    "DoorLock": {
+      "cluster_id": 257
+    },
+    "DoorLock.LockDoor": {
+      "cluster_id": 257,
+      "command_id": 0
+    },
+    "DoorLock.UnlockDoor": {
+      "cluster_id": 257,
+      "command_id": 1
+    },
+    "DoorLock.lockState": {
+      "cluster_id": 257,
+      "attribute_id": 0,
+      "writable": false
+    },
+    "ElectricalEnergyMeasurement": {
+      "cluster_id": 145
+    },
+    "ElectricalEnergyMeasurement.cumulativeEnergyExported": {
+      "cluster_id": 145,
+      "attribute_id": 2,
+      "writable": false
+    },
+    "ElectricalEnergyMeasurement.cumulativeEnergyImported": {
+      "cluster_id": 145,
+      "attribute_id": 1,
+      "writable": false
+    },
+    "ElectricalPowerMeasurement": {
+      "cluster_id": 144
+    },
+    "ElectricalPowerMeasurement.activeCurrent": {
+      "cluster_id": 144,
+      "attribute_id": 5,
+      "writable": false
+    },
+    "ElectricalPowerMeasurement.activePower": {
+      "cluster_id": 144,
+      "attribute_id": 8,
+      "writable": false
+    },
+    "ElectricalPowerMeasurement.apparentPower": {
+      "cluster_id": 144,
+      "attribute_id": 10,
+      "writable": false
+    },
+    "ElectricalPowerMeasurement.frequency": {
+      "cluster_id": 144,
+      "attribute_id": 14,
+      "writable": false
+    },
+    "ElectricalPowerMeasurement.voltage": {
+      "cluster_id": 144,
+      "attribute_id": 4,
+      "writable": false
+    },
+    "FanControl": {
+      "cluster_id": 514
+    },
+    "FanControl.fanMode": {
+      "cluster_id": 514,
+      "attribute_id": 0,
+      "writable": true
+    },
+    "FanControl.speedCurrent": {
+      "cluster_id": 514,
+      "attribute_id": 6,
+      "writable": false
+    },
+    "FanControl.speedSetting": {
+      "cluster_id": 514,
+      "attribute_id": 5,
+      "writable": true
+    },
+    "FlowMeasurement": {
+      "cluster_id": 1028
+    },
+    "FlowMeasurement.measuredValue": {
+      "cluster_id": 1028,
+      "attribute_id": 0,
+      "writable": false
+    },
+    "FormaldehydeConcentrationMeasurement.measuredValue": {
+      "cluster_id": 1067,
+      "attribute_id": 0,
+      "writable": false
+    },
+    "Groups": {
+      "cluster_id": 4
+    },
+    "Identify": {
+      "cluster_id": 3
+    },
+    "Identify.Identify": {
+      "cluster_id": 3,
+      "command_id": 0
+    },
+    "Identify.TriggerEffect": {
+      "cluster_id": 3,
+      "command_id": 64
+    },
+    "IlluminanceMeasurement": {
+      "cluster_id": 1024
+    },
+    "IlluminanceMeasurement.measuredValue": {
+      "cluster_id": 1024,
+      "attribute_id": 0,
+      "writable": false
+    },
+    "LevelControl": {
+      "cluster_id": 8
+    },
+    "LevelControl.Move": {
+      "cluster_id": 8,
+      "command_id": 1
+    },
+    "LevelControl.MoveToLevel": {
+      "cluster_id": 8,
+      "command_id": 0
+    },
+    "LevelControl.MoveWithOnOff": {
+      "cluster_id": 8,
+      "command_id": 5
+    },
+    "LevelControl.Step": {
+      "cluster_id": 8,
+      "command_id": 2
+    },
+    "LevelControl.StepWithOnOff": {
+      "cluster_id": 8,
+      "command_id": 6
+    },
+    "LevelControl.Stop": {
+      "cluster_id": 8,
+      "command_id": 3
+    },
+    "LevelControl.StopWithOnOff": {
+      "cluster_id": 8,
+      "command_id": 7
+    },
+    "LevelControl.currentLevel": {
+      "cluster_id": 8,
+      "attribute_id": 0,
+      "writable": false
+    },
+    "OccupancySensing": {
+      "cluster_id": 1030
+    },
+    "OccupancySensing.occupancy": {
+      "cluster_id": 1030,
+      "attribute_id": 0,
+      "writable": false
+    },
+    "OnOff": {
+      "cluster_id": 6
+    },
+    "OnOff.Off": {
+      "cluster_id": 6,
+      "command_id": 0
+    },
+    "OnOff.On": {
+      "cluster_id": 6,
+      "command_id": 1
+    },
+    "OnOff.Toggle": {
+      "cluster_id": 6,
+      "command_id": 2
+    },
+    "OnOff.onOff": {
+      "cluster_id": 6,
+      "attribute_id": 0,
+      "writable": false
+    },
+    "OnOff.startUpOnOff": {
+      "cluster_id": 6,
+      "attribute_id": 16387,
+      "writable": true
+    },
+    "Pm10ConcentrationMeasurement.measuredValue": {
+      "cluster_id": 1069,
+      "attribute_id": 0,
+      "writable": false
+    },
+    "Pm1ConcentrationMeasurement.measuredValue": {
+      "cluster_id": 1068,
+      "attribute_id": 0,
+      "writable": false
+    },
+    "Pm25ConcentrationMeasurement": {
+      "cluster_id": 1066
+    },
+    "Pm25ConcentrationMeasurement.measuredValue": {
+      "cluster_id": 1066,
+      "attribute_id": 0,
+      "writable": false
+    },
+    "PowerSource": {
+      "cluster_id": 47
+    },
+    "PowerSource.batChargeLevel": {
+      "cluster_id": 47,
+      "attribute_id": 14,
+      "writable": false
+    },
+    "PowerSource.batChargeState": {
+      "cluster_id": 47,
+      "attribute_id": 26,
+      "writable": false
+    },
+    "PowerSource.batPercentRemaining": {
+      "cluster_id": 47,
+      "attribute_id": 12,
+      "writable": false
+    },
+    "PressureMeasurement": {
+      "cluster_id": 1027
+    },
+    "PressureMeasurement.measuredValue": {
+      "cluster_id": 1027,
+      "attribute_id": 0,
+      "writable": false
+    },
+    "PumpConfigurationAndControl": {
+      "cluster_id": 512
+    },
+    "RelativeHumidityMeasurement": {
+      "cluster_id": 1029
+    },
+    "RelativeHumidityMeasurement.measuredValue": {
+      "cluster_id": 1029,
+      "attribute_id": 0,
+      "writable": false
+    },
+    "ScenesManagement": {
+      "cluster_id": 98
+    },
+    "SmokeCoAlarm.COState": {
+      "cluster_id": 92,
+      "attribute_id": 2,
+      "writable": false
+    },
+    "SmokeCoAlarm.smokeState": {
+      "cluster_id": 92,
+      "attribute_id": 1,
+      "writable": false
+    },
+    "SoilMeasurement": {
+      "cluster_id": 1072
+    },
+    "SoilMeasurement.soilMoistureMeasuredValue": {
+      "cluster_id": 1072,
+      "attribute_id": 1,
+      "writable": false
+    },
+    "Switch.LongPress": {
+      "cluster_id": 59,
+      "event_id": 2
+    },
+    "Switch.MultiPressComplete": {
+      "cluster_id": 59,
+      "event_id": 6
+    },
+    "TemperatureMeasurement": {
+      "cluster_id": 1026
+    },
+    "TemperatureMeasurement.measuredValue": {
+      "cluster_id": 1026,
+      "attribute_id": 0,
+      "writable": false
+    },
+    "Thermostat": {
+      "cluster_id": 513
+    },
+    "Thermostat.PIHeatingDemand": {
+      "cluster_id": 513,
+      "attribute_id": 8,
+      "writable": false
+    },
+    "Thermostat.localTemperature": {
+      "cluster_id": 513,
+      "attribute_id": 0,
+      "writable": false
+    },
+    "Thermostat.localTemperatureCalibration": {
+      "cluster_id": 513,
+      "attribute_id": 16,
+      "writable": true
+    },
+    "Thermostat.occupiedCoolingSetpoint": {
+      "cluster_id": 513,
+      "attribute_id": 17,
+      "writable": true
+    },
+    "Thermostat.occupiedHeatingSetpoint": {
+      "cluster_id": 513,
+      "attribute_id": 18,
+      "writable": true
+    },
+    "Thermostat.systemMode": {
+      "cluster_id": 513,
+      "attribute_id": 28,
+      "writable": true
+    },
+    "Thermostat.thermostatRunningState": {
+      "cluster_id": 513,
+      "attribute_id": 41,
+      "writable": false
+    },
+    "Thermostat.unoccupiedCoolingSetpoint": {
+      "cluster_id": 513,
+      "attribute_id": 19,
+      "writable": true
+    },
+    "Thermostat.unoccupiedHeatingSetpoint": {
+      "cluster_id": 513,
+      "attribute_id": 20,
+      "writable": true
+    },
+    "ThermostatUserInterfaceConfiguration": {
+      "cluster_id": 516
+    },
+    "TotalVolatileOrganicCompoundsConcentrationMeasurement.measuredValue": {
+      "cluster_id": 1070,
+      "attribute_id": 0,
+      "writable": false
+    },
+    "WindowCovering": {
+      "cluster_id": 258
+    },
+    "WindowCovering.DownOrClose": {
+      "cluster_id": 258,
+      "command_id": 1
+    },
+    "WindowCovering.GoToLiftPercentage": {
+      "cluster_id": 258,
+      "command_id": 5
+    },
+    "WindowCovering.GoToTiltPercentage": {
+      "cluster_id": 258,
+      "command_id": 8
+    },
+    "WindowCovering.StopMotion": {
+      "cluster_id": 258,
+      "command_id": 2
+    },
+    "WindowCovering.UpOrOpen": {
+      "cluster_id": 258,
+      "command_id": 0
+    },
+    "WindowCovering.currentPositionLiftPercent100ths": {
+      "cluster_id": 258,
+      "attribute_id": 14,
+      "writable": false
+    },
+    "WindowCovering.currentPositionTiltPercent100ths": {
+      "cluster_id": 258,
+      "attribute_id": 15,
+      "writable": false
+    }
+  }
+}

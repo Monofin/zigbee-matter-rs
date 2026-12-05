@@ -1,0 +1,15 @@
+[licenses]
+allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0"]
+# The covered serial library carries source-availability obligations for binary releases.
+exceptions = [
+    { crate = "serialport", allow = ["MPL-2.0"] },
+    # Matter IDL generator and its build-time parser helpers.
+    { crate = "nom-supreme@0.8.0", allow = ["MPL-2.0"] },
+    { crate = "brownstone@3.0.0", allow = ["MPL-2.0"] },
+    { crate = "indent_write@2.2.0", allow = ["MPL-2.0"] },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = ["https://github.com/Monofin/zigbee-bridge-rs", "https://github.com/project-chip/rs-matter"]

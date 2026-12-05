@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Linux build and tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s qualification -p "test_*.py"
+      - run: rustup default stable
+      - run: cargo build --locked --release --bins
+      - run: cargo test --locked --workspace --all-targets
+      - name: Vendored group capacity and persistence
+        run: >-
+          cargo test --locked --manifest-path vendor/rs-matter-node-core/Cargo.toml
+          --features groups,max-group-endpoints-per-fabric-128,max-groups-per-fabric-32,max-group-keys-per-fabric-5
+          bridge_profile -- --nocapture
+  dependencies:
+    name: Dependency policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2.1.4
+        with:
+          arguments: --workspace --locked --all-features
+      - name: Vendored test dependency policy
+        uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2.1.4
+        with:
+          manifest-path: vendor/rs-matter-node-core/Cargo.toml
+          arguments: >-
+            --config deny.toml --locked
+            --features groups,max-group-endpoints-per-fabric-128,max-groups-per-fabric-32,max-group-keys-per-fabric-5
+
+  packaging:
+    name: Standalone image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build -t zigbee-matter:ci .
+      - run: docker run --rm --read-only --network none zigbee-matter:ci --version
+      - name: Validate the quickstart without a radio
+        shell: bash
+        run: |
+          export MATTER_IMAGE=zigbee-matter:ci MATTER_STATE="$RUNNER_TEMP/matter-state"
+          export MATTER_UID="$(id -u)" MATTER_GID="$(id -g)"
+          python3 examples/init_temperature.py "$MATTER_STATE"
+          docker run --rm --read-only --network none --user "$MATTER_UID:$MATTER_GID" \
+            --mount "type=bind,src=$MATTER_STATE,dst=/state,readonly" \
+            "$MATTER_IMAGE" --check-config /state
+          export ZIGBEE_RADIO=/dev/null RADIO_GID="$(stat -Lc %g /dev/null)"
+          docker compose config --quiet

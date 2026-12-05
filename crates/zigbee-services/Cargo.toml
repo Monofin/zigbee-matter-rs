@@ -1,0 +1,13 @@
+[package]
+name = "zigbee-services"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+jiff = { version = "0.2", features = ["tzdb-bundle-always"] }
+zigbee-zcl.workspace = true
+zigbee-devices.workspace = true

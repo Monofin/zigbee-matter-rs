@@ -1,0 +1,11 @@
+/target/
+/state/
+.env
+*.redb
+*.jsonl
+__pycache__/
+*.pyc
+bench.json
+endpoint-identities.json
+*.pcap
+*.pcapng

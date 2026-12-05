@@ -1,0 +1,14 @@
+**
+!Cargo.toml
+!Cargo.lock
+!src/
+!src/**
+!crates/
+!crates/**
+!vendor/
+!vendor/**
+!LICENSE-*
+!THIRD-PARTY.md
+!notices/
+!notices/**
+!zigbee-matter

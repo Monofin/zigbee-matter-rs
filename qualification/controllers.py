@@ -1,0 +1,321 @@
+"""Commission with two independent CHIP controllers and exercise native Matter reads."""
+import asyncio
+import json
+import pathlib
+import sys
+import chip.native
+from chip.ChipStack import ChipStack
+from chip.CertificateAuthority import CertificateAuthorityManager
+from chip.clusters import Objects as C
+from chip.clusters.Types import NullValue
+from chip.clusters.Attribute import ValueDecodeFailure
+
+root = pathlib.Path.cwd()
+chip.native.Init(999)
+stack = ChipStack(persistentStoragePath=str(root / "controller.json"))
+manager = CertificateAuthorityManager(stack)
+manager.LoadAuthoritiesFromStorage()
+while len(manager.activeCaList) < 2:
+    authority = manager.NewCertificateAuthority()
+    authority.NewFabricAdmin(vendorId=0xfff1, fabricId=len(manager.activeCaList))
+controllers = [
+    ca.adminList[0].NewController(nodeId=112233, paaTrustStorePath=str(root / "paa"))
+    for ca in manager.activeCaList
+]
+config = json.loads((root / "state" / "bench.json").read_text())
+node = 77
+basic = C.BridgedDeviceBasicInformation
+temp = C.TemperatureMeasurement
+creds = C.OperationalCredentials
+
+
+async def audit(controller, expected):
+    attrs = await controller.ReadAttribute(node, [
+        (0, creds.Attributes.CommissionedFabrics), (0, creds.Attributes.Fabrics),
+        (1, C.Descriptor.Attributes.PartsList), (2, basic.Attributes.UniqueID),
+        (2, basic.Attributes.Reachable), (2, temp.Attributes.MeasuredValue),
+    ], fabricFiltered=True)
+    assert attrs[0][creds][creds.Attributes.CommissionedFabrics] == 2
+    assert len(attrs[0][creds][creds.Attributes.Fabrics]) == 1
+    assert 2 in attrs[1][C.Descriptor][C.Descriptor.Attributes.PartsList]
+    assert attrs[2][basic][basic.Attributes.UniqueID] == config["instance_id"][:28] + "-2"
+    assert attrs[2][basic][basic.Attributes.Reachable] == (expected is not None)
+    value = attrs[2][temp][temp.Attributes.MeasuredValue]
+    assert value == (NullValue if expected is None else expected), (value, expected)
+
+
+async def both(expected):
+    for controller in controllers:
+        await audit(controller, expected)
+
+
+async def inject(short, value):
+    (root / "reports").write_text(f"{short} {value}\n")
+    await asyncio.sleep(0.35)
+
+async def subscribed_updates():
+    loop = asyncio.get_running_loop()
+    updates = [asyncio.Queue() for _ in controllers]
+    subscriptions = []
+    try:
+        for controller, updates_for_controller in zip(controllers, updates):
+            sub = await controller.ReadAttribute(node, [(2, temp.Attributes.MeasuredValue)],
+                                                 reportInterval=(0, 3))
+            subscriptions.append(sub)
+
+            def receive(path, transaction, queue=updates_for_controller):
+                loop.call_soon_threadsafe(queue.put_nowait, transaction.GetAttribute(path))
+
+            sub.SetAttributeUpdateCallback(receive)
+        await inject(1, 1850)
+        for queue in updates:
+            async with asyncio.timeout(6):
+                while await queue.get() != 1850:
+                    pass
+        for queue in updates:
+            async with asyncio.timeout(8):
+                while await queue.get() != NullValue:
+                    pass
+    finally:
+        for sub in subscriptions:
+            sub.Shutdown()
+
+
+async def measurements():
+    cases = [
+        (3, C.RelativeHumidityMeasurement, 0x405, 5384, 10001),
+        (4, C.IlluminanceMeasurement, 0x400, 14500, 65535),
+        (5, C.PressureMeasurement, 0x403, 1013, -32768),
+        (6, C.FlowMeasurement, 0x404, 30, 65535),
+    ]
+    async def values(expected):
+        for controller in controllers:
+            attrs = await controller.ReadAttribute(node, [
+                (ep, cluster.Attributes.MeasuredValue) for ep, cluster, *_ in cases
+            ])
+            for (ep, cluster, *_), want in zip(cases, expected, strict=True):
+                assert attrs[ep][cluster][cluster.Attributes.MeasuredValue] == want, (ep, want)
+
+    for ep, _, cluster, value, invalid in cases:
+        (root / "reports").write_text(f"1 {invalid} {cluster}\n")
+        await asyncio.sleep(0.08)
+    await values([NullValue] * len(cases))
+    for ep, _, cluster, value, _ in cases:
+        (root / "reports").write_text(f"1 {value} {cluster}\n")
+        await asyncio.sleep(0.08)
+    await values([value for _, _, _, value, _ in cases])
+    await asyncio.sleep(config["freshness_seconds"] + 0.5)
+    await values([NullValue] * len(cases))
+    print("PASS humidity, illuminance, pressure, flow; invalid, fresh and expired on both fabrics", flush=True)
+
+
+async def lamp(endpoint):
+    onoff=C.OnOff
+    attr=onoff.Attributes.OnOff
+    async def state(c):
+        r=await c.ReadAttribute(node,[(endpoint, attr)])
+        return r[endpoint][onoff][attr]
+    async def both(value):
+        for _ in range(15):
+            got=[await state(c) for c in controllers]
+            if all(type(s) is bool and s==value for s in got): return
+            await asyncio.sleep(0.1)
+        raise RuntimeError("the two fabric readings did not confirm state")
+    initial=await state(controllers[0])
+    print("INITIAL",type(initial).__name__,str(initial)[:120],flush=True)
+    if type(initial) is not bool: raise RuntimeError("no confirmed starting state")
+    await both(initial)
+    try:
+        for ctr,cmd,want in [(0,onoff.Commands.Off,False),(1,onoff.Commands.On,True),(0,onoff.Commands.Toggle,False)]:
+            await controllers[ctr].SendCommand(node, endpoint, cmd())
+            await both(want)
+            print("PASS",cmd.__name__,"read on both fabrics",want,flush=True)
+    finally:
+        await controllers[0].SendCommand(node, endpoint, (onoff.Commands.On if initial else onoff.Commands.Off)())
+        await both(initial)
+        print("PASS restored initial state",initial,flush=True)
+
+
+async def detectors():
+    boolean = C.BooleanState
+    occupancy = C.OccupancySensing
+    info = C.BridgedDeviceBasicInformation
+    desc = C.Descriptor
+
+    async def put(ep, cluster, value, form=0):
+        (root / "reports").write_text(f"{ep} {value} {cluster} {form}\n")
+        await asyncio.sleep(0.08)
+
+    async def check(phase):
+        for controller in controllers:
+            paths = []
+            for ep in range(7, 13):
+                paths.extend([(ep, info.Attributes.Reachable), (ep, desc.Attributes.DeviceTypeList)])
+                if ep < 9:
+                    paths.append((ep, boolean.Attributes.StateValue))
+                else:
+                    paths.extend((ep, a) for a in (
+                        occupancy.Attributes.Occupancy, occupancy.Attributes.OccupancySensorType,
+                        occupancy.Attributes.OccupancySensorTypeBitmap, occupancy.Attributes.FeatureMap
+                    ))
+            response = await controller.ReadAttribute(node, paths)
+            for ep in range(7, 13):
+                r = response[ep]
+                want_type = {7: 0x15, 8: 0x43}.get(ep, 0x107)
+                assert r[desc][desc.Attributes.DeviceTypeList][0].deviceType == want_type, ep
+                assert r[info][info.Attributes.Reachable] == (phase is not None), ep
+                if phase is None:
+                    cluster, attr = (boolean, boolean.Attributes.StateValue) if ep < 9 else (occupancy, occupancy.Attributes.Occupancy)
+                    # A non-nullable alarm attribute must not read as a physical all-clear.
+                    assert isinstance(r[cluster][attr], ValueDecodeFailure), ep
+                if ep >= 9:
+                    attrs = r[occupancy]
+                    assert attrs[occupancy.Attributes.FeatureMap] == (2, 4, 6, 8)[ep - 9]
+                    assert attrs[occupancy.Attributes.OccupancySensorType] == ep - 9
+                    assert attrs[occupancy.Attributes.OccupancySensorTypeBitmap] == (1, 2, 3, 4)[ep - 9]
+                    if phase is not None:
+                        assert int(attrs[occupancy.Attributes.Occupancy]) == int(phase)
+                elif phase is not None:
+                    assert r[boolean][boolean.Attributes.StateValue] is (not phase if ep == 7 else phase)
+
+    await check(None)
+    subscriptions = []
+    queues = []
+    loop = asyncio.get_running_loop()
+    try:
+        for controller in controllers:
+            queue = asyncio.Queue()
+            sub = await controller.ReadAttribute(node, [(7, boolean.Attributes.StateValue)], reportInterval=(0, 2))
+            def update(path, transaction, q=queue):
+                loop.call_soon_threadsafe(q.put_nowait, transaction.GetAttribute(path))
+            sub.SetAttributeUpdateCallback(update)
+            queues.append(queue)
+            subscriptions.append(sub)
+        for active in (True, False):
+            for ep in (7, 8):
+                await put(ep, 0x0500, 4 | int(active), int(active))
+            for ep in range(9, 13):
+                await put(ep, 0x0406, int(active))
+            await check(active)
+            for queue in queues:
+                async with asyncio.timeout(3):
+                    while await queue.get() is not (not active):
+                        pass
+    finally:
+        for sub in subscriptions:
+            sub.Shutdown()
+    await asyncio.sleep(config["freshness_seconds"] + 0.5)
+    await check(None)
+    print("PASS contact, water leak and four occupancy technologies on both fabrics; identity, polarity, expiry", flush=True)
+
+
+async def run():
+    if sys.argv[1] == "physical-level":
+        from physical_level import verify
+        await verify(controllers,node,int(sys.argv[2]))
+        return
+    if sys.argv[1] == "lamp":
+        await lamp(int(sys.argv[2]))
+        return
+    if sys.argv[1] == "commission":
+        await controllers[0].CommissionIP("::1", config["passcode"], node)
+        window = await controllers[0].OpenCommissioningWindow(node, 300, 1000, 1536, 1)
+        await controllers[1].CommissionIP("::1", window.setupPinCode, node)
+    from tuya_startup_fixtures import verify as verify_startup, finish as finish_startup
+    await verify_startup(controllers,node,root,sys.argv[1])
+    from color_fixtures import verify as verify_colour
+    await verify_colour(controllers,node,root,sys.argv[1])
+    from color_reporting import verify as verify_colour_reporting
+    await verify_colour_reporting(controllers,node,root,sys.argv[1])
+    from combined_cover_fixtures import verify as verify_combined
+    await verify_combined(controllers,node,root,sys.argv[1])
+    from typed_meter_fixtures import verify as verify_typed_meters
+    await verify_typed_meters(controllers,node,root,sys.argv[1])
+    from climate_fixtures import verify as verify_climate
+    await verify_climate(controllers,node,root,sys.argv[1])
+    await both(None)
+    await inject(2, 3000)  # Same cluster and endpoint, wrong IEEE.
+    await both(None)
+    await inject(1, 2125)
+    await both(2125)
+    await asyncio.sleep(3)
+    await inject(1, 2125)
+    await asyncio.sleep(2)
+    await both(2125)  # Past the original four-second expiry.
+    await asyncio.sleep(2.5)
+    await both(None)
+    await inject(1, -100)
+    await both(-100)
+    await subscribed_updates()
+    kinds = [s["kind"] for s in config.get("sources", [])]
+    if all(k in kinds for k in ("humidity", "illuminance", "pressure", "flow")):
+        await measurements()
+    if "contact" in kinds:
+        await detectors()
+    from protocol_services import verify as verify_services
+    await verify_services(controllers,node,sys.argv[1],root)
+    from tuya_fixtures import verify as verify_tuya
+    await verify_tuya(controllers,node,root,sys.argv[1])
+    from tuya_sensor_fixtures import verify as verify_tuya_sensors
+    await verify_tuya_sensors(controllers,node,root,sys.argv[1])
+    from configuration_fixtures import verify as verify_configuration
+    await verify_configuration(controllers,node,root,sys.argv[1])
+    from tuya_cover_fixtures import verify as verify_tuya_covers
+    await verify_tuya_covers(controllers,node,root,sys.argv[1])
+    from mode_fixtures import verify as verify_modes
+    await verify_modes(controllers,node,root,sys.argv[1])
+    from radar_fixtures import verify as verify_radar
+    await verify_radar(controllers,node,root,sys.argv[1])
+    eps = {s["matter_endpoint"]: s["kind"] for s in config.get("sources", [])}
+    if eps.get(20) == "dimmable_light":
+        from dimming_fixtures import verify as verify_dimming
+        from identify_fixture import verify as verify_identify
+        await verify_dimming(controllers, node, root)
+        from lighting_fixtures import verify as verify_lighting
+        await verify_lighting(controllers,node,sys.argv[1],root)
+        await verify_identify(controllers, node, root)
+        from observation_order import verify as verify_order
+        await verify_order(controllers, node, root)
+    if 21 in eps:
+        from cover_fixtures import verify as verify_cover
+        await verify_cover(controllers, node, root)
+    if any(isinstance(k, dict) and "air" in k for k in kinds):
+        from air_fixtures import verify as verify_air
+        await verify_air(controllers, node, root)
+    if any(isinstance(k,dict) and "ac_active_power" in k for k in kinds):
+        from meter_fixtures import verify as verify_meter
+        await verify_meter(controllers,node,root)
+    if 50 in eps:
+        from environment_fixtures import verify as verify_environment
+        await verify_environment(controllers, node, root)
+    if any(s.get("battery") for s in config.get("sources", [])):
+        from battery_fixtures import verify as verify_battery
+        await verify_battery(controllers,node,root)
+    if 62 in eps:
+        from thermostat_fixtures import verify as verify_thermostat
+        await verify_thermostat(controllers,node,root,sys.argv[1])
+    if 60 in eps:
+        from fan_fixtures import verify as verify_fan
+        await verify_fan(controllers,node,root,sys.argv[1])
+    if 20 in eps:
+        from group_fixtures import verify as verify_groups
+        await verify_groups(controllers, node, sys.argv[1], root)
+        from scene_fixtures import verify as verify_scenes
+        await verify_scenes(controllers, node, sys.argv[1], root)
+    if 45 in eps:
+        from multigang_fixture import verify as verify_gangs
+        await verify_gangs(controllers, node, root)
+        from runtime_surface import verify as verify_surface
+        await verify_surface(controllers, node, root, sys.argv[1])
+    from membership_fixtures import verify as verify_membership
+    await verify_membership(controllers,node,root,sys.argv[1])
+    from capture_ha_inputs import capture
+    await capture(controllers[0],node,root,sys.argv[1])
+    finish_startup(root)
+    print("PASS", sys.argv[1], "two fabrics, stable identity, wrong sender, repeat, expiry, recovery, subscriptions", flush=True)
+
+try:
+    asyncio.run(run())
+finally:
+    manager.Shutdown()
+    stack.Shutdown()

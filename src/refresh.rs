@@ -1,0 +1,506 @@
+//! Startup reads and post-transition readbacks use the same per-cluster work items.
+use crate::{controls, covers, dimming, observed::Observation, sources::Routes};
+use ember_coordinator::{
+    ash::Ezsp,
+    device_reports::{Directory, Report},
+};
+use std::time::Instant;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Function {
+    Lighting,
+    Heat,
+    Fan,
+    Power,
+    Level,
+    Cover,
+    Identify,
+    Color,
+    Meter(u32, u32),
+    TuyaQuery,
+}
+
+pub fn startup(routes: &Routes) -> Vec<(u16, Function)> {
+    let mut work = Vec::new();
+    work.extend(routes.thermostats.keys().map(|ep| (*ep, Function::Heat)));
+    work.extend(routes.fans.keys().map(|ep| (*ep, Function::Fan)));
+    for &ep in routes.power.keys() {
+        work.push((
+            ep,
+            if routes.lighting.contains_key(&ep) {
+                Function::Lighting
+            } else {
+                Function::Power
+            },
+        ));
+        if routes.kinds[&ep].dimmable() {
+            work.push((ep, Function::Level));
+        }
+        if routes.kinds[&ep].color().is_some() {
+            work.push((ep, Function::Color));
+        }
+    }
+    work.extend(
+        routes
+            .meters
+            .keys()
+            .map(|&(ep, cl, attr)| (ep, Function::Meter(cl, attr))),
+    );
+    work.extend(routes.covers.keys().map(|ep| (*ep, Function::Cover)));
+    work.extend(
+        crate::tuya_startup::endpoints(&routes.tuya)
+            .into_iter()
+            .map(|ep| (ep, Function::TuyaQuery)),
+    );
+    work
+}
+
+pub async fn read(
+    (ep, function): (u16, Function),
+    routes: &Routes,
+    radio: &mut Ezsp<'_>,
+    directory: &mut Directory,
+    seq: &mut u8,
+    until: Instant,
+    other: &mut impl FnMut(&Report) -> anyhow::Result<()>,
+) -> anyhow::Result<Vec<Observation>> {
+    match function {
+        Function::TuyaQuery => {
+            crate::tuya_startup::query(ep, &routes.tuya, radio, directory, seq, until, other)
+                .await?;
+            Ok(Vec::new())
+        }
+        Function::Lighting => {
+            crate::lighting::refresh(radio, directory, routes.lighting[&ep], seq, until, other)
+                .await
+        }
+        Function::Heat => {
+            let (peer, limits) = routes.thermostats[&ep];
+            crate::thermostat::read(radio, directory, peer, limits, seq, until, other).await
+        }
+        Function::Fan => {
+            let (peer, sequence) = routes.fans[&ep];
+            crate::fan::read(radio, directory, peer, sequence, seq, until, other).await
+        }
+        Function::Power => {
+            let on = controls::read(radio, directory, routes.power[&ep], seq, until, other).await?;
+            Ok(vec![Observation::known(
+                6,
+                0,
+                i32::from(on.value),
+                on.received,
+            )])
+        }
+        Function::Identify => {
+            let peer = routes.identify_peers[&ep];
+            let member = directory.resolve(radio, peer.0, seq, until, other).await?;
+            let raw = controls::read_attr(
+                radio,
+                directory,
+                &member,
+                peer,
+                (3, 0, 0x21),
+                seq,
+                until,
+                other,
+            )
+            .await?;
+            let seconds = u16::from_le_bytes(raw.value.as_slice().try_into()?);
+            Ok(vec![Observation::known(3, 0, seconds, raw.received)])
+        }
+        Function::Level => {
+            dimming::refresh(
+                radio,
+                directory,
+                routes.power[&ep],
+                routes.lighting.contains_key(&ep),
+                seq,
+                until,
+                other,
+            )
+            .await
+        }
+        Function::Color => {
+            let Some(limits) = routes.kinds[&ep].color() else {
+                anyhow::bail!("endpoint has no color temperature control")
+            };
+            crate::color::refresh(
+                radio,
+                directory,
+                routes.power[&ep],
+                limits,
+                seq,
+                until,
+                other,
+            )
+            .await
+        }
+        Function::Meter(cl, attr) => {
+            let probe = routes.meters[&(ep, cl, attr)];
+            let value = probe.read(radio, directory, seq, until, other).await?;
+            let (cluster, attr) = probe.output;
+            Ok(vec![Observation {
+                cluster,
+                attr,
+                value: value.value,
+                received: value.received,
+            }])
+        }
+        Function::Cover => {
+            let mut updates = Vec::new();
+            covers::refresh(
+                radio,
+                directory,
+                routes.covers[&ep],
+                seq,
+                until,
+                other,
+                |observation| updates.push(observation),
+            )
+            .await?;
+            Ok(updates)
+        }
+    }
+}
+
+pub enum Work {
+    Request(Option<matter_frontend::Request>),
+    Refresh((u16, Function)),
+    Reconcile((u16, Function)),
+}
+
+type Key = (u16, Function);
+
+/// Queue at most one read per affected cluster. A definitive refusal and a command
+/// that never reached its send path require no reconciliation.
+pub fn reconcile(
+    pending: &mut std::collections::BTreeSet<Key>,
+    endpoint: u16,
+    op: matter_frontend::Operation,
+    mutation: crate::controls::MutationState,
+    updates: Option<&[crate::observed::Observation]>,
+) {
+    use matter_frontend::{LevelCommand, Operation};
+    if mutation != crate::controls::MutationState::MayHaveApplied {
+        return;
+    }
+    let missing = |cluster, attr| {
+        !updates.is_some_and(|u| {
+            u.iter()
+                .any(|v| v.cluster == cluster && v.attr == attr && v.value.is_some())
+        })
+    };
+    match op {
+        Operation::Level(LevelCommand::Action { with_on_off, .. }) => {
+            if missing(8, 0) || missing(8, 1) {
+                pending.insert((endpoint, Function::Level));
+            }
+            if with_on_off && missing(6, 0) {
+                pending.insert((endpoint, Function::Power));
+            }
+        }
+        Operation::Color(command) if !command.is_configuration() => {
+            if updates.is_none() || missing(0x300, 2) {
+                pending.insert((endpoint, Function::Color));
+            }
+        }
+        _ if updates.is_none() => {
+            let function = match op {
+                Operation::ReadStartup { .. }
+                | Operation::Configure { .. }
+                | Operation::SelectMode(_)
+                | Operation::Sensitivity(_)
+                | Operation::HoldTime(_)
+                | Operation::IdentifyEffect(_) => return,
+                Operation::Lighting(_) => Function::Lighting,
+                Operation::Heat(_) => Function::Heat,
+                Operation::Fan(_) => Function::Fan,
+                Operation::Power(_) => Function::Power,
+                Operation::Level(_) => Function::Level,
+                Operation::Color(_) => Function::Color,
+                Operation::Cover(_) => Function::Cover,
+                Operation::Identify(_) => Function::Identify,
+            };
+            pending.insert((endpoint, function));
+        }
+        _ => (),
+    }
+}
+
+/// A lost reply can concern a fade that is still running. Its physical timer
+/// permits one final observation. Ordinary refreshes do not re-arm themselves.
+pub fn remaining(
+    function: Function,
+    updates: &[crate::observed::Observation],
+) -> Option<std::time::Duration> {
+    if function == Function::Lighting {
+        return crate::lighting::remaining(updates);
+    }
+    let (cl, attr) = match function {
+        Function::Level => (8, 1),
+        Function::Color => (0x300, 2),
+        _ => return None,
+    };
+    let timer = updates.iter().find(|v| v.cluster == cl && v.attr == attr)?;
+    let ticks = u16::try_from(timer.value?)
+        .ok()
+        .filter(|v| *v > 0 && *v != u16::MAX)?;
+    Some(
+        std::time::Duration::from_millis(u64::from(ticks) * 100)
+            .saturating_sub(timer.received.elapsed()),
+    )
+}
+
+/// Consume an item only when the wake future wins against an incoming radio callback.
+pub async fn next_work(
+    requests: &mut tokio::sync::mpsc::Receiver<matter_frontend::Request>,
+    deadlines: &mut std::collections::BTreeMap<Key, Instant>,
+    pending: &mut std::collections::BTreeSet<Key>,
+    startup: &mut std::iter::Peekable<impl Iterator<Item = Key>>,
+) -> Work {
+    let next = deadlines
+        .iter()
+        .min_by_key(|(_, at)| **at)
+        .map(|(&key, &at)| (key, at));
+    let due = async {
+        if let Some((key, at)) = next {
+            tokio::time::sleep_until(at.into()).await;
+            key
+        } else {
+            std::future::pending().await
+        }
+    };
+    tokio::select! {
+        biased;
+        _=std::future::ready(()), if !pending.is_empty()=>Work::Reconcile(pending.pop_first().expect("pending reconciliation")),
+        request=requests.recv()=>Work::Request(request),
+        key=due=>{deadlines.remove(&key);Work::Refresh(key)},
+        _=std::future::ready(()), if startup.peek().is_some()=>Work::Refresh(startup.next().expect("peeked startup item")),
+    }
+}
+
+pub fn transition(
+    operation: matter_frontend::Operation,
+    updates: &[Observation],
+) -> Option<(Function, Option<std::time::Duration>)> {
+    use matter_frontend::{LevelAction, LevelCommand, Operation};
+    if matches!(operation, matter_frontend::Operation::Lighting(_)) {
+        return Some((Function::Lighting, crate::lighting::remaining(updates)));
+    }
+    let (function, cluster, attr, fallback) = match operation {
+        Operation::Level(LevelCommand::Action { action, .. }) => (
+            Function::Level,
+            8,
+            1,
+            match action {
+                LevelAction::To { transition, .. } | LevelAction::Step { transition, .. } => {
+                    transition
+                }
+                _ => None,
+            },
+        ),
+        Operation::Color(command) if command.is_configuration() => return None,
+        Operation::Color(command) => (Function::Color, 0x300, 2, command.transition_time()),
+        _ => return None,
+    };
+    let ticks = updates
+        .iter()
+        .find(|v| v.cluster == cluster && v.attr == attr)
+        .and_then(|v| u16::try_from(v.value?).ok())
+        .filter(|v| *v != u16::MAX)
+        .or(fallback);
+    Some((
+        function,
+        ticks
+            .filter(|v| *v > 0 && *v < u16::MAX)
+            .map(|v| std::time::Duration::from_millis(u64::from(v) * 100)),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use matter_frontend::{ColorCommand, Operation};
+
+    #[tokio::test]
+    async fn queued_controller_work_precedes_startup_reads() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let (reply, _) = tokio::sync::oneshot::channel();
+        assert!(
+            tx.try_send(matter_frontend::Request {
+                permit: None,
+                endpoint: 4,
+                deadline: Instant::now(),
+                operation: Operation::Power(matter_frontend::PowerCommand::On),
+                reply
+            })
+            .is_ok()
+        );
+        let mut startup = [(2, Function::TuyaQuery), (3, Function::Power)]
+            .into_iter()
+            .peekable();
+        let mut deadlines = std::collections::BTreeMap::new();
+        let mut pending = Default::default();
+        assert!(
+            matches!(next_work(&mut rx,&mut deadlines,&mut pending,&mut startup).await,Work::Request(Some(q)) if q.endpoint==4)
+        );
+        assert!(matches!(
+            next_work(&mut rx, &mut deadlines, &mut pending, &mut startup).await,
+            Work::Refresh((2, Function::TuyaQuery))
+        ));
+        drop(tx);
+        assert!(matches!(
+            next_work(&mut rx, &mut deadlines, &mut pending, &mut startup).await,
+            Work::Request(None)
+        ));
+    }
+
+    #[test]
+    fn uncertain_with_on_off_reads_only_missing_state_and_never_duplicates_a_request() {
+        use crate::controls::MutationState as Mutation;
+        use matter_frontend::{LevelAction, LevelCommand};
+        let op = Operation::Level(LevelCommand::Action {
+            action: LevelAction::Stop,
+            with_on_off: true,
+            mask: 0,
+            overrides: 0,
+        });
+        let mut pending = std::collections::BTreeSet::new();
+        for state in [Mutation::NotSent, Mutation::Refused] {
+            reconcile(&mut pending, 4, op, state, None);
+            assert!(pending.is_empty());
+        }
+        let now = Instant::now();
+        let observed = [
+            Observation::known(8, 0, 50, now),
+            Observation::known(8, 1, 0, now),
+        ];
+        reconcile(
+            &mut pending,
+            4,
+            op,
+            Mutation::MayHaveApplied,
+            Some(&observed),
+        );
+        assert_eq!(pending.len(), 1);
+        assert!(pending.contains(&(4, Function::Power)));
+        reconcile(&mut pending, 4, op, Mutation::MayHaveApplied, None);
+        reconcile(&mut pending, 4, op, Mutation::MayHaveApplied, None);
+        assert_eq!(pending.len(), 2);
+        assert!(pending.contains(&(4, Function::Level)));
+    }
+
+    #[test]
+    fn colour_configuration_does_not_cancel_a_lamp_transition() {
+        assert!(transition(Operation::Color(ColorCommand::Options(0)), &[]).is_none());
+    }
+
+    #[test]
+    fn device_duration_overrides_request_and_unknown_uses_request() {
+        let operation = Operation::Color(ColorCommand::To {
+            mireds: 225,
+            time: 50,
+            mask: 0,
+            overrides: 0,
+        });
+        let seconds = |values: &[(u32, u32, i32)]| {
+            transition(
+                operation,
+                &values
+                    .iter()
+                    .map(|&(c, a, v)| Observation::known(c, a, v, Instant::now()))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+            .1
+            .map(|v| v.as_secs())
+        };
+        assert_eq!(seconds(&[(0x300, 2, 20)]), Some(2));
+        assert_eq!(seconds(&[(0x300, 2, 65535)]), Some(5));
+        assert_eq!(seconds(&[(0x300, 2, 0)]), None);
+    }
+}
+
+/// An admitted mutation without confirmation retires its old projection. A
+/// later physical observation still wins via Latest::invalidate_older.
+pub fn affected(
+    routes: &Routes,
+    endpoint: u16,
+    operation: matter_frontend::Operation,
+) -> Vec<matter_frontend::AttributePath> {
+    use matter_frontend::{ColorCommand, LevelCommand, LightingCommand, Operation};
+    let mut paths = routes.tuya.affected_setting(endpoint, operation);
+    let mut add =
+        |cluster, attrs: &[u32]| paths.extend(attrs.iter().map(|&attr| (endpoint, cluster, attr)));
+    match operation {
+        Operation::Cover(op) => {
+            if let Some(peer) = routes.covers.get(&endpoint) {
+                add(0x102, &covers::affected(peer.kind, op));
+            }
+        }
+        Operation::Heat(op) => {
+            if let Some((_, cap)) = routes.thermostats.get(&endpoint) {
+                add(0x201, &crate::thermostat::affected(*cap, op));
+            }
+        }
+        Operation::Fan(_) => add(0x202, &[0]),
+        Operation::Power(_) => add(6, &[0]),
+        Operation::Level(LevelCommand::Action { with_on_off, .. }) => {
+            add(8, &[0, 1]);
+            if with_on_off {
+                add(6, &[0]);
+            }
+        }
+        Operation::Level(LevelCommand::Options(_)) => add(8, &[15]),
+        Operation::Level(LevelCommand::OnLevel(_)) => add(8, &[17]),
+        Operation::Level(LevelCommand::Startup(_)) => add(8, &[0x4000]),
+        Operation::Color(ColorCommand::Options(_)) => add(0x300, &[15]),
+        Operation::Color(ColorCommand::Startup(_)) => add(0x300, &[0x4010]),
+        Operation::Color(_) => {
+            if let Some(c) = routes.kinds[&endpoint].color() {
+                add(0x300, &[2, 8, 0x4001]);
+                if c.hue_saturation {
+                    add(0x300, &[0, 1]);
+                }
+                if c.enhanced_hue {
+                    add(0x300, &[0x4000]);
+                }
+                if c.xy {
+                    add(0x300, &[3, 4]);
+                }
+                if c.temperature.is_some() {
+                    add(0x300, &[7]);
+                }
+            }
+        }
+        Operation::Lighting(LightingCommand::Startup(_)) => add(6, &[0x4003]),
+        Operation::Lighting(LightingCommand::OnTime(_)) => add(6, &[0x4001]),
+        Operation::Lighting(LightingCommand::OffWaitTime(_)) => add(6, &[0x4002]),
+        Operation::Lighting(_) => {
+            add(6, &[0, 0x4000, 0x4001, 0x4002]);
+            if routes.kinds[&endpoint].dimmable() {
+                add(8, &[0, 1]);
+            }
+            if let Some(c) = routes.kinds[&endpoint].color() {
+                add(0x300, &[2, 8, 0x4001]);
+                if c.hue_saturation {
+                    add(0x300, &[0, 1]);
+                }
+                if c.xy {
+                    add(0x300, &[3, 4]);
+                }
+                if c.temperature.is_some() {
+                    add(0x300, &[7]);
+                }
+                if c.enhanced_hue {
+                    add(0x300, &[0x4000]);
+                }
+            }
+        }
+        Operation::Identify(_) => add(3, &[0]),
+        _ => (),
+    }
+    paths.sort_unstable();
+    paths.dedup();
+    paths
+}

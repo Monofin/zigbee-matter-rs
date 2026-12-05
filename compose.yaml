@@ -1,0 +1,20 @@
+services:
+  matter:
+    image: ${MATTER_IMAGE:?Set MATTER_IMAGE to the qualified image}
+    network_mode: host
+    user: "${MATTER_UID:?Set the state owner UID}:${MATTER_GID:?Set the state owner GID}"
+    group_add:
+      - "${RADIO_GID:?Set the serial device group GID}"
+    devices:
+      - "${ZIGBEE_RADIO:?Set the exclusive adapter path}:/dev/zigbee:rw"
+    volumes:
+      - type: bind
+        source: ${MATTER_STATE:?Set the private instance directory}
+        target: /state
+        bind:
+          create_host_path: false
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    stop_grace_period: 20s
+    restart: unless-stopped
