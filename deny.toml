@@ -1,3 +1,6 @@
+[advisories]
+yanked = "deny"
+
 [licenses]
 allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0"]
 # The covered serial library carries source-availability obligations for binary releases.
