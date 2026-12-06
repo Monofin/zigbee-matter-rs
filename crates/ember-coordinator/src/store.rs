@@ -140,6 +140,28 @@ impl Store {
         );
         crate::interview_log::InterviewLog::create(&self.root)
     }
+    /// Begin interviews later, after the store has moved into the session.
+    /// The factory shares this lock and cannot outlive its authority.
+    pub fn interviews(&self) -> Interviews {
+        Interviews {
+            root: self.root.clone(),
+            lease: StoreLease(self.lock.clone()),
+        }
+    }
+}
+
+pub struct Interviews {
+    root: PathBuf,
+    lease: StoreLease,
+}
+impl Interviews {
+    pub fn begin(&self) -> Result<crate::interview_log::InterviewLog> {
+        self.lease.check()?;
+        crate::interview_log::InterviewLog::create(&self.root)
+    }
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 //! Linux Ember coordinator transport, verified device admission and interview evidence.
 pub mod admin;
+pub mod adopt;
 pub mod ash;
 pub mod buttons;
 pub mod catalogue_evidence;

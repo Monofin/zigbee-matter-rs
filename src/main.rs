@@ -212,6 +212,7 @@ fn read_manifest(dir: &std::path::Path) -> Result<Vec<u8>> {
 const USAGE: &str = "\
 Usage: zigbee-matter STATE_DIR
        zigbee-matter --interview STATE_DIR
+       zigbee-matter --adopt CANDIDATES STATE_DIR
        zigbee-matter --check-config STATE_DIR
        zigbee-matter --check-restore BACKUP_DIR
        zigbee-matter --adopt-identity STATE_DIR
@@ -240,8 +241,14 @@ async fn main() -> Result<()> {
         [flag, source, _] if flag == "--import-ias" => Some(std::path::Path::new(source)),
         _ => None,
     };
+    let adopt = match args.as_slice() {
+        [flag, source, _] if flag == "--adopt" => Some(ember_coordinator::adopt::load_candidates(
+            std::path::Path::new(source),
+        )?),
+        _ => None,
+    };
     let (path, check_only, admit, adopt_identity) = match args.as_slice() {
-        [_, _, path] if admin.is_some() => (path, false, false, false),
+        [_, _, path] if admin.is_some() || adopt.is_some() => (path, false, false, false),
         [_, _, path] if import_ias.is_some() => (path, false, false, false),
         [flag, db, lights, report] if flag == "--describe" => {
             let facts = catalogue::describe(db.as_ref(), lights.as_ref(), report.as_ref())?;
@@ -293,7 +300,11 @@ async fn main() -> Result<()> {
         sources,
         routes,
         service_profiles,
-    } = validate(&dir, &read_manifest(&dir)?, admit || admin.is_some())?;
+    } = validate(
+        &dir,
+        &read_manifest(&dir)?,
+        admit || admin.is_some() || adopt.is_some(),
+    )?;
     if check_only {
         identity::reconcile(&dir, &config.instance_id, &sources, false, false)?;
         println!("Instance configuration valid");
@@ -313,7 +324,7 @@ async fn main() -> Result<()> {
         .as_ref()
         .map(|plan| operator::inventory(&dir, &sources, &config.service_interviews, plan))
         .transpose()?;
-    if !admit && admin.is_none() {
+    if !admit && admin.is_none() && adopt.is_none() {
         identity::reconcile(&dir, &config.instance_id, &sources, true, adopt_identity)?;
     }
     if adopt_identity {
@@ -324,6 +335,7 @@ async fn main() -> Result<()> {
         server.persist_in(&dir)?;
     }
     let mut interview_log = admit.then(|| store.begin_interview()).transpose()?;
+    let adoption = adopt.map(|c| (c, store.interviews()));
     let enrollment = store.ias()?;
     let mut startup = Startup::new(store);
     let flow = if config.hardware_flow {
@@ -357,6 +369,25 @@ async fn main() -> Result<()> {
         if let Some(log) = interview_log.as_mut() {
             interview::interview_for_admission(&mut radio, |obs| log.record(obs)).await?;
             eprintln!("Interview completed and pairing closed");
+            return Ok(());
+        }
+        if let Some((candidates, interviews)) = adoption {
+            println!("ADOPT: {} candidate devices; Zigbee joining stays closed", candidates.len());
+            let left = ember_coordinator::adopt::run(
+                &mut radio,
+                &interviews,
+                candidates,
+                Duration::from_secs(600),
+            )
+            .await?;
+            if left.is_empty() {
+                eprintln!("Adoption complete");
+            } else {
+                eprintln!(
+                    "Adoption incomplete; run again to finish: {}",
+                    left.iter().map(|i| format!("{i:016x}")).collect::<Vec<_>>().join(", ")
+                );
+            }
             return Ok(());
         }
         if let (Some(plan), Some(inventory)) = (&admin, &admin_inventory) {
