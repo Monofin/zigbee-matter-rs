@@ -7,8 +7,7 @@ mod destination;
 mod ezsp19;
 mod frame;
 pub(crate) use destination::{
-    Destination, DestinationRetired, QueryReservation, SenderGuard,
-    locally_refused, valid_pair,
+    Destination, DestinationRetired, QueryReservation, SenderGuard, locally_refused, valid_pair,
 };
 mod v13;
 use crate::serial::{Serial, WriteOutcome};

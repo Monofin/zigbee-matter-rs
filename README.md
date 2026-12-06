@@ -45,6 +45,8 @@ Original code is available under **MIT OR Apache-2.0**. See the [upstream notice
 
 For Zigbee firmware updates, see the [approved-image catalogue, device approval and cancellation commands](docs/OTA.md).
 
+To add a device to a Zigbee group or change its bindings, see [Zigbee group and binding administration](docs/ZIGBEE-ADMIN.md).
+
 ## Device ports
 
 | Function | Current implementation |
