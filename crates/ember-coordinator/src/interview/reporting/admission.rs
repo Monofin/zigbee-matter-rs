@@ -203,6 +203,26 @@ fn candidates(ep: u8, descriptor: &Descriptor) -> BTreeMap<u16, Vec<Attribute>> 
     clusters
 }
 
+/// Command clusters a switch, remote or sensor uses to signal input. Without a
+/// binding the device sends them wherever its own table points (often nowhere,
+/// or a group the coordinator is not in), so input silently never arrives.
+const COMMAND_OUTPUTS: [u16; 4] = [6, 8, 5, 0x0300];
+
+/// Bind each command output the coordinator can receive: a reviewed button's
+/// own binding first, then every standard command client on the endpoint.
+fn command_outputs(button: Option<(u16, u8)>, descriptor: &Descriptor) -> Vec<(u16, u8)> {
+    let mut outputs: Vec<(u16, u8)> = button.into_iter().collect();
+    for cluster in COMMAND_OUTPUTS {
+        if descriptor.clients.contains(&cluster)
+            && accepts_cluster(1, cluster, zigbee_zcl::Direction::ClientToServer)
+            && !outputs.iter().any(|(bound, _)| *bound == cluster)
+        {
+            outputs.push((cluster, 1));
+        }
+    }
+    outputs
+}
+
 pub(in crate::interview) async fn admitted(
     link: &mut impl InterviewIo,
     node: u16,
@@ -225,10 +245,12 @@ pub(in crate::interview) async fn admitted(
         {
             continue;
         }
-        if let Some((cluster, destination_endpoint)) = evidence
-            .input(ep, &descriptor)?
-            .and_then(|button| button.command_binding())
-        {
+        for (cluster, destination_endpoint) in command_outputs(
+            evidence
+                .input(ep, &descriptor)?
+                .and_then(|button| button.command_binding()),
+            &descriptor,
+        ) {
             let seq = evidence
                 .last_request
                 .map_or(FIRST_SEQUENCE, |s| s.wrapping_add(1));
