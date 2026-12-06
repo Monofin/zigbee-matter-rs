@@ -609,7 +609,6 @@ impl Routes {
             }
             wanted.insert((s.endpoint, cluster));
         }
-        ensure!(!kinds.is_empty(), "empty source list");
         ensure!(
             tuya.0
                 .keys()

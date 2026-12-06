@@ -352,11 +352,14 @@ pub async fn run(
             )
         })
         .collect();
-    let awake: Vec<u64> = pending
+    // Known routers first; devices of unknown type get one immediate try.
+    let mut awake: Vec<(bool, u64)> = pending
         .values()
         .filter(|p| p.candidate.awake != Some(false))
-        .map(|p| p.candidate.ieee)
+        .map(|p| (p.candidate.awake.is_none(), p.candidate.ieee))
         .collect();
+    awake.sort_unstable();
+    let awake = awake.into_iter().map(|(_, ieee)| ieee);
     // An awake device that fails here stays pending: its next frame retries it.
     for ieee in awake {
         let p = pending.get_mut(&ieee).expect("listed");
