@@ -26,10 +26,10 @@
 //! type implements directly — `&on_off_handler` doubles as both a
 //! data-model chain entry and a scenes-registry entry.
 //!
-//! [`ScenesState`] holds the per-device scene table and per-fabric
-//! `CurrentScene` bookkeeping; the table is persisted as a single
-//! TLV blob under [`SCENES_KEY`] on every successful mutation, and
-//! re-hydrated on startup via [`ScenesState::load_persist`], driven by
+//! [`ScenesState`] holds independent endpoint scene tables and per-fabric
+//! `CurrentScene` bookkeeping. Each endpoint has its own durable bounded
+//! partition. Old scenes without a verifiable fabric owner stay quarantined. Tables are
+//! re-hydrated via [`ScenesState::load_persist`], driven by
 //! the [`LifecycleOp::Startup`] lifecycle operation the handler receives
 //! (deliver it by calling `InteractionModel::startup` once at startup).
 //!
@@ -37,15 +37,18 @@
 //! the wire are accepted and discarded.
 
 use crate::CommandPermit;
+#[path = "scene_store.rs"]
+mod scene_store;
 use core::future::{Future, ready};
 use core::num::NonZeroU8;
+use scene_store::SceneStore;
 
 use rs_matter::dm::{
     ArrayAttributeRead, AttrId, Cluster, ClusterId, Dataver, EndptId, GroupMembership,
     HandlerContext, InvokeContext, LifecycleOp, ReadContext, SceneId,
 };
 use rs_matter::error::{Error, ErrorCode};
-use rs_matter::persist::{KvBlobStore, KvBlobStoreAccess, Persist};
+use rs_matter::persist::KvBlobStoreAccess;
 use rs_matter::tlv::{
     FromTLV, Nullable, OptionalBuilder, TLV, TLVArray, TLVBuilder, TLVBuilderParent, TLVElement,
     TLVSequence, TLVTag, TLVWrite, TLVWriteParent, TlvError, TlvErrorCode, ToTLV,
@@ -69,20 +72,93 @@ const SC_CONSTRAINT_ERROR: u8 = 0x87;
 /// Reserved (invalid) `SceneID` value per Matter Core Spec.
 const RESERVED_SCENE_ID: SceneId = 0xFF;
 
-/// `SceneID` 0 is reserved for the Global Scene; never valid in
-/// add/view/remove/store/recall/copy.
+/// `SceneID` 0 is reserved for the Global Scene only within group 0.
 const GLOBAL_SCENE_ID: SceneId = 0;
+
+fn reserved_scene(group: u16, scene: SceneId) -> bool {
+    scene == RESERVED_SCENE_ID || (group == 0 && scene == GLOBAL_SCENE_ID)
+}
 
 /// Maximum legal `AddScene.TransitionTime` in milliseconds
 /// (60 000 seconds / 1000 minutes per Matter Core Spec).
 const MAX_TRANSITION_TIME_MS: u32 = 60_000_000;
 
-/// Default max length of the serialized `ExtensionFieldSetStructs`
-/// payload on a single scene record. ColorControl scenes are the
-/// largest realistic case at ~100 B; OnOff + LevelControl scenes are
-/// ~16 B. Bumpable via the `M` const generic on [`ScenesState`] /
-/// [`ScenesHandler`]; total RAM cost is `N * M`.
-pub const MAX_EXT_FIELDS_LEN: usize = 128;
+/// Maximum encoded extension fields for one scene, including On/Off, Level
+/// (current level and frequency) and all nine Color Control fields together.
+/// The full-table storage test checks this budget against the actual KV buffer.
+pub const MAX_EXT_FIELDS_LEN: usize = 192;
+
+/// Private implementation data captured atomically with the public scene fields.
+/// This is never emitted by ViewScene. The registry owns its versioned format;
+/// it is copied, persisted and removed with the fabric-scoped scene record.
+pub type SceneData = Vec<u8, 16>;
+
+/// Encode the array contents, including its closing marker. A full field set
+/// must fit before StoreScene can replace an existing record.
+fn capture_scene_fields(
+    registry: &impl SceneClusters,
+    endpoint: EndptId,
+    buf: &mut [u8],
+) -> Result<(usize, SceneData), Error> {
+    let mut writer = WriteBuf::new(buf);
+    let parent = TLVWriteParent::new("StoreScene EFS", &mut writer);
+    registry.capture(endpoint, parent)?;
+    writer.end_container()?;
+    Ok((writer.get_tail(), registry.capture_data(endpoint)?))
+}
+
+/// Matter AddScene uses the last repeated cluster and the last repeated
+/// attribute within that cluster. Canonicalise before validating or dispatching
+/// so an earlier duplicate cannot cause an extra physical command on recall.
+fn canonical_scene_fields(raw: &[u8], output: &mut [u8]) -> Result<usize, Error> {
+    use std::collections::BTreeMap;
+    let mut clusters = BTreeMap::new();
+    for field in TLVSequence(raw).iter() {
+        let field = ExtensionFieldSetStruct::new(field?);
+        let mut attributes = BTreeMap::new();
+        for attribute in field.attribute_value_list()?.iter() {
+            let attribute = attribute?;
+            attributes.insert(
+                attribute.attribute_id()?,
+                (
+                    attribute.value_unsigned_8()?,
+                    attribute.value_signed_8()?,
+                    attribute.value_unsigned_16()?,
+                    attribute.value_signed_16()?,
+                    attribute.value_unsigned_32()?,
+                    attribute.value_signed_32()?,
+                    attribute.value_unsigned_64()?,
+                    attribute.value_signed_64()?,
+                ),
+            );
+        }
+        clusters.insert(field.cluster_id()?, attributes);
+    }
+    let mut writer = WriteBuf::new(output);
+    let mut parent = TLVWriteParent::new("AddScene EFS", &mut writer);
+    for (cluster, attributes) in clusters {
+        let efs =
+            ExtensionFieldSetStructBuilder::new(parent, &TLVTag::Anonymous)?.cluster_id(cluster)?;
+        let mut array = efs.attribute_value_list()?;
+        for (attribute, value) in attributes {
+            array = array
+                .push()?
+                .attribute_id(attribute)?
+                .value_unsigned_8(value.0)?
+                .value_signed_8(value.1)?
+                .value_unsigned_16(value.2)?
+                .value_signed_16(value.3)?
+                .value_unsigned_32(value.4)?
+                .value_signed_32(value.5)?
+                .value_unsigned_64(value.6)?
+                .value_signed_64(value.7)?
+                .end()?;
+        }
+        parent = array.end()?.end()?;
+    }
+    writer.end_container()?;
+    Ok(writer.get_tail())
+}
 
 /// Per-cluster scene capture + apply trait. Implemented directly on
 /// the cluster's handler type (e.g. `OnOffHandler`) so the same
@@ -182,6 +258,9 @@ pub enum SceneProgress {
 }
 
 pub trait SceneClusters: MaybeSendSync {
+    fn capture_data(&self, _endpoint: EndptId) -> Result<SceneData, Error> {
+        Ok(SceneData::new())
+    }
     fn reserve(&self, _endpoint: EndptId) -> Result<Option<CommandPermit>, Error> {
         Ok(None)
     }
@@ -201,8 +280,10 @@ pub trait SceneClusters: MaybeSendSync {
         avps: &TLVArray<'_, AttributeValuePairStruct<'_>>,
         transition: u32,
         _permit: Option<&CommandPermit>,
+        data: &[u8],
     ) -> Result<bool, Error> {
-        self.apply(ctx, endpoint, cluster, avps, transition).await
+        self.apply(ctx, endpoint, cluster, avps, transition, data)
+            .await
     }
 
     /// Emit one EFS struct per registered cluster whose
@@ -226,6 +307,7 @@ pub trait SceneClusters: MaybeSendSync {
         _cluster_id: ClusterId,
         _avp_list: &TLVArray<'_, AttributeValuePairStruct<'_>>,
         _transition_time_ms: u32,
+        _data: &[u8],
     ) -> Result<(), Error> {
         Ok(())
     }
@@ -236,6 +318,7 @@ pub trait SceneClusters: MaybeSendSync {
         _endpoint_id: EndptId,
         _cluster_id: ClusterId,
         _avps: &TLVArray<'_, AttributeValuePairStruct<'_>>,
+        _data: &[u8],
     ) -> Result<bool, Error> {
         Ok(false)
     }
@@ -245,8 +328,9 @@ pub trait SceneClusters: MaybeSendSync {
         ep: EndptId,
         cl: ClusterId,
         avps: &TLVArray<'_, AttributeValuePairStruct<'_>>,
+        data: &[u8],
     ) -> Result<SceneProgress, Error> {
-        Ok(if self.matches_current(ep, cl, avps)? {
+        Ok(if self.matches_current(ep, cl, avps, data)? {
             SceneProgress::Complete
         } else {
             SceneProgress::Invalidated
@@ -263,6 +347,7 @@ pub trait SceneClusters: MaybeSendSync {
         cluster_id: ClusterId,
         avp_list: &TLVArray<'_, AttributeValuePairStruct<'_>>,
         transition_time_ms: u32,
+        data: &[u8],
     ) -> impl Future<Output = Result<bool, Error>> + MaybeSend;
 }
 
@@ -282,6 +367,7 @@ impl SceneClusters for () {
         _cluster_id: ClusterId,
         _avp_list: &TLVArray<'_, AttributeValuePairStruct<'_>>,
         _transition_time_ms: u32,
+        _data: &[u8],
     ) -> impl Future<Output = Result<bool, Error>> {
         ready(Ok(false))
     }
@@ -321,13 +407,21 @@ where
         cluster_id: ClusterId,
         avp_list: &TLVArray<'_, AttributeValuePairStruct<'_>>,
         transition_time_ms: u32,
+        data: &[u8],
     ) -> Result<bool, Error> {
         if H::CLUSTER_ID == cluster_id && self.0.endpoint_id() == endpoint_id {
             self.0.apply(ctx, avp_list, transition_time_ms).await?;
             Ok(true)
         } else {
             self.1
-                .apply(ctx, endpoint_id, cluster_id, avp_list, transition_time_ms)
+                .apply(
+                    ctx,
+                    endpoint_id,
+                    cluster_id,
+                    avp_list,
+                    transition_time_ms,
+                    data,
+                )
                 .await
         }
     }
@@ -398,6 +492,7 @@ pub struct SceneEntry<const M: usize = MAX_EXT_FIELDS_LEN> {
     /// returns). Spliced back at the response tag by `ViewScene` /
     /// `CopyScene`. Empty ⇒ no captured fields.
     extension_fields: Vec<u8, M>,
+    data: SceneData,
 }
 
 impl<const M: usize> SceneEntry<M> {
@@ -432,6 +527,7 @@ impl<const M: usize> SceneEntry<M> {
             scene_id,
             transition_time,
             extension_fields <- Vec::init(),
+            data <- Vec::init(),
         })
     }
 }
@@ -444,7 +540,7 @@ impl<const M: usize> SceneEntry<M> {
 /// scene is removed — and `valid` carries `SceneValid` directly.
 /// `endpoint_id` lets [`SceneInvalidator`] flip `valid → false`
 /// per-endpoint without touching other endpoints' recalled scenes.
-#[derive(Debug, Clone, Copy, FromTLV, ToTLV)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, FromTLV, ToTLV)]
 struct CurrentScene {
     fab_idx: NonZeroU8,
     endpoint_id: EndptId,
@@ -479,13 +575,11 @@ impl<const N: usize, const M: usize> ScenesStateInner<N, M> {
     }
 }
 
-/// Caller-owned per-device Scenes state — the scene table plus
-/// per-fabric `CurrentScene` bookkeeping. Shared across all endpoints
-/// exposing the cluster.
+/// Caller-owned Scenes state with independently bounded endpoint tables and
+/// per-fabric `CurrentScene` bookkeeping. Only changed endpoint data is stored.
 ///
 /// Const generics:
-/// - `N` — total scene-table capacity (rows across all fabrics +
-///   endpoints).
+/// - `N` — scene-table capacity per endpoint, shared by its fabrics.
 /// - `M` — per-scene EFS blob capacity in bytes. Bump it when
 ///   wiring ColorControl into a multi-feature deployment whose
 ///   captured EFS exceeds [`MAX_EXT_FIELDS_LEN`]. Total static RAM
@@ -501,29 +595,42 @@ pub struct ScenesState<const N: usize, const M: usize = MAX_EXT_FIELDS_LEN> {
     pending: std::cell::RefCell<std::collections::BTreeMap<EndptId, PendingRecall<M>>>,
     table_epochs: std::cell::RefCell<std::collections::BTreeMap<(NonZeroU8, EndptId), u64>>,
     wake: tokio::sync::watch::Sender<u64>,
-    inner: Mutex<RefCell<ScenesStateInner<N, M>>>,
+    inner: Mutex<RefCell<SceneStore<N, M>>>,
 }
 
 impl<const N: usize, const M: usize> ScenesState<N, M> {
     pub fn new() -> Self {
+        Self::for_endpoints([])
+    }
+
+    pub fn for_endpoints(endpoints: impl IntoIterator<Item = u16>) -> Self {
         Self {
             pending: Default::default(),
             table_epochs: Default::default(),
             wake: tokio::sync::watch::channel(0).0,
-            inner: Mutex::new(RefCell::new(ScenesStateInner::new())),
+            inner: Mutex::new(RefCell::new(SceneStore::new(endpoints))),
         }
     }
 
-    /// In-place initializer.
+    fn version(&self) -> u32 {
+        self.inner.lock(|cell| {
+            cell.borrow().tables.values().fold(0u32, |version, table| {
+                version.wrapping_add(table.info_dataver)
+            })
+        })
+    }
 
     /// Take the lock and run `f` against the mutable inner state.
-    fn with<F, R>(&self, f: F) -> R
+    fn with<F, R>(&self, endpoint: u16, f: F) -> R
     where
         F: FnOnce(&mut ScenesStateInner<N, M>) -> R,
     {
         self.inner.lock(|cell| {
             let mut inner = cell.borrow_mut();
-            f(&mut inner)
+            f(inner
+                .tables
+                .entry(endpoint)
+                .or_insert_with(ScenesStateInner::new))
         })
     }
 }
@@ -563,7 +670,7 @@ impl<T: SceneInvalidator + ?Sized> SceneInvalidator for &T {
 
 impl<const N: usize, const M: usize> SceneInvalidator for ScenesState<N, M> {
     fn scenable_attribute_changed(&self, endpoint_id: EndptId) {
-        self.with(|inner| {
+        self.with(endpoint_id, |inner| {
             let mut bumped = false;
             for c in inner.current_per_fabric.iter_mut() {
                 if c.valid && c.endpoint_id == endpoint_id {
@@ -578,10 +685,9 @@ impl<const N: usize, const M: usize> SceneInvalidator for ScenesState<N, M> {
     }
 }
 
-// TLV round-trip used by the persistence layer. The whole
-// `ScenesStateInner` is persisted as a single TLV struct under
-// `SCENES_KEY`. `info_dataver` is not persisted (the public `Dataver`
-// is re-randomized at boot anyway).
+// TLV round-trip for each independently persisted endpoint table. The legacy
+// shared SCENES_KEY uses the same inner encoding, but has no verified owner.
+// `info_dataver` is not persisted (the public Dataver is randomized at boot).
 //
 // Hand-rolled because the inner types are const-generic and the
 // derive macro doesn't yet support that. The on-disk shape is
@@ -600,6 +706,7 @@ impl<const M: usize> ToTLV for SceneEntry<M> {
         // array-of-u8 (which is what the blanket `Vec<u8, M>: ToTLV`
         // would emit).
         tw.str(&TLVTag::Context(5), &self.extension_fields)?;
+        tw.str(&TLVTag::Context(6), &self.data)?;
         tw.end_container()
     }
 
@@ -617,6 +724,13 @@ impl<'a, const M: usize> FromTLV<'a> for SceneEntry<M> {
         extension_fields
             .extend_from_slice(s.ctx(5)?.str()?)
             .map_err(|_| TlvErrorCode::CapacityExceeded)?;
+        let mut data = SceneData::new();
+        // Older persisted scenes have no implementation supplement.
+        let stored = s.find_ctx(6)?;
+        if !stored.is_empty() {
+            data.extend_from_slice(stored.str()?)
+                .map_err(|_| TlvErrorCode::CapacityExceeded)?;
+        }
         Ok(Self {
             fab_idx: NonZeroU8::from_tlv(&s.ctx(0)?)?,
             endpoint_id: EndptId::from_tlv(&s.ctx(1)?)?,
@@ -624,6 +738,7 @@ impl<'a, const M: usize> FromTLV<'a> for SceneEntry<M> {
             scene_id: SceneId::from_tlv(&s.ctx(3)?)?,
             transition_time: u32::from_tlv(&s.ctx(4)?)?,
             extension_fields,
+            data,
         })
     }
 }
@@ -665,7 +780,7 @@ impl<const N: usize, const M: usize> ScenesState<N, M> {
         group: Option<u16>,
     ) -> Result<(), Error> {
         let selected = |id: u16| group.map_or(id != 0, |group| group == id);
-        let has_state = self.with(|inner| {
+        let has_state = self.with(endpoint, |inner| {
             inner.table.iter().any(|entry| {
                 entry.fab_idx == fabric && entry.endpoint_id == endpoint && selected(entry.group_id)
             }) || inner.current_per_fabric.iter().any(|entry| {
@@ -675,7 +790,7 @@ impl<const N: usize, const M: usize> ScenesState<N, M> {
         if !has_state {
             return Ok(());
         }
-        self.transaction(ctx, |inner| {
+        self.transaction(ctx, endpoint, |inner| {
             inner.table.retain(|entry| {
                 !(entry.fab_idx == fabric
                     && entry.endpoint_id == endpoint
@@ -693,77 +808,18 @@ impl<const N: usize, const M: usize> ScenesState<N, M> {
         Ok(())
     }
 
-    /// Re-hydrate the scene table and per-fabric `CurrentScene`
-    /// bookkeeping from `store` under [`SCENES_KEY`]. A missing key
-    /// (first boot or cleared persistence) leaves the registry empty.
-    ///
-    /// Called on startup via the [`LifecycleOp::Startup`] lifecycle operation
-    /// delivered to the [`ScenesHandler`] borrowing this state.
-    fn load_persist<S: KvBlobStoreAccess>(&self, kv: S) -> Result<(), Error> {
-        let Some(loaded) = Persist::strict(kv).load_tlv::<ScenesStateInner<N, M>>(SCENES_KEY)?
-        else {
-            // Reset to empty so a `load_persist` after a key
-            // `remove` is deterministic.
-            self.with(|inner| {
-                inner.table.clear();
-                inner.current_per_fabric.clear();
-            });
-            return Ok(());
-        };
-
-        let entries = loaded.table.len();
-
-        self.with(|inner| {
-            inner.table = loaded.table;
-            inner.current_per_fabric = loaded.current_per_fabric;
-            for current in &mut inner.current_per_fabric {
-                current.valid = false;
-            }
-            inner.bump_info_dataver();
-        });
-
-        eprintln!("Loaded Scenes state from storage ({} entries)", entries);
-
-        Ok(())
+    pub(crate) fn load_persist(&self, kv: impl KvBlobStoreAccess) -> Result<(), Error> {
+        self.inner.lock(|cell| cell.borrow_mut().load(kv))
     }
 
-    /// Reset the scene table and per-fabric `CurrentScene` bookkeeping to
-    /// empty and remove the persisted blob from `store` (under [`SCENES_KEY`]).
-    ///
-    /// Called on factory reset via the [`LifecycleOp::FactoryReset`] lifecycle
-    /// operation delivered to the [`ScenesHandler`] borrowing this state.
-    fn reset_persist<S: KvBlobStore>(&self, mut store: S, buf: &mut [u8]) -> Result<(), Error> {
-        store.remove(SCENES_KEY, buf)?;
-        self.with(|inner| {
-            inner.table.clear();
-            inner.current_per_fabric.clear();
-            inner.bump_info_dataver();
-        });
+    fn revoke(&self, kv: impl KvBlobStoreAccess, fabric: Option<NonZeroU8>) -> Result<(), Error> {
+        self.inner
+            .lock(|cell| cell.borrow_mut().remove_fabric(kv, fabric))?;
+        self.pending
+            .borrow_mut()
+            .retain(|_, pending| fabric.is_some_and(|fab| pending.record.fab_idx != fab));
+        self.wake.send_modify(|v| *v = v.wrapping_add(1));
         Ok(())
-    }
-
-    /// Drop every scene-table row and `CurrentScene` slot belonging to
-    /// `fab_idx`, returning whether anything was removed.
-    ///
-    /// Called on fabric removal via the [`LifecycleOp::FabricRemoval`]
-    /// lifecycle operation delivered to the [`ScenesHandler`] instance(s)
-    /// borrowing this state. Idempotent, since each borrowing handler
-    /// instance receives the (broadcast) lifecycle operation.
-    #[cfg(test)]
-    fn remove_for_fabric(&self, fab_idx: NonZeroU8) -> bool {
-        self.with(|inner| {
-            let before = inner.table.len() + inner.current_per_fabric.len();
-
-            inner.table.retain(|entry| entry.fab_idx != fab_idx);
-            inner.current_per_fabric.retain(|c| c.fab_idx != fab_idx);
-
-            let removed = inner.table.len() + inner.current_per_fabric.len() < before;
-            if removed {
-                inner.bump_info_dataver();
-            }
-
-            removed
-        })
     }
 
     /// Stage and persist before publishing the mutation. No `.await` occurs
@@ -771,18 +827,30 @@ impl<const N: usize, const M: usize> ScenesState<N, M> {
     fn transaction<C: HandlerContext>(
         &self,
         ctx: &C,
+        endpoint: u16,
         change: impl FnOnce(&mut ScenesStateInner<N, M>) -> Result<u8, Error>,
     ) -> Result<u8, Error> {
-        self.with(|inner| {
+        self.inner.lock(|cell| {
+            let mut store = cell.borrow_mut();
+            let inner = store
+                .tables
+                .get(&endpoint)
+                .ok_or(ErrorCode::InvalidState)?
+                .clone();
             let mut staged = inner.clone();
             let status = change(&mut staged)?;
-            if status != 0 {
+            // CopyAll keeps successful earlier copies if a later copy runs
+            // out of room. A failed operation with no changes remains a no-op.
+            if status != 0
+                && staged.table == inner.table
+                && staged.current_per_fabric == inner.current_per_fabric
+            {
                 return Ok(status);
             }
             // Table/count changes need a new version even when no recalled
             // scene matches and the mutation did not invalidate a valid scene.
             staged.bump_info_dataver();
-            Persist::strict(ctx.kv()).store_tlv(SCENES_KEY, &staged)?;
+            store.save(ctx.kv(), endpoint, &staged)?;
             let keys = Iterator::chain(inner.table.iter(), staged.table.iter())
                 .map(|entry| (entry.fab_idx, entry.endpoint_id))
                 .collect::<std::collections::BTreeSet<_>>();
@@ -800,9 +868,9 @@ impl<const N: usize, const M: usize> ScenesState<N, M> {
                     *epoch = epoch.wrapping_add(1);
                 }
             }
-            *inner = staged;
+            store.tables.insert(endpoint, staged);
             self.wake.send_modify(|v| *v = v.wrapping_add(1));
-            Ok(0)
+            Ok(status)
         })
     }
 }
@@ -997,14 +1065,6 @@ where
         scene_to: SceneId,
         copy_all: bool,
     ) -> u8 {
-        // Per-fab capacity gate up front: at-cap rejects the copy
-        // even when the destination already exists and would
-        // otherwise be a no-growth overwrite. Matches chip's
-        // reference.
-        if Self::remaining_capacity_for_fab(inner, fab_idx) == 0 {
-            return SC_INSUFFICIENT_SPACE;
-        }
-
         let mut found_source = false;
         let mut idx = 0;
         while idx < inner.table.len() {
@@ -1020,6 +1080,7 @@ where
                 let src_scene_id = src.scene_id;
                 let src_transition_time = src.transition_time;
                 let src_extension_fields = src.extension_fields.clone();
+                let src_data = src.data.clone();
                 let target_scene_id = if copy_all { src_scene_id } else { scene_to };
 
                 // Upsert into (fab, ep, group_to, target_scene_id).
@@ -1030,6 +1091,7 @@ where
                 {
                     inner.table[pos].transition_time = src_transition_time;
                     inner.table[pos].extension_fields = src_extension_fields;
+                    inner.table[pos].data = src_data;
                 } else {
                     // Re-check per-fab capacity for each new push —
                     // earlier pushes in this loop may have exhausted
@@ -1047,12 +1109,21 @@ where
                             scene_id: target_scene_id,
                             transition_time: src_transition_time,
                             extension_fields: src_extension_fields,
+                            data: src_data,
                         })
                         .is_err()
                     {
                         return SC_INSUFFICIENT_SPACE;
                     }
                 }
+
+                Self::invalidate_current_if_match_scene(
+                    inner,
+                    fab_idx,
+                    endpoint_id,
+                    group_to,
+                    target_scene_id,
+                );
 
                 // Single-scene mode copies exactly one entry.
                 if !copy_all {
@@ -1066,19 +1137,6 @@ where
             return SC_NOT_FOUND;
         }
 
-        // Invalidate `CurrentScene` only if the copy actually
-        // touched the recalled scene.
-        if copy_all {
-            Self::invalidate_current_if_match_group(inner, fab_idx, endpoint_id, group_to);
-        } else {
-            Self::invalidate_current_if_match_scene(
-                inner,
-                fab_idx,
-                endpoint_id,
-                group_to,
-                scene_to,
-            );
-        }
         0
     }
 
@@ -1103,7 +1161,7 @@ where
         // (the `current_per_fabric` slot persists past invalidation
         // so the row stays present after the last scene is removed).
         let (has_state, scene_count, cur_group, cur_scene, valid, remaining) =
-            self.state.with(|inner| {
+            self.state.with(endpoint_id, |inner| {
                 let count = inner
                     .table
                     .iter()
@@ -1167,10 +1225,7 @@ where
 
         // Bad request shape (reserved scene id or oversized
         // transition) takes precedence over the group-table check.
-        if scene_id == GLOBAL_SCENE_ID
-            || scene_id == RESERVED_SCENE_ID
-            || transition_time > MAX_TRANSITION_TIME_MS
-        {
+        if reserved_scene(group_id, scene_id) || transition_time > MAX_TRANSITION_TIME_MS {
             return response
                 .status(SC_CONSTRAINT_ERROR)?
                 .group_id(group_id)?
@@ -1197,52 +1252,50 @@ where
             None => &[],
         };
 
-        // Every AVP referencing a registered cluster must be
-        // scenable on that cluster — otherwise `INVALID_COMMAND`.
-        // Unregistered clusters are lenient: store the bytes,
-        // silently skip on recall (matches chip on firmware
-        // downgrade).
-        if let Some(ref efs_array) = efs_array_opt {
-            for efs in efs_array.iter() {
-                let efs = efs?;
-                let cid = efs.cluster_id()?;
-                for avp in efs.attribute_value_list()?.iter() {
-                    let avp = avp?;
-                    let aid = avp.attribute_id()?;
-                    if let Some(false) = self.clusters.check_scenable(cid, aid) {
-                        return response
-                            .status(SC_INVALID_COMMAND)?
-                            .group_id(group_id)?
-                            .scene_id(scene_id)?
-                            .end();
-                    }
-                }
-                self.clusters.validate(
-                    endpoint_id,
-                    cid,
-                    &efs.attribute_value_list()?,
-                    transition_time,
-                )?;
+        let mut canonical = [0u8; M];
+        let len = match canonical_scene_fields(raw, &mut canonical) {
+            Ok(len) => len,
+            Err(error)
+                if matches!(error.code(), ErrorCode::NoSpace | ErrorCode::BufferTooSmall) =>
+            {
+                return response
+                    .status(SC_INSUFFICIENT_SPACE)?
+                    .group_id(group_id)?
+                    .scene_id(scene_id)?
+                    .end();
             }
+            Err(_) => {
+                return response
+                    .status(SC_INVALID_COMMAND)?
+                    .group_id(group_id)?
+                    .scene_id(scene_id)?
+                    .end();
+            }
+        };
+        let raw = &canonical[..len];
+        for efs in TLVSequence(raw).iter() {
+            let efs = ExtensionFieldSetStruct::new(efs?);
+            let cid = efs.cluster_id()?;
+            for avp in efs.attribute_value_list()?.iter() {
+                let aid = avp?.attribute_id()?;
+                if let Some(false) = self.clusters.check_scenable(cid, aid) {
+                    return response
+                        .status(SC_INVALID_COMMAND)?
+                        .group_id(group_id)?
+                        .scene_id(scene_id)?
+                        .end();
+                }
+            }
+            self.clusters.validate(
+                endpoint_id,
+                cid,
+                &efs.attribute_value_list()?,
+                transition_time,
+                &[],
+            )?;
         }
 
-        // The field sets go back to the peers as they are, so all of their
-        // elements must read, e.g. their strings must be valid UTF-8
-        for tlv in TLVSequence(raw).tlv_iter() {
-            tlv.map_err(|_| ErrorCode::InvalidCommand)?;
-        }
-
-        // An oversized EFS payload is a per-scene capacity failure,
-        // surfaced via `SC_INSUFFICIENT_SPACE` (not a transaction error).
-        if raw.len() > M {
-            return response
-                .status(SC_INSUFFICIENT_SPACE)?
-                .group_id(group_id)?
-                .scene_id(scene_id)?
-                .end();
-        }
-
-        let status_code = self.state.transaction(ctx, |inner| {
+        let status_code = self.state.transaction(ctx, endpoint_id, |inner| {
             Self::upsert_scene(
                 inner,
                 fab_idx,
@@ -1302,6 +1355,7 @@ where
             // Mutate the existing slot in place.
             inner.table[pos].transition_time = transition_time;
             inner.table[pos].extension_fields.clear();
+            inner.table[pos].data.clear();
             fill(&mut inner.table[pos].extension_fields)?;
             Self::invalidate_current_if_match_scene(
                 inner,
@@ -1353,8 +1407,8 @@ where
         let group_id = request.group_id()?;
         let scene_id = request.scene_id()?;
 
-        // `SceneID = 0x00` (Global Scene) and `0xFF` are reserved.
-        if scene_id == GLOBAL_SCENE_ID || scene_id == RESERVED_SCENE_ID {
+        // Only (group 0, scene 0) and every scene 0xff are reserved.
+        if reserved_scene(group_id, scene_id) {
             return response
                 .status(SC_CONSTRAINT_ERROR)?
                 .group_id(group_id)?
@@ -1381,7 +1435,7 @@ where
         // Build the response inside the lock so the stored
         // `extension_fields` slice can be spliced without cloning.
         // The builder chain is sync; holding the mutex is fine.
-        self.state.with(|inner| -> Result<P, Error> {
+        self.state.with(endpoint_id, |inner| -> Result<P, Error> {
             let entry = inner
                 .table
                 .iter()
@@ -1439,8 +1493,8 @@ where
         let group_id = request.group_id()?;
         let scene_id = request.scene_id()?;
 
-        // `SceneID = 0x00` (Global Scene) and `0xFF` are reserved.
-        if scene_id == GLOBAL_SCENE_ID || scene_id == RESERVED_SCENE_ID {
+        // Only (group 0, scene 0) and every scene 0xff are reserved.
+        if reserved_scene(group_id, scene_id) {
             return response
                 .status(SC_CONSTRAINT_ERROR)?
                 .group_id(group_id)?
@@ -1456,7 +1510,7 @@ where
                 .end();
         }
 
-        let status: u8 = self.state.transaction(ctx, |inner| {
+        let status: u8 = self.state.transaction(ctx, endpoint_id, |inner| {
             if let Some(pos) = inner
                 .table
                 .iter()
@@ -1504,7 +1558,7 @@ where
                 .end();
         }
 
-        let removed = self.state.transaction(ctx, |inner| {
+        let removed = self.state.transaction(ctx, endpoint_id, |inner| {
             let before = inner.table.len();
             inner.table.retain(|e| {
                 !(e.fab_idx == fab_idx && e.endpoint_id == endpoint_id && e.group_id == group_id)
@@ -1537,8 +1591,8 @@ where
         let group_id = request.group_id()?;
         let scene_id = request.scene_id()?;
 
-        // `SceneID = 0x00` (Global Scene) and `0xFF` are reserved.
-        if scene_id == GLOBAL_SCENE_ID || scene_id == RESERVED_SCENE_ID {
+        // Only (group 0, scene 0) and every scene 0xff are reserved.
+        if reserved_scene(group_id, scene_id) {
             return response
                 .status(SC_CONSTRAINT_ERROR)?
                 .group_id(group_id)?
@@ -1560,18 +1614,25 @@ where
         // trailing array terminator ourselves so the result matches
         // `SceneEntry::extension_fields`'s "contents + 0x18" shape.
         let mut scratch = [0u8; M];
-        let total_len = {
-            let mut wb = WriteBuf::new(&mut scratch);
-            let parent = TLVWriteParent::new("StoreScene EFS", &mut wb);
-            let _ = self.clusters.capture(endpoint_id, parent)?;
-            wb.end_container()?;
-            wb.get_tail()
-        };
+        let (total_len, data) =
+            match capture_scene_fields(&self.clusters, endpoint_id, &mut scratch) {
+                Ok(len) => len,
+                Err(error)
+                    if matches!(error.code(), ErrorCode::NoSpace | ErrorCode::BufferTooSmall) =>
+                {
+                    return response
+                        .status(SC_INSUFFICIENT_SPACE)?
+                        .group_id(group_id)?
+                        .scene_id(scene_id)?
+                        .end();
+                }
+                Err(error) => return Err(error),
+            };
         let stored_bytes = &scratch[..total_len];
 
         // Reuse the prior record's transition_time when overwriting;
         // 0 for a fresh record (spec leaves it implementation-defined).
-        let prior_tt = self.state.with(|inner| {
+        let prior_tt = self.state.with(endpoint_id, |inner| {
             inner
                 .table
                 .iter()
@@ -1580,7 +1641,7 @@ where
         });
         let transition_time = prior_tt.unwrap_or(0);
 
-        let status_code = self.state.transaction(ctx, |inner| {
+        let status_code = self.state.transaction(ctx, endpoint_id, |inner| {
             let status = Self::upsert_scene(
                 inner,
                 fab_idx,
@@ -1603,6 +1664,12 @@ where
             // `upsert_scene` may have just performed on a re-store
             // of the previously-recalled entry.
             if status == 0 {
+                let record = inner
+                    .table
+                    .iter_mut()
+                    .find(|e| e.matches(fab_idx, endpoint_id, group_id, scene_id))
+                    .ok_or(ErrorCode::InvalidState)?;
+                record.data = data;
                 Self::remember_current(inner, fab_idx, endpoint_id, group_id, scene_id);
             }
             Ok::<_, Error>(status)
@@ -1641,8 +1708,8 @@ where
         // `FAILURE` and chip-tool's certification suites reject that
         // shape.
 
-        // `SceneID = 0x00` (Global Scene) and `0xFF` are reserved.
-        if scene_id == GLOBAL_SCENE_ID || scene_id == RESERVED_SCENE_ID {
+        // Only (group 0, scene 0) and every scene 0xff are reserved.
+        if reserved_scene(group_id, scene_id) {
             return Err(ErrorCode::ConstraintError.into());
         }
 
@@ -1660,18 +1727,19 @@ where
         // "EFS structs + 0x18 terminator" shape directly — no need
         // to re-attach the missing `start_array(Anonymous)` byte.
         let mut blob = [0u8; M];
-        let (blob_len, stored_tt_ms) = self.state.with(|inner| -> Result<_, Error> {
-            let Some(e) = inner
-                .table
-                .iter()
-                .find(|e| e.matches(fab_idx, endpoint_id, group_id, scene_id))
-            else {
-                return Ok((None, None));
-            };
-            let len = e.extension_fields.len();
-            blob[..len].copy_from_slice(&e.extension_fields);
-            Ok((Some(len), Some(e.transition_time)))
-        })?;
+        let (blob_len, stored_tt_ms, data) =
+            self.state.with(endpoint_id, |inner| -> Result<_, Error> {
+                let Some(e) = inner
+                    .table
+                    .iter()
+                    .find(|e| e.matches(fab_idx, endpoint_id, group_id, scene_id))
+                else {
+                    return Ok((None, None, SceneData::new()));
+                };
+                let len = e.extension_fields.len();
+                blob[..len].copy_from_slice(&e.extension_fields);
+                Ok((Some(len), Some(e.transition_time), e.data.clone()))
+            })?;
         let (Some(blob_len), Some(stored_tt_ms)) = (blob_len, stored_tt_ms) else {
             return Err(ErrorCode::NotFound.into());
         };
@@ -1688,6 +1756,7 @@ where
                 efs.cluster_id()?,
                 &efs.attribute_value_list()?,
                 effective_tt_ms,
+                &data,
             )?;
         }
 
@@ -1716,6 +1785,7 @@ where
                     &avp_list,
                     effective_tt_ms,
                     permit.as_ref(),
+                    &data,
                 )
                 .await?;
         }
@@ -1729,6 +1799,7 @@ where
                 endpoint_id,
                 efs.cluster_id()?,
                 &efs.attribute_value_list()?,
+                &data,
             )?;
         }
         if !self.group_in_table(fab_idx, endpoint_id, group_id)? {
@@ -1747,11 +1818,12 @@ where
         {
             return Err(ErrorCode::InvalidState.into());
         }
-        self.state.transaction(ctx, |inner| {
+        self.state.transaction(ctx, endpoint_id, |inner| {
             if !inner.table.iter().any(|entry| {
                 entry.matches(fab_idx, endpoint_id, group_id, scene_id)
                     && entry.transition_time == stored_tt_ms
                     && entry.extension_fields.as_slice() == &blob[..blob_len]
+                    && entry.data == data
             }) {
                 return Err(ErrorCode::InvalidState.into());
             }
@@ -1770,7 +1842,7 @@ where
         if !matches && let Some(permit) = permit {
             let record = self
                 .state
-                .with(|inner| {
+                .with(endpoint_id, |inner| {
                     inner
                         .table
                         .iter()
@@ -1818,7 +1890,7 @@ where
         // streamed directly without snapshotting into a stack `Vec`.
         // `SceneList` is always emitted on the success path (empty
         // when the group has no scenes on this endpoint).
-        self.state.with(|inner| -> Result<P, Error> {
+        self.state.with(endpoint_id, |inner| -> Result<P, Error> {
             let remaining = Self::remaining_capacity_for_fab(inner, fab_idx);
 
             let resp = response
@@ -1859,10 +1931,7 @@ where
         // Reserved `SceneID`s (Global Scene `0x00`, `0xFF`) are only
         // invalid in single-scene mode (COPY_ALL ignores those fields).
         if !copy_all
-            && (scene_from == GLOBAL_SCENE_ID
-                || scene_from == RESERVED_SCENE_ID
-                || scene_to == GLOBAL_SCENE_ID
-                || scene_to == RESERVED_SCENE_ID)
+            && (reserved_scene(group_from, scene_from) || reserved_scene(group_to, scene_to))
         {
             return response
                 .status(SC_CONSTRAINT_ERROR)?
@@ -1881,7 +1950,7 @@ where
                 .end();
         }
 
-        let status = self.state.transaction(ctx, |inner| {
+        let status = self.state.transaction(ctx, endpoint_id, |inner| {
             Ok(Self::copy_scenes_inner(
                 inner,
                 fab_idx,
@@ -1894,7 +1963,7 @@ where
             ))
         })?;
 
-        if status == 0 {
+        if status == 0 || status == SC_INSUFFICIENT_SPACE {
             ctx.notify_own_attr_changed(AttributeId::FabricSceneInfo as _);
         }
 
@@ -1916,9 +1985,7 @@ where
         // Physical changes and group cleanup update shared scene state without
         // going through this handler's command path. Include their counter so
         // subscribers cannot filter out a changed FabricSceneInfo as unchanged.
-        self.dataver
-            .get()
-            .wrapping_add(self.state.with(|inner| inner.info_dataver))
+        self.dataver.get().wrapping_add(self.state.version())
     }
 
     fn dataver_changed(&self) {
@@ -1932,21 +1999,26 @@ where
         }
         match op {
             LifecycleOp::Startup => self.state.load_persist(ctx.kv()),
-            LifecycleOp::FactoryReset => ctx
-                .kv()
-                .access(|store, buf| self.state.reset_persist(store, buf)),
+            LifecycleOp::FactoryReset => self.state.revoke(ctx.kv(), None),
             LifecycleOp::FailSafeCommit | LifecycleOp::FailSafeExpiry => Ok(()),
-            LifecycleOp::FabricRemoval { fab_idx } => self
-                .state
-                .transaction(&ctx, |inner| {
-                    inner.table.retain(|entry| entry.fab_idx != fab_idx);
-                    inner
-                        .current_per_fabric
-                        .retain(|current| current.fab_idx != fab_idx);
-                    inner.bump_info_dataver();
-                    Ok(0)
-                })
-                .map(|_| ()),
+            LifecycleOp::FabricRemoval { fab_idx } => {
+                self.state.revoke(ctx.kv(), Some(fab_idx))?;
+                let endpoints = self.state.inner.lock(|cell| {
+                    cell.borrow()
+                        .tables
+                        .keys()
+                        .copied()
+                        .collect::<std::vec::Vec<_>>()
+                });
+                for endpoint in endpoints {
+                    ctx.notify_attr_changed(
+                        endpoint,
+                        FULL_CLUSTER.id,
+                        AttributeId::FabricSceneInfo as _,
+                    );
+                }
+                Ok(())
+            }
         }
     }
 
@@ -1979,9 +2051,9 @@ where
                     self.state.pending.borrow_mut().remove(&record.endpoint_id);
                     continue;
                 }
-                let unchanged = self
-                    .state
-                    .with(|inner| inner.table.iter().any(|entry| entry == record));
+                let unchanged = self.state.with(record.endpoint_id, |inner| {
+                    inner.table.iter().any(|entry| entry == record)
+                });
                 if !unchanged {
                     self.state.pending.borrow_mut().remove(&record.endpoint_id);
                     continue;
@@ -1994,6 +2066,7 @@ where
                         record.endpoint_id,
                         field.cluster_id()?,
                         &field.attribute_value_list()?,
+                        &record.data,
                     )? {
                         SceneProgress::Complete => (),
                         SceneProgress::Transitioning => complete = false,
@@ -2005,7 +2078,7 @@ where
                     continue;
                 }
                 if complete {
-                    if let Err(error) = self.state.transaction(&ctx, |inner| {
+                    if let Err(error) = self.state.transaction(&ctx, record.endpoint_id, |inner| {
                         Self::remember_current(
                             inner,
                             record.fab_idx,
@@ -2142,6 +2215,7 @@ mod tests {
             scene_id,
             transition_time,
             extension_fields: Vec::new(),
+            data: SceneData::new(),
         }
     }
 
@@ -2164,6 +2238,7 @@ mod tests {
             scene_id,
             transition_time,
             extension_fields: ext,
+            data: SceneData::new(),
         }
     }
 
@@ -2413,6 +2488,28 @@ mod tests {
     }
 
     #[test]
+    fn copy_can_replace_at_capacity_and_partial_copy_keeps_earlier_results() {
+        let mut inner = ScenesStateInner::<8>::new(); // Three entries per fabric.
+        push(&mut inner, entry(fab(1), 20, 1, 1, 100));
+        push(&mut inner, entry(fab(1), 20, 1, 2, 200));
+        push(&mut inner, entry(fab(1), 20, 2, 1, 1));
+        assert_eq!(
+            ScenesHandler::<8>::copy_scenes_inner(&mut inner, fab(1), 20, 1, 1, 2, 1, false),
+            0
+        );
+        assert_eq!(find_tt(&inner, fab(1), 20, 2, 1), Some(100));
+        inner.table.pop();
+        ScenesHandler::<8>::remember_current(&mut inner, fab(1), 20, 2, 1);
+        assert_eq!(
+            ScenesHandler::<8>::copy_scenes_inner(&mut inner, fab(1), 20, 1, 0, 2, 0, true),
+            SC_INSUFFICIENT_SPACE
+        );
+        assert_eq!(find_tt(&inner, fab(1), 20, 2, 1), Some(100));
+        assert_eq!(find_tt(&inner, fab(1), 20, 2, 2), None);
+        assert!(!inner.current_per_fabric[0].valid);
+    }
+
+    #[test]
     fn copy_all_capacity_exhaustion_returns_insufficient_space() {
         // N=3 capacity. Fill with 3 scenes in group 10. Copying all
         // to a new group 20 needs 3 more slots → fail mid-copy.
@@ -2637,7 +2734,9 @@ mod tests {
     // ---- AddScene / StoreScene shared `upsert_scene` path ----
 
     /// Fill closure that copies a fixed slice into the slot Vec.
-    fn fill_with<'a>(blob: &'a [u8]) -> impl FnOnce(&mut Vec<u8, 128>) -> Result<(), Error> + 'a {
+    fn fill_with<'a>(
+        blob: &'a [u8],
+    ) -> impl FnOnce(&mut Vec<u8, MAX_EXT_FIELDS_LEN>) -> Result<(), Error> + 'a {
         move |ext| {
             ext.extend_from_slice(blob)
                 .map_err(|_| ErrorCode::NoSpace.into())
@@ -2835,6 +2934,17 @@ mod tests {
     }
 
     #[test]
+    fn scene_capture_bounds_include_the_array_terminator() {
+        assert_eq!(
+            capture_scene_fields(&(), 1, &mut []).unwrap_err().code(),
+            ErrorCode::NoSpace
+        );
+        let mut byte = [0];
+        assert_eq!(capture_scene_fields(&(), 1, &mut byte).unwrap().0, 1);
+        assert_eq!(byte, [0x18]);
+    }
+
+    #[test]
     fn upsert_fill_failure_on_new_entry_rolls_back_the_push() {
         // If the fill closure errors *after* `push_init` has stamped
         // an empty SceneEntry into the slot, that slot must be popped
@@ -2886,6 +2996,66 @@ mod tests {
     }
 
     #[test]
+    fn private_capture_survives_copy_and_persistence_but_not_replacement() {
+        let mut inner = ScenesStateInner::<8>::new();
+        let mut original = entry_with_blob(fab(1), 170, 0, 14, 200, &[0x18]);
+        original.data.extend_from_slice(&[1, 213]).unwrap();
+        push(&mut inner, original.clone());
+        assert_eq!(
+            ScenesHandler::<8>::copy_scenes_inner(&mut inner, fab(1), 170, 0, 14, 0, 15, false),
+            0
+        );
+        assert_eq!(inner.table[1].data, original.data);
+        let mut bytes = [0; 1024];
+        let mut buffer = WriteBuf::new(&mut bytes);
+        inner.to_tlv(&TLVTag::Anonymous, &mut buffer).unwrap();
+        let len = buffer.get_tail();
+        let loaded = ScenesStateInner::<8>::from_tlv(&TLVElement::new(&bytes[..len])).unwrap();
+        assert_eq!(loaded.table, inner.table);
+        ScenesHandler::<8>::upsert_scene(&mut inner, fab(1), 170, 0, 15, 0, |_| Ok(())).unwrap();
+        assert!(
+            inner.table[1].data.is_empty(),
+            "AddScene must not inherit another capture"
+        );
+        assert_eq!(inner.table[0].data, original.data);
+    }
+
+    #[test]
+    fn old_scene_records_load_without_private_capture() {
+        let mut bytes = [0; 256];
+        let mut buffer = WriteBuf::new(&mut bytes);
+        buffer.start_struct(&TLVTag::Anonymous).unwrap();
+        1u8.to_tlv(&TLVTag::Context(0), &mut buffer).unwrap();
+        170u16.to_tlv(&TLVTag::Context(1), &mut buffer).unwrap();
+        0u16.to_tlv(&TLVTag::Context(2), &mut buffer).unwrap();
+        7u8.to_tlv(&TLVTag::Context(3), &mut buffer).unwrap();
+        0u32.to_tlv(&TLVTag::Context(4), &mut buffer).unwrap();
+        buffer.str(&TLVTag::Context(5), &[0x18]).unwrap();
+        buffer.end_container().unwrap();
+        let len = buffer.get_tail();
+        let element = TLVElement::new(&bytes[..len]);
+        let fields = element.structure().unwrap();
+        for tag in 0..=5 {
+            assert!(
+                fields.ctx(tag).is_ok(),
+                "old record missing tag {tag}: {:?}",
+                &bytes[..len]
+            );
+        }
+        assert!(fields.find_ctx(6).unwrap().is_empty());
+        let loaded = SceneEntry::<MAX_EXT_FIELDS_LEN>::from_tlv(&element).unwrap();
+        assert!(loaded.data.is_empty());
+    }
+
+    #[test]
+    fn scene_zero_is_legal_in_a_nonzero_group() {
+        assert!(reserved_scene(0, 0));
+        assert!(!reserved_scene(1, 0));
+        assert!(reserved_scene(1, 255));
+        assert!(!reserved_scene(0, 254));
+    }
+
+    #[test]
     fn advertised_scene_capacity_fits_persistence_scratch_buffer() {
         let mut inner = ScenesStateInner::<128>::new();
         for n in 0..128u8 {
@@ -2900,6 +3070,13 @@ mod tests {
                     &[0; MAX_EXT_FIELDS_LEN],
                 ),
             );
+            inner
+                .table
+                .last_mut()
+                .unwrap()
+                .data
+                .extend_from_slice(&[0; 16])
+                .unwrap();
             ScenesHandler::<128>::remember_current(&mut inner, fab(1), 20 + u16::from(n), 1, n);
         }
         let mut storage = vec![0; rs_matter::persist::KV_BUF_SIZE];
@@ -2919,7 +3096,9 @@ mod tests {
         let state = std::rc::Rc::new(ScenesState::<8>::new());
         let handler = ScenesHandler::new(Dataver::new(7), &NoGroups, state.clone(), ());
         assert_eq!(handler.dataver(), 7);
-        state.with(|inner| ScenesHandler::<8>::remember_current(inner, fab(1), 20, 1, 3));
+        state.with(20, |inner| {
+            ScenesHandler::<8>::remember_current(inner, fab(1), 20, 1, 3)
+        });
         assert_eq!(handler.dataver(), 8);
         // Changing an unrelated endpoint has not changed this scene's state.
         state.scenable_attribute_changed(23);
@@ -2929,7 +3108,7 @@ mod tests {
         // Repeated invalidation is a no-op, not a new data version.
         state.scenable_attribute_changed(20);
         assert_eq!(handler.dataver(), 9);
-        state.with(|inner| {
+        state.with(20, |inner| {
             inner.current_per_fabric[0].valid = true;
             inner.info_dataver = u32::MAX;
         });

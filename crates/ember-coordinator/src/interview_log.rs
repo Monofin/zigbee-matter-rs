@@ -117,6 +117,19 @@ pub enum Observation {
         maximum: u16,
         change: Option<Vec<u8>>,
     },
+    /// A matched ZDO Bind response, not an assumption that reports will arrive.
+    BindingReadback {
+        endpoint: u8,
+        cluster: u16,
+        destination: u64,
+        destination_endpoint: u8,
+        status: u8,
+    },
+    /// Setup stopped after silence; no repeated probes are queued for a sleeping member.
+    ReportingDeferred {
+        endpoint: Option<u8>,
+        cluster: Option<u16>,
+    },
     AttributeAccess {
         endpoint: u8,
         cluster: u16,

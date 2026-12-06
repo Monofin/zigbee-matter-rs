@@ -6,7 +6,7 @@ use crate::{
     received_frame::incoming,
 };
 use anyhow::{Result, ensure};
-pub use ledger::EnrollmentStore;
+pub use ledger::{EnrollmentStore, verify_backup};
 use ledger::{Scope, Zone};
 use std::{
     collections::BTreeMap,
@@ -16,6 +16,16 @@ use zigbee_zcl::{Direction, Frame, FrameType, attributes::Status, foundation::Pa
 const CLUSTER: u16 = 0x0500;
 // Host recovery bound, not a Zigbee-mandated wait. No timer sends any command.
 const VERIFY_WINDOW: Duration = Duration::from_secs(30);
+pub(crate) fn enroll_request(msg: &crate::received_frame::Incoming<'_>) -> bool {
+    msg.aps.cluster == CLUSTER
+        && Frame::decode(msg.body).is_ok_and(|frame| {
+            frame.header.manufacturer.is_none()
+                && frame.header.direction == Direction::ServerToClient
+                && frame.header.frame_type == FrameType::ClusterSpecific
+                && frame.header.command_id == 1
+                && frame.payload.len() == 4
+        })
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EnrollmentState {
     Unverified,
@@ -159,6 +169,27 @@ impl Ezsp<'_> {
     }
 }
 impl Service {
+    pub(crate) fn interested(&self, msg: &crate::received_frame::Incoming<'_>) -> bool {
+        enroll_request(msg)
+            || msg.aps.cluster == CLUSTER
+                && Frame::decode(msg.body).is_ok_and(|frame| {
+                    frame.header.manufacturer.is_none()
+                        && frame.header.direction == Direction::ServerToClient
+                        && frame.header.frame_type == FrameType::General
+                        && self.pending.values().any(|p| {
+                            p.peer.short() == msg.sender
+                                && p.zone.endpoint == msg.aps.src
+                                && p.query.is_some_and(|(seq, _)| seq == frame.header.sequence)
+                        })
+                })
+    }
+    pub(crate) fn owns(&self, ieee: u64, endpoint: u8) -> Result<bool> {
+        Ok(self
+            .admitted
+            .get(&ieee)
+            .is_some_and(|until| *until > Instant::now())
+            || self.store.find(ieee, endpoint)?.is_some())
+    }
     fn expire(&mut self, now: Instant, current: impl Fn(&Destination) -> bool) {
         self.writes.retain(|_, peer| current(peer));
         self.pending

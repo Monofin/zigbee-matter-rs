@@ -46,7 +46,7 @@ async def verify(controllers, node, root, phase):
     async def settings():
         # No application reports are injected here. These values must come from
         # the physical read-all responses, not defaults or persisted host state.
-        for short, ep, dp in [(90, 141, 14), (90, 142, 101), (93, 144, 14), (96, 146, 14)]:
+        for short, ep, dp in [(90, 141, 14), (90, 142, 101), (90, 143, 16), (93, 144, 14), (93, 145, 16), (96, 146, 14), (96, 147, 16)]:
             for ctrl in controllers:
                 attr = C.ModeSelect.Attributes.CurrentMode
                 value = (await ctrl.ReadAttribute(node, [(ep, attr)]))[ep][C.ModeSelect][attr]

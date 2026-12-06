@@ -1,14 +1,17 @@
 //! Persistent manifest IDs bind each function to one physical Zigbee endpoint.
 use anyhow::{Result, ensure};
+use ember_coordinator::buttons::Button;
 use matter_frontend::Kind;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
-use zigbee_devices::{Endpoint, tuya::Button};
+use zigbee_devices::Endpoint;
 use zigbee_zcl::{Direction, Frame, foundation::Payload};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Source {
+    #[serde(default)]
+    pub motion_hold_seconds: Option<u16>,
     #[serde(default)]
     pub tuya: Option<crate::tuya::Binding>,
     #[serde(default)]
@@ -25,6 +28,7 @@ pub struct Source {
     pub identify: Option<matter_frontend::Presentation>,
 }
 pub struct Routes {
+    pub motion: crate::motion::Motion,
     pub tuya: crate::tuya::Routes,
     pub lighting: BTreeMap<u16, (u64, u8)>,
     pub thermostats: BTreeMap<u16, ((u64, u8), matter_frontend::ThermostatCapabilities)>,
@@ -39,9 +43,11 @@ pub struct Routes {
     pub kinds: BTreeMap<u16, Kind>,
     routes: BTreeMap<(u64, u8, u16), u16>,
     wanted: BTreeSet<(u8, u16)>,
+    profiles: BTreeMap<(u64, u8), u16>,
 }
 impl Routes {
     pub fn new(sources: &[Source], dir: &std::path::Path) -> Result<Self> {
+        let mut motion = crate::motion::Motion::default();
         let mut tuya = crate::tuya::Routes::default();
         let mut lighting = BTreeMap::new();
         let mut thermostats = BTreeMap::new();
@@ -61,6 +67,7 @@ impl Routes {
         let mut kinds = BTreeMap::new();
         let mut routes = BTreeMap::new();
         let mut wanted = BTreeSet::new();
+        let mut profiles = BTreeMap::new();
         for s in sources {
             let ieee = u64::from_str_radix(&s.ieee, 16)?;
             ensure!(
@@ -84,6 +91,9 @@ impl Routes {
                 s.phase == crate::meter::Phase::A || s.kind.meter().is_some() && s.tuya.is_none(),
                 "phase selection requires a standard meter"
             );
+            let mut motion_cluster = None;
+            let mut button_cluster = None;
+            let mut profile = 0x0104;
             let cluster = if s.tuya.is_some()
                 || s.battery.is_some()
                 || s.identify.is_some()
@@ -135,6 +145,7 @@ impl Routes {
                     servers: &servers,
                     clients: &clients,
                 };
+                profile = ep.profile;
                 if s.battery.is_some() {
                     let battery = crate::battery::classify(&report, &ep)?.ok_or_else(|| {
                         anyhow::anyhow!("interview did not establish primary battery profile")
@@ -282,6 +293,19 @@ impl Routes {
                                 .entry(s.matter_endpoint)
                                 .or_default()
                                 .insert(probe.output, probe.limits);
+                            if probe.output.0 == 0x90 {
+                                let mode = match s.kind {
+                                    Kind::ElectricalMeasurement(m) => m.power_mode,
+                                    _ => matter_frontend::PowerMode::Ac,
+                                };
+                                ensure!(
+                                    features
+                                        .power_modes
+                                        .insert(s.matter_endpoint, mode)
+                                        .is_none_or(|old| old == mode),
+                                    "one electrical endpoint cannot mix AC and DC measurements"
+                                );
+                            }
                         }
                         Kind::Air(substance) => ensure!(
                             crate::air::supported(substance, &ep, maker, model),
@@ -293,15 +317,40 @@ impl Routes {
                                     || s.kind.meter().is_some() && s.tuya.is_none(),
                                 "phase selection requires a standard meter"
                             );
-                            let cluster = if matches!(s.kind, Kind::Occupancy(_)) {
-                                0x0406
+                            let profile =
+                                if s.kind == Kind::Occupancy(matter_frontend::Technology::Pir) {
+                                    crate::motion::Decoder::resolve(
+                                        &report,
+                                        &ep,
+                                        device_type,
+                                        maker,
+                                        model,
+                                    )?
+                                } else {
+                                    None
+                                };
+                            if let Some(profile) = profile {
+                                motion_cluster = Some(profile.cluster());
+                                motion.add(
+                                    (ieee, s.endpoint),
+                                    crate::motion::Peer::new(
+                                        s.matter_endpoint,
+                                        profile,
+                                        s.motion_hold_seconds,
+                                    )?,
+                                )?;
                             } else {
-                                zigbee_devices::ias::CLUSTER
-                            };
-                            ensure!(
-                                crate::detectors::classify(&report, &ep, cluster)? == Some(s.kind),
-                                "interview did not establish the selected detector type"
-                            );
+                                let cluster = if matches!(s.kind, Kind::Occupancy(_)) {
+                                    0x0406
+                                } else {
+                                    zigbee_devices::ias::CLUSTER
+                                };
+                                ensure!(
+                                    crate::detectors::classify(&report, &ep, cluster)?
+                                        == Some(s.kind),
+                                    "interview did not establish the selected detector type"
+                                );
+                            }
                         }
                         Kind::PositionAwareCover(kind) => {
                             ensure!(
@@ -324,10 +373,16 @@ impl Routes {
                             wanted.insert((s.endpoint, 0x0100));
                         }
                         Kind::Button => {
-                            let btn = Button::resolve(maker, model, &ep).ok_or_else(|| {
-                                anyhow::anyhow!("button fingerprint does not match")
-                            })?;
-                            buttons.insert((ieee, s.endpoint), (s.matter_endpoint, btn));
+                            let btn = Button::resolve(maker, model, &ep, device_type)?.ok_or_else(
+                                || anyhow::anyhow!("button fingerprint does not match"),
+                            )?;
+                            button_cluster = Some(btn.cluster());
+                            ensure!(
+                                buttons
+                                    .insert((ieee, s.endpoint), (s.matter_endpoint, btn))
+                                    .is_none(),
+                                "duplicate button source"
+                            );
                         }
                         Kind::OnOffLight
                         | Kind::ColorTemperatureLight(_)
@@ -336,7 +391,7 @@ impl Routes {
                             ensure!(
                                 zigbee_devices::StandardLights::builtin()?
                                     .matches(&ep, device_type)
-                                    && Button::resolve(maker, model, &ep).is_none(),
+                                    && Button::resolve(maker, model, &ep, device_type)?.is_none(),
                                 "not an interviewed light"
                             );
                             if let Some(limits) = s.kind.color() {
@@ -435,10 +490,10 @@ impl Routes {
                         }
                         Kind::Air(substance) => substance.cluster() as u16,
                         Kind::Contact | Kind::WaterLeak => zigbee_devices::ias::CLUSTER,
-                        Kind::Occupancy(_) => 0x0406,
+                        Kind::Occupancy(_) => motion_cluster.unwrap_or(0x0406),
                         Kind::PositionAwareCover(_) => 0x0102,
-                        Kind::Button
-                        | Kind::OnOffLight
+                        Kind::Button => button_cluster.expect("validated button"),
+                        Kind::OnOffLight
                         | Kind::ColorTemperatureLight(_)
                         | Kind::ExtendedColorLight(_)
                         | Kind::DimmableOutlet
@@ -450,6 +505,16 @@ impl Routes {
             } else {
                 u16::try_from(s.kind.cluster())?
             };
+            ensure!(
+                s.motion_hold_seconds.is_none() || motion_cluster.is_some(),
+                "motion_hold_seconds requires a reviewed pulse-only IAS profile"
+            );
+            ensure!(
+                profiles
+                    .insert((ieee, s.endpoint), profile)
+                    .is_none_or(|old| old == profile),
+                "conflicting profiles for one physical endpoint"
+            );
             if Kind::measurement(s.kind.cluster()) == Some(s.kind) {
                 ensure!(
                     measurement_peers
@@ -548,6 +613,7 @@ impl Routes {
             "cannot mix standard and Tuya observations on one Matter endpoint"
         );
         Ok(Self {
+            motion,
             tuya,
             lighting,
             thermostats,
@@ -562,6 +628,7 @@ impl Routes {
             level_quirks,
             covers,
             power,
+            profiles,
         })
     }
     pub fn meter_report(
@@ -577,6 +644,16 @@ impl Routes {
     pub fn interested(&self, ep: u8, cl: u16) -> bool {
         self.wanted.contains(&(ep, cl)) || self.tuya.interested(ep, cl)
     }
+    pub fn accepts(&self, report: &ember_coordinator::device_reports::Report) -> bool {
+        self.profiles
+            .get(&(report.ieee, report.endpoint))
+            .is_some_and(|&profile| {
+                // ZLL endpoints also support ordinary HA cluster traffic; our
+                // actuator commands deliberately use that compatibility profile.
+                profile == report.profile || profile == 0xc05e && report.profile == 0x0104
+            })
+            && report.local_destination()
+    }
     pub fn gesture(
         &self,
         report: &ember_coordinator::device_reports::Report,
@@ -590,6 +667,7 @@ impl Routes {
             report.endpoint,
             report.destination,
             Frame::decode(&report.body).ok()?,
+            report.received,
         )?;
         Some((
             *id,
@@ -669,6 +747,9 @@ impl Routes {
         body: &[u8],
     ) -> Option<(matter_frontend::AttributePath, Option<i32>)> {
         let id = *self.routes.get(&(ieee, ep, cl))?;
+        if matches!(self.kinds[&id], Kind::Occupancy(_)) && cl != 0x0406 {
+            return None;
+        }
         let f = Frame::decode(body).ok()?;
         if f.header.direction != Direction::ServerToClient || f.header.manufacturer.is_some() {
             return None;
@@ -725,7 +806,7 @@ impl Routes {
             return None;
         };
         let attr = attrs.iter().find(|a| a.id == 0)?;
-        if matches!(kind, Kind::Occupancy(_)) {
+        if matches!(kind, Kind::Occupancy(_)) && cl == 0x0406 {
             return match (attr.value.data_type().id(), attr.value.as_bytes()) {
                 (0x18, [v @ 0..=1]) => Some((path, Some(i32::from(*v)))),
                 _ => None,
@@ -857,6 +938,7 @@ mod tests {
 
     fn source(kind: Kind, ieee: &str) -> Source {
         Source {
+            motion_hold_seconds: None,
             phase: crate::meter::Phase::A,
             tuya: None,
             ieee: ieee.into(),
@@ -875,7 +957,29 @@ mod tests {
             source(Kind::Humidity, "1122334455660001"),
             source(Kind::Temperature, "1122334455660001"),
         ];
-        let routes = Routes::new(&sources, std::path::Path::new("."))?;
+        let mut routes = Routes::new(&sources, std::path::Path::new("."))?;
+        let mut report = ember_coordinator::device_reports::Report {
+            received: std::time::Instant::now(),
+            ieee: 0x1122334455660001,
+            profile: 0x104,
+            destination: 1,
+            endpoint: 1,
+            cluster: 0x405,
+            body: vec![],
+        };
+        assert!(routes.accepts(&report));
+        report.destination = 0xff;
+        assert!(routes.accepts(&report));
+        report.profile = 0xc05e;
+        assert!(!routes.accepts(&report));
+        routes
+            .profiles
+            .insert((report.ieee, report.endpoint), 0xc05e);
+        assert!(routes.accepts(&report));
+        report.profile = 0x104;
+        assert!(routes.accepts(&report));
+        report.endpoint = 2;
+        assert!(!routes.accepts(&report));
         assert_eq!(routes.kinds[&2], Kind::Temperature);
         assert_eq!(
             routes.features.measurements[&2],

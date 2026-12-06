@@ -21,7 +21,7 @@ these reports. The converter's three-second stopped-state fallback is not used.
 | DP 3 arrival | Current position, target at that position, and stopped status |
 | DP 2 target after a known stationary arrival | Target and opening/closing direction; current position is not refreshed |
 | DP 2 without a known origin, or a changed target during unobserved travel | Target; direction is unknown |
-| Open, close or position command accepted | Requested target; no invented current position or motion |
+| Open, close or position command accepted | Requested target; consume the earlier stationary origin; no invented current position or motion |
 | Stop command accepted without a fresh arrival | Target and motion become unknown until another physical report |
 | Quiet interval | A complete stationary arrival remains known for the current membership; moving/uncertain observations expire independently; no fabricated stop |
 | Uncertain write after submission | Retire the earlier target/direction inference; preserve physical reports received since admission; never resend the mutation |
@@ -31,10 +31,16 @@ percent-closed convention. Requests are rounded to the device's whole-percent
 resolution, and the reported target reflects that actual representable value.
 The two manufacturers retain their distinct Open/Close/Stop enum encodings.
 A malformed multi-DP report is rejected atomically, including out-of-range
-positions that the legacy decoder could otherwise truncate into valid values.
+positions that the legacy decoder could otherwise truncate into valid values,
+and a known position DP with the wrong wire datatype.
 Controls through the optional development configuration interface update the
 same standard cover view: position, action and reversal aliases cannot leave
 an old stopped state visible through the other interface.
+
+Command acknowledgements and uncertain outcomes are ordered at admission.
+A physical report received during the transaction remains newer evidence even
+if processing delivers it after the acknowledgement or timeout. Queued reports
+from before admission cannot restore the motor's old stationary origin.
 
 Motor-direction reversal is a single device command. Other Mode bits are
 unsupported and must be rejected; they cannot be silently discarded. A command
@@ -47,7 +53,16 @@ interoperability. The native fixture covers both fabrics, both manufacturers,
 arrival versus target, rejected and lost acknowledgements, expiry, recovery and
 exactly one write per command. Home Assistant's cover schema requires Type,
 OperationalStatus and current position; these become available after a DP 3
-arrival. Before that observation, motion is explicitly unknown. Apple Home's
+arrival. The actual HA 2026.11.3 consumer discovers the captured arrival-backed
+cover without Mode or ConfigStatus. Its unknown-state behavior is a limitation:
+omitting OperationalStatus prevents discovery, while providing raw `None` makes
+its client parser substitute zero (Stopped), including after Opening. The
+offline `qualification/ha_tuya_unknown.py` harness checks these explicit variants
+using the installed discovery and entity classes. Our bridge returns a Matter
+read error when motion is unknown, not a fabricated zero or a null value; the
+live Matter server's handling of that error is not established by this harness.
+
+Before an arrival observation, motion is explicitly unknown. Apple Home's
 handling of initially unknown mandatory attributes and these physical motors'
 report behavior still need a real-controller/device trial. This is not a claim
 of complete Window Covering conformance or a verified Apple Home migration.

@@ -14,9 +14,10 @@ mod notifications;
 pub mod radar;
 mod soil;
 mod storage;
+pub use storage::verify_restored_state;
 mod validity;
 pub use air::AirSubstance;
-pub use meter::{Accuracy, ElectricalMeasurement, ElectricalQuantity};
+pub use meter::{Accuracy, ElectricalMeasurement, ElectricalQuantity, PowerMode};
 mod button;
 mod cover;
 pub use cover::{CoverCommand, CoverType};
@@ -24,6 +25,7 @@ mod detectors;
 pub use detectors::Technology;
 mod color;
 pub use color::{ColorCommand, ColorFeatures, ColorLimits};
+mod labels;
 mod level;
 pub use level::{LevelAction, LevelCommand};
 mod identify;
@@ -211,6 +213,18 @@ pub enum Kind {
 }
 
 impl Kind {
+    fn supports_scenes(self) -> bool {
+        matches!(
+            self,
+            Self::OnOffLight
+                | Self::DimmableLight
+                | Self::ColorTemperatureLight(_)
+                | Self::ExtendedColorLight(_)
+                | Self::Outlet
+                | Self::DimmableOutlet
+        )
+    }
+
     pub fn measurement(cluster: u32) -> Option<Self> {
         Some(match cluster {
             0x0400 => Self::Illuminance,
@@ -284,6 +298,7 @@ impl Kind {
 
 #[derive(Default)]
 pub struct EndpointFeatures {
+    pub labels: BTreeMap<u16, String>,
     pub modes: BTreeMap<u16, modes::Definition>,
     pub radar: BTreeMap<u16, radar::Settings>,
     pub lighting: std::collections::BTreeSet<u16>,
@@ -291,6 +306,7 @@ pub struct EndpointFeatures {
     pub measurements: BTreeMap<u16, std::collections::BTreeSet<u32>>,
     pub meters: meter::Calibrations,
     pub voltages: BTreeMap<u16, Accuracy>,
+    pub power_modes: BTreeMap<u16, PowerMode>,
     pub cover_mode_masks: BTreeMap<u16, u8>,
     pub identification: BTreeMap<u16, Presentation>,
     pub identification_effects: std::collections::BTreeSet<u16>,
@@ -438,6 +454,13 @@ pub async fn serve_with_features(
             );
         }
         let primary = kind.meter();
+        if let Kind::ElectricalMeasurement(m) = kind {
+            ensure!(
+                m.power_mode.permits(m.quantity)
+                    && features.power_modes.get(id).copied().unwrap_or_default() == m.power_mode,
+                "electrical quantity conflicts with endpoint power mode"
+            );
+        }
         if let Some((path, a)) = primary {
             ensure!(
                 a.valid() && (path.0 != 0x91 || a.minimum == 0),
@@ -451,7 +474,7 @@ pub async fn serve_with_features(
             );
             for (&path, a) in meters {
                 ensure!(
-                    matches!(path, (0x90, 8..=12 | 14) | (0x91, 1 | 2))
+                    matches!(path, (0x90, 4 | 5 | 8..=12 | 14 | 17) | (0x91, 1 | 2))
                         && a.valid()
                         && (path.0 != 0x91 || a.minimum == 0),
                     "invalid electrical quantity or calibration"
@@ -466,11 +489,26 @@ pub async fn serve_with_features(
                     meters.contains_key(&(0x90, 8)),
                     "electrical measurements require ActivePower calibration"
                 );
+                if features.power_modes.get(id) == Some(&PowerMode::Dc) {
+                    ensure!(
+                        meters
+                            .keys()
+                            .all(|(cl, attr)| *cl != 0x90 || matches!(attr, 4 | 5 | 8))
+                            && !features.voltages.contains_key(id),
+                        "DC endpoint cannot advertise AC quantities"
+                    );
+                }
             }
             if let Some(a) = meters.get(&(0x90, 14)) {
                 ensure!(
                     a.minimum >= 0 && a.maximum <= 1_000_000,
                     "frequency outside Matter range"
+                );
+            }
+            if let Some(a) = meters.get(&(0x90, 17)) {
+                ensure!(
+                    a.minimum >= -10_000 && a.maximum <= 10_000,
+                    "power factor outside Matter range"
                 );
             }
             if let (Some(imported), Some(exported)) =
@@ -486,6 +524,13 @@ pub async fn serve_with_features(
     ensure!(
         features.meters.keys().all(|id| kinds.contains_key(id)),
         "unbound meter endpoint"
+    );
+    ensure!(
+        features.power_modes.keys().all(|id| features
+            .meters
+            .get(id)
+            .is_some_and(|m| m.contains_key(&(0x90, 8)))),
+        "power mode requires a bound power meter"
     );
     ensure!(
         features.measurements.iter().all(|(ep, clusters)| kinds
@@ -567,17 +612,7 @@ pub async fn serve_with_features(
         let battery = features.batteries.get(&ep.id);
         let radar = features.radar.get(&ep.id);
         let lighting = features.lighting.contains(&ep.id);
-        let scenes = matches!(
-            kinds.get(&ep.id),
-            Some(
-                Kind::OnOffLight
-                    | Kind::DimmableLight
-                    | Kind::ColorTemperatureLight(_)
-                    | Kind::ExtendedColorLight(_)
-                    | Kind::Outlet
-                    | Kind::DimmableOutlet
-            )
-        );
+        let scenes = kinds.get(&ep.id).is_some_and(|kind| kind.supports_scenes());
         let groups = scenes
             || matches!(
                 kinds.get(&ep.id),
@@ -691,7 +726,16 @@ pub async fn serve_with_features(
             if let Some(quantities) = meters {
                 for (&(owner, cluster), attrs) in &meter_attributes {
                     if owner == ep.id {
-                        let meta = meter::with_attributes(cluster, attrs, quantities);
+                        let meta = meter::with_attributes(
+                            cluster,
+                            attrs,
+                            quantities,
+                            features
+                                .power_modes
+                                .get(&ep.id)
+                                .copied()
+                                .unwrap_or_default(),
+                        );
                         if let Some(existing) = list.iter_mut().find(|c| c.id == cluster) {
                             *existing = meta;
                         } else {
@@ -743,6 +787,8 @@ pub async fn serve_with_features(
         ));
     let kv_dir = fabric_dir;
     let mut store = storage::FabricStore::open(kv_dir)?;
+    let mut storage_failed = store.failures();
+    let labels = labels::Labels::load(&features.labels, kinds.keys().copied(), &mut store)?;
     let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
     stack.startup(&crypto, &mut store).await?;
     eprintln!(
@@ -755,8 +801,10 @@ pub async fn serve_with_features(
         &endpoints,
         kinds,
         &features.identification,
+        labels,
         &features.meters,
         &features.voltages,
+        &features.power_modes,
         &features.batteries,
         &features.modes,
         &features.radar,
@@ -768,14 +816,17 @@ pub async fn serve_with_features(
         settings.instance_id,
         settings.freshness,
     );
-    stack
-        .run_eth(
-            PreexistingEthernet::new(StdNetStack::new(), SysNetifs, &(), BuiltinMdns::new()),
-            &crypto,
-            dm,
-            stack.kv(store),
-            (),
-        )
-        .await?;
+    let run = stack.run_eth(
+        PreexistingEthernet::new(StdNetStack::new(), SysNetifs, &(), BuiltinMdns::new()),
+        &crypto,
+        dm,
+        stack.kv(store),
+        (),
+    );
+    tokio::select! {
+        biased;
+        _ = storage_failed.wait_for(|&failed| failed) => anyhow::bail!("Matter storage write failed; reopen the saved instance before serving"),
+        result = run => { result?; }
+    }
     Ok(())
 }

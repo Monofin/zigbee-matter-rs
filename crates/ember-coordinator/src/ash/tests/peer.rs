@@ -6,13 +6,21 @@ pub(super) struct Peer {
     rx: u8,
 }
 impl Peer {
-    pub(super) async fn connect(mut port: SerialStream) -> Result<Self> {
+    pub(super) async fn connect(port: SerialStream) -> Result<Self> {
+        Self::connect_version(port, 13).await
+    }
+    pub(super) async fn connect_version(mut port: SerialStream, version: u8) -> Result<Self> {
         assert_eq!(receive(&mut port).await?.control, 0xc0);
         send(&mut port, 0xc1, &[2, 0xb]).await?;
         assert_eq!(receive(&mut port).await?.control, 0x80);
         let mut p = Self { port, tx: 0, rx: 0 };
         assert_eq!(p.request().await?, [0, 0, 0, 13]);
-        p.data(&[0, 0x80, 0, 13, 2, 0, 0]).await?;
+        p.data(&[0, 0x80, 0, version, 2, 0, 0]).await?;
+        if version != 13 {
+            let request = p.request().await?;
+            assert_eq!(&request[1..], &[0, 1, 0, 0, version]);
+            p.reply(&request, 0, &[version, 2, 0, 0]).await?;
+        }
         Ok(p)
     }
     pub(super) async fn request(&mut self) -> Result<Vec<u8>> {
@@ -36,6 +44,26 @@ impl Peer {
 }
 
 impl Peer {
+    pub(super) async fn incoming_authenticated(
+        &mut self,
+        node: u16,
+        ieee: u64,
+        cluster: u16,
+        body: &[u8],
+    ) -> Result<()> {
+        let mut raw = vec![0, 0x90, 1, 0x45, 0];
+        let mut header = [0; 31];
+        header[1..3].copy_from_slice(&0x104u16.to_le_bytes());
+        header[3..5].copy_from_slice(&cluster.to_le_bytes());
+        header[5..7].copy_from_slice(&[1, 1]);
+        header[7..9].copy_from_slice(&0x0400u16.to_le_bytes());
+        header[12..14].copy_from_slice(&node.to_le_bytes());
+        header[14..22].copy_from_slice(&ieee.to_le_bytes());
+        header[30] = body.len().try_into()?;
+        raw.extend(header);
+        raw.extend(body);
+        self.data(&raw).await
+    }
     pub(super) async fn incoming_on(
         &mut self,
         node: u16,

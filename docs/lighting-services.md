@@ -33,9 +33,14 @@ type is complete, and are not approval for a house cutover.
 - A process restart preserves scene records but clears SceneValid until physical
   state is verified. Current scene bookkeeping is independent for each endpoint
   and each fabric. A changed or expired physical value invalidates the scene.
-- 128 scene slots with 128-byte field-set capacity and a 32 KiB persistence scratch
-  buffer. A worst-case serialization test checks that this advertised capacity
-  actually fits.
+- 128 scene slots per endpoint, independently allocated across its fabrics,
+  with 192-byte field-set capacity and a 32 KiB persistence scratch buffer.
+  Each endpoint has a separate durable partition; one endpoint cannot consume
+  another's advertised capacity. Worst-case serialization checks the actual
+  partition envelope, including private scene capture and fabric generations.
+- Scenes belong to a verified fabric identity. A removed fabric or a reused
+  FabricIndex cannot recover a previous owner's scenes. Older records without
+  a verifiable owner remain in storage for rollback. See [scene storage](SCENE-STORAGE.md).
 
 The adapted Groups and Scenes handlers retain their upstream Apache-2.0 notices;
 see `THIRD-PARTY.md` for the pinned source and adaptations.
@@ -64,8 +69,20 @@ five fabrics: each fabric requires 15,021 bytes, within the 32 KiB persistence
 buffer. The complete fixed-size fabric allocation is 60,408 bytes. The test
 also rejects endpoint 129 and group 33 and checks a persisted round trip.
 See `vendor/rs-matter-node-core/UPSTREAM.md` for the exact pinned adaptation.
-Scenes currently have no SceneNames feature, and the physical scene projection
-covers OnOff, level, and colour temperature, not hue/saturation or XY colour.
+Scenes have no SceneNames feature. The physical scene projection covers OnOff,
+level, ordinary/native-enhanced hue, XY and colour temperature. Ordinary hue is
+retained privately with the standard scene tuple; it is not invented as a new
+wire field. See [colour-controls.md](colour-controls.md) for the wire export limit.
+AddScene canonicalises repeated clusters and attributes using the last occurrence.
+Scene zero is legal in nonzero groups. CopyScene can replace an existing record
+at capacity; CopyAll keeps earlier successful copies when a later copy exhausts
+space, as required by the cluster specification.
+Level scenes retain typed null brightness (0 or 255 for these Lighting endpoints)
+but ignore it during recall; other scene fields still apply. The standard
+CurrentFrequency scene field is present as zero/undefined even though these
+endpoints do not implement Frequency. It is ignored on recall and never becomes
+a claimed measurement or radio command. Wrongly typed fields still fail complete
+scene preflight before any physical mutation.
 
 The following light-profile gaps remain distinct from Groups and Scenes:
 

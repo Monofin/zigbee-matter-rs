@@ -19,9 +19,10 @@ QUANTITIES = (
     ("rms_voltage", 11, 8, 0x0505, 0x0600, 0x0601),
     ("rms_current", 12, 9, 0x0508, 0x0602, 0x0603),
     ("frequency", 14, 11, 0x0300, 0x0400, 0x0401),
+    ("power_factor", 17, 12, 0x0510, None, None),
 )
 ENERGY_ACCURACY = dict(minimum=0, maximum=1 << 60, fixed_max=107)
-WIDTHS = {0x20: 1, 0x21: 2, 0x22: 3, 0x25: 6, 0x29: 2, 0x30: 1}
+WIDTHS = {0x20: 1, 0x21: 2, 0x22: 3, 0x25: 6, 0x28: 1, 0x29: 2, 0x30: 1}
 PHASES = (("a", EP, 0), ("b", EP + 1, 0x400), ("c", EP + 2, 0x500))
 
 
@@ -33,6 +34,8 @@ def quantities(phase="a"):
 
 
 def calibration(index):
+    if QUANTITIES[index][0] == "power_factor":
+        return dict(minimum=-10000, maximum=10000, fixed_max=100)
     return dict(minimum=-5_000_000_000 if index < 2 else 0,
                 maximum=5_000_000_000 if index < 3 else 1_000_000,
                 fixed_max=101 + index)
@@ -47,6 +50,7 @@ def baseline():
         str(0x050B): [0x29, -1234], str(0x050E): [0x29, 345],
         str(0x050F): [0x21, 2222], str(0x0505): [0x21, 2301],
         str(0x0508): [0x21, 1234], str(0x0300): [0x21, 4999],
+        str(0x0510): [0x28, -90],
     }, str(ENERGY): {str(0x0300): [0x30, 0], str(0x0301): [0x22, 13],
                     str(0x0302): [0x22, 4], "0": [0x25, 0x100000001],
                     "1": [0x25, 0x10000000A]}}
@@ -57,6 +61,7 @@ def baseline():
         for row, raw in zip(QUANTITIES, raws):
             sample = row[3]
             result[str(POWER)][str(sample + offset)] = [0x29 if sample in (0x50B, 0x50E) else 0x21, raw]
+        result[str(POWER)][str(0x0510 + offset)] = [0x28, 85 if phase == "b" else -70]
     return result
 
 
@@ -79,8 +84,8 @@ def install(state):
     name = "typed-meter.jsonl"
     (state / name).write_text("".join(json.dumps(dict(unix_ms=0, **r)) + "\n" for r in rows))
     for phase, endpoint, _ in PHASES:
-        kinds = [dict(electrical_measurement=dict(quantity=row[0], accuracy=calibration(i)))
-                 for i, row in enumerate(quantities(phase))]
+        kinds = [dict(electrical_measurement=dict(quantity=row[0], accuracy=calibration(QUANTITIES.index(next(q for q in QUANTITIES if q[0] == row[0])))))
+                 for row in quantities(phase)]
         if phase == "a":
             kinds += [dict(cumulative_imported_energy=ENERGY_ACCURACY),
                       dict(cumulative_exported_energy=ENERGY_ACCURACY)]
@@ -94,7 +99,7 @@ def install(state):
 
 
 def encode(ty, value):
-    return bytes([ty]) + value.to_bytes(WIDTHS[ty], "little", signed=ty == 0x29)
+    return bytes([ty]) + value.to_bytes(WIDTHS[ty], "little", signed=ty in (0x28, 0x29))
 
 
 def read(peers, short, endpoint, cluster, seq, body):
@@ -135,6 +140,8 @@ def trigger(root, values, clusters=(POWER, ENERGY)):
 def expected(values, phase="a"):
     def scaled(cluster, sample, factor, divisor, unit):
         fields = values[str(cluster)]
+        if factor is None:
+            return fields[str(sample)][1] * 100
         numerator = fields[str(sample)][1] * fields[str(factor)][1] * unit
         denominator = fields[str(divisor)][1]
         sign = -1 if numerator < 0 else 1
@@ -149,7 +156,7 @@ def expected(values, phase="a"):
 def sdk_paths():
     from chip.clusters import Objects as C
     power, energy = C.ElectricalPowerMeasurement, C.ElectricalEnergyMeasurement
-    names = ("ActivePower", "ReactivePower", "ApparentPower", "RMSVoltage", "RMSCurrent", "Frequency")
+    names = ("ActivePower", "ReactivePower", "ApparentPower", "RMSVoltage", "RMSCurrent", "Frequency", "PowerFactor")
     result = {(0x90, row[1]): (power, getattr(power.Attributes, name)) for row, name in zip(QUANTITIES, names)}
     result.update({(0x91, 1): (energy, energy.Attributes.CumulativeEnergyImported),
                    (0x91, 2): (energy, energy.Attributes.CumulativeEnergyExported)})
@@ -189,12 +196,12 @@ async def verify(controllers, node, root, run_phase):
         assert row[power][power.Attributes.FeatureMap] == 2
         assert row[energy][energy.Attributes.FeatureMap] == 7
         assert row[topology][topology.Attributes.FeatureMap] == 2
-        assert row[power][power.Attributes.NumberOfMeasurementTypes] == 6
+        assert row[power][power.Attributes.NumberOfMeasurementTypes] == 7
         advertised = set(row[power][power.Attributes.AttributeList])
-        assert {8, 9, 10, 11, 12, 14} <= advertised
-        assert not advertised.intersection({4, 5, 6, 7, 13, 15, 16, 17, 18})
+        assert {8, 9, 10, 11, 12, 14, 17} <= advertised
+        assert not advertised.intersection({4, 5, 6, 7, 13, 15, 16, 18})
         calibrations = {int(r.measurementType): r for r in row[power][power.Attributes.Accuracy]}
-        assert set(calibrations) == {5, 6, 7, 8, 9, 11}
+        assert set(calibrations) == {5, 6, 7, 8, 9, 11, 12}
         for index, (_, _, measurement, *_rest) in enumerate(QUANTITIES):
             actual, wanted = calibrations[measurement], calibration(index)
             assert actual.measured is True
@@ -212,7 +219,7 @@ async def verify(controllers, node, root, run_phase):
         for phase, endpoint, _ in PHASES[1:]:
             row = (await ctrl.ReadAttribute(node, [(endpoint, C.Descriptor), (endpoint, power),
                                                    (endpoint, C.BridgedDeviceBasicInformation)]))[endpoint]
-            assert row[power][power.Attributes.NumberOfMeasurementTypes] == 5
+            assert row[power][power.Attributes.NumberOfMeasurementTypes] == 6
             assert row[power][power.Attributes.FeatureMap] == 2
             assert 14 not in row[power][power.Attributes.AttributeList]
             assert 0x91 not in row[C.Descriptor][C.Descriptor.Attributes.ServerList]
@@ -277,8 +284,8 @@ async def verify(controllers, node, root, run_phase):
     update(values)
     for attr in (8, 9, 10):
         await both((0x90, attr), NullValue)
-    for key in ((0x90, 11), (0x90, 12), (0x90, 14)):
-        await both(key, expected(baseline())[key] + (100 if key[1] == 11 else 1 if key[1] == 12 else 10))
+    for key in ((0x90, 11), (0x90, 12), (0x90, 14), (0x90, 17)):
+        await both(key, expected(baseline())[key] + (100 if key[1] in (11, 17) else 1 if key[1] == 12 else 10))
     values = baseline()
     # A bad B-phase value must not masquerade as A, C, or a fabricated total.
     values[str(POWER)][str(0x090B)] = [0x21, 200]
@@ -294,6 +301,9 @@ async def verify(controllers, node, root, run_phase):
         (dict(omit=[f"{POWER}/{0x0601}"]), [], (0x90, 11)),
         ({}, [(POWER, 0x0300, [0x29, 50])], (0x90, 14)),
         (dict(duplicate=[f"{POWER}/{0x0602}"]), [], (0x90, 12)),
+        (dict(duplicate=[f"{POWER}/{0x0510}"]), [], (0x90, 17)),
+        (dict(omit=[f"{POWER}/{0x0510}"]), [], (0x90, 17)),
+        ({}, [(POWER, 0x0510, [0x20, 90])], (0x90, 17)),
         ({}, [(ENERGY, 0x0300, [0x30, 1])], (0x91, 1)),
     ]:
         values = baseline()
@@ -307,7 +317,7 @@ async def verify(controllers, node, root, run_phase):
         update(values)
         await all_values(values)
     # Invalid sample sentinels are unknown, never giant or negative measurements.
-    for sample, wire, invalid, attr in [(0x050B, 0x29, -32768, 8), (0x050F, 0x21, 65535, 10)]:
+    for sample, wire, invalid, attr in [(0x050B, 0x29, -32768, 8), (0x050F, 0x21, 65535, 10), (0x0510, 0x28, -128, 17), (0x0510, 0x28, 101, 17)]:
         values = baseline()
         values[str(POWER)][str(sample)] = [wire, invalid]
         update(values)
@@ -323,7 +333,7 @@ async def verify(controllers, node, root, run_phase):
     update(values)
     await all_values(values)
     reads = [json.loads(line) for line in (root / "typed-meter-reads.jsonl").read_text().splitlines()]
-    allowed = {(POWER, tuple(sorted((sample, multiplier, divisor)))) for phase, _, _ in PHASES
+    allowed = {(POWER, tuple(sorted((sample,) if multiplier is None else (sample, multiplier, divisor)))) for phase, _, _ in PHASES
                for _, _, _, sample, multiplier, divisor in quantities(phase)}
     allowed |= {(ENERGY, tuple(sorted((0x0300, 0x0301, 0x0302, attr)))) for attr in (0, 1)}
     assert reads and all((r["cluster"], tuple(sorted(r["attrs"]))) in allowed for r in reads), reads

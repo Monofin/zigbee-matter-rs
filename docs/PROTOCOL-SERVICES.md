@@ -89,7 +89,7 @@ commands and repeats them after restarting the bridge.
 
 These are protocol and integration tests, not RF or device-firmware qualification.
 [Reviewed Tuya datapoint mappings](TUYA-DATAPOINTS.md) now run alongside these
-services. Remaining product mappings, OTA, product-specific schedules, and generic
+services. Remaining product mappings, product-specific schedules, and generic
 server responses for other ZCL clusters remain separate work. Neither these
 services nor the catalogue imply support for every Tuya device.
 
@@ -101,3 +101,13 @@ and [MCU protocol](https://developer.tuya.com/en/docs/mcu-standard-protocol/mcus
 Standard Time attribute identifiers are also documented by [TI's ZCL Time reference](https://software-dl.ti.com/simplelink/esd/simplelink_cc13xx_cc26xx_sdk/latest/exports/docs/zigbee/doxygen/zigbee/html/group___z_c_l___g_e_n_e_r_a_l___t_i_m_e___c_l_u_s_t_e_r.html).
 The unsupported-command reply follows ZCL 8's consolidated `0x81` status; see
 [TI's ZCL 8 migration guide](https://software-dl.ti.com/simplelink/esd/simplelink_lowpower_f3_sdk/9_20_00_81/exports/docs/third_party/zboss_r23/doxygen/html/zcl8_guide.html).
+
+## Queries for firmware updates
+
+Endpoint 1 offers compatible, digest-pinned publisher images to individually
+approved Zigbee peers. Other queries receive `NO_IMAGE_AVAILABLE` with the
+request sequence. The full-file PTY and restart test uses the packaged bridge.
+The native Matter qualification also exercises the empty-catalogue case while
+a controller is using the bridge. See [OTA configuration and grants](OTA.md).
+
+[Z-Stack OTA command reference](https://software-dl.ti.com/simplelink/esd/simplelink_cc13xx_cc26xx_sdk/latest/exports/docs/zigbee/doxygen/zigbee/html/group___z_c_l___o_t_a___c_l_u_s_t_e_r___m_a_c_r_o_s.html)

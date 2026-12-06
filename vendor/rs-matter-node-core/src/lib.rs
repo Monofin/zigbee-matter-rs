@@ -44,6 +44,9 @@ pub mod rtc;
 pub mod session;
 pub mod test_device;
 
+#[cfg(test)]
+mod storage_tests;
+
 // The dependencies, under the names the code uses for them
 use rs_matter_cert as cert;
 use rs_matter_cert::attest;

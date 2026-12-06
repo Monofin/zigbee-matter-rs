@@ -14,7 +14,7 @@
  *    See the License for the specific language governing permissions and
  *    limitations under the License.
  */
-// Modified for zigbee-matter-rs: optional 128-endpoint group capacity and persistence tests.
+// Modified for zigbee-matter-rs: optional group capacity and strict fabric persistence.
 
 use core::mem::MaybeUninit;
 use core::num::NonZeroU8;
@@ -1226,6 +1226,7 @@ impl Fabrics {
 
         self.next_fab_idx = match next_fab_idx {
             Ok(Some(fab_idx)) => fab_idx,
+            Err(e) if cfg!(feature = "strict-fabric-storage") => return Err(e),
             // Not stored (e.g. by an older version), or unreadable: the one
             // after the largest index taken
             _ => Self::fab_idx_after(
@@ -1264,7 +1265,10 @@ impl Fabrics {
         match loaded {
             Ok(Some(())) => {
                 let fabric = unwrap!(self.fabrics.last());
-
+                if cfg!(feature = "strict-fabric-storage") && fabric.fab_idx().get() != fab_idx {
+                    self.fabrics.pop();
+                    return Err(ErrorCode::Invalid.into());
+                }
                 info!(
                     "Loaded fabric {} with ID {:x} from storage",
                     fabric.fab_idx(),
@@ -1272,6 +1276,7 @@ impl Fabrics {
                 );
             }
             Ok(None) => (),
+            Err(e) if cfg!(feature = "strict-fabric-storage") => return Err(e),
             Err(_) => self.unloaded[fab_idx as usize / 8] |= 1 << (fab_idx % 8),
         }
 
@@ -1548,7 +1553,11 @@ where
 {
     /// Create a new `FabricPersist` with the given key-value store instance.
     pub const fn new(kvb: S) -> Self {
-        Self(Persist::new(kvb))
+        if cfg!(feature = "strict-fabric-storage") {
+            Self::strict(kvb)
+        } else {
+            Self(Persist::new(kvb))
+        }
     }
 
     /// Create a new `FabricPersist` with the given key-value store instance,
@@ -2204,6 +2213,7 @@ pub(crate) mod tests {
         assert_eq!(add_fabric(&crypto, &mut fabrics, 0xe, 0x1e), idx(5));
     }
 
+    #[cfg(not(feature = "strict-fabric-storage"))]
     #[test]
     fn indices_wrap_around_past_the_taken_ones() {
         let mut store = MemKvBlobStore::default();
@@ -2746,7 +2756,7 @@ pub(crate) mod tests {
     }
 
     /// Persist every fabric of `fabrics` into `kv`.
-    fn store_all(fabrics: &Fabrics, kv: &MemKv) {
+    fn store_all(fabrics: &Fabrics, kv: &impl KvBlobStoreAccess) {
         let mut persist = FabricPersist::new(kv);
         for fabric in fabrics.iter() {
             persist.store(fabric).unwrap();
@@ -2755,7 +2765,7 @@ pub(crate) mod tests {
     }
 
     /// Load a fresh `Fabrics` from `kv`.
-    fn load_all(kv: &MemKv) -> Fabrics {
+    fn load_all(kv: &impl KvBlobStoreAccess) -> Fabrics {
         let mut fabrics = Fabrics::new();
         kv.access(|kv, buf| fabrics.load_persist(kv, buf)).unwrap();
         fabrics
@@ -2853,42 +2863,93 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(all(feature="groups", feature="max-group-endpoints-per-fabric-128"))]
+    #[cfg(all(feature = "groups", feature = "max-group-endpoints-per-fabric-128"))]
     #[test]
     fn bridge_profile_full_capacity_fits_per_fabric_storage_and_round_trips() {
-        use crate::tlv::{ToTLV,TLVTag};
-        use crate::utils::storage::WriteBuf;
-        use crate::group_keys::{GroupEpochKeyEntry,GroupKeySet};
-        use crate::fabric::{MAX_GROUP_KEYS_PER_FABRIC,MAX_GROUPS_PER_FABRIC,GROUP_ENDPOINTS_PER_FABRIC,GroupKeyMapping};
         use crate::crypto::CanonAeadKey;
-        let crypto=test_only_crypto();
-        let mut fabrics=Fabrics::new();
+        use crate::fabric::{
+            GroupKeyMapping, GROUP_ENDPOINTS_PER_FABRIC, MAX_GROUPS_PER_FABRIC,
+            MAX_GROUP_KEYS_PER_FABRIC,
+        };
+        use crate::group_keys::{GroupEpochKeyEntry, GroupKeySet};
+        use crate::tlv::{TLVTag, ToTLV};
+        use crate::utils::storage::WriteBuf;
+        let crypto = test_only_crypto();
+        let mut fabrics = Fabrics::new();
         for n in 1..=5u64 {
-            let id=add_fabric(&crypto,&mut fabrics,n,0x100+n);
-            let fabric=fabrics.get_mut(id).unwrap();
-            let groups=fabric.groups_mut();
+            let id = add_fabric(&crypto, &mut fabrics, n, 0x100 + n);
+            let fabric = fabrics.get_mut(id).unwrap();
+            let groups = fabric.groups_mut();
             for k in 1..=MAX_GROUP_KEYS_PER_FABRIC as u16 {
-                let mut keys=GroupKeySet{group_key_set_id:k,group_key_security_policy:1,epoch_keys:crate::utils::storage::Vec::new()};
-                for e in 0..3u8 { keys.epoch_keys.push(GroupEpochKeyEntry{epoch_key:CanonAeadKey::new_from_ref(CanonAeadKeyRef::new(&[e;16])),epoch_start_time:u64::MAX-u64::from(e)}).unwrap(); }
+                let mut keys = GroupKeySet {
+                    group_key_set_id: k,
+                    group_key_security_policy: 1,
+                    epoch_keys: crate::utils::storage::Vec::new(),
+                };
+                for e in 0..3u8 {
+                    keys.epoch_keys
+                        .push(GroupEpochKeyEntry {
+                            epoch_key: CanonAeadKey::new_from_ref(CanonAeadKeyRef::new(&[e; 16])),
+                            epoch_start_time: u64::MAX - u64::from(e),
+                        })
+                        .unwrap();
+                }
                 groups.key_set_add(keys).unwrap();
             }
             for g in 1..=MAX_GROUPS_PER_FABRIC as u16 {
-                for ep in 0xff00..0xff00+GROUP_ENDPOINTS_PER_FABRIC as u16 { groups.add(ep,g,"abcdefghijklmnop").unwrap(); }
-                assert_eq!(groups.add(0xffff,g,"abcdefghijklmnop").unwrap_err().code(),ErrorCode::ResourceExhausted);
+                for ep in 0xff00..0xff00 + GROUP_ENDPOINTS_PER_FABRIC as u16 {
+                    groups.add(ep, g, "abcdefghijklmnop").unwrap();
+                }
+                assert_eq!(
+                    groups
+                        .add(0xffff, g, "abcdefghijklmnop")
+                        .unwrap_err()
+                        .code(),
+                    ErrorCode::ResourceExhausted
+                );
             }
-            groups.key_map_replace((1..=MAX_GROUPS_PER_FABRIC as u16).map(|g|GroupKeyMapping{group_id:g,group_key_set_id:1})).unwrap();
-            assert_eq!(groups.add(1,u16::MAX,"extra").unwrap_err().code(),ErrorCode::ResourceExhausted);
-            let mut bytes=std::vec![0;32768];
-            let mut writer=WriteBuf::new(&mut bytes);
-            fabric.to_tlv(&TLVTag::Anonymous,&mut writer).unwrap();
-            std::println!("full fabric {}: {} bytes of 32768, all-fabrics storage {} bytes",n,writer.get_tail(),core::mem::size_of::<Fabrics>());
-            assert!(writer.get_tail()<32768);
+            groups
+                .key_map_replace((1..=MAX_GROUPS_PER_FABRIC as u16).map(|g| GroupKeyMapping {
+                    group_id: g,
+                    group_key_set_id: 1,
+                }))
+                .unwrap();
+            assert_eq!(
+                groups.add(1, u16::MAX, "extra").unwrap_err().code(),
+                ErrorCode::ResourceExhausted
+            );
+            let mut bytes = std::vec![0;32768];
+            let mut writer = WriteBuf::new(&mut bytes);
+            fabric.to_tlv(&TLVTag::Anonymous, &mut writer).unwrap();
+            std::println!(
+                "full fabric {}: {} bytes of 32768, all-fabrics storage {} bytes",
+                n,
+                writer.get_tail(),
+                core::mem::size_of::<Fabrics>()
+            );
+            assert!(writer.get_tail() < 32768);
         }
-        let kv=MemKv::new(MemKvBlobStore::default());
-        store_all(&fabrics,&kv);
-        let loaded=load_all(&kv);
-        for (before,after) in fabrics.iter().zip(loaded.iter()) {assert_same_fabric(before,after);}
-        assert!(core::mem::size_of::<Fabrics>()<128*1024,"leave room for the rest of the 512KiB Matter heap");
+        // MemKv's fixed 8 KiB scratch is smaller than this bridge profile.
+        // Exercise the production accessor and its configured 32 KiB scratch.
+        let raw = MemKvBlobStore::default();
+        let buffer =
+            crate::utils::sync::blocking::Mutex::new(crate::utils::cell::RefCell::new([0; 32768]));
+        let kv = crate::persist::SharedKvBlobStore::new(raw.clone(), &buffer);
+        store_all(&fabrics, &kv);
+        assert_eq!(raw.len(), 5, "all fabrics must actually reach storage");
+        let loaded = load_all(&kv);
+        assert_eq!(
+            loaded.iter().count(),
+            5,
+            "an empty load cannot pass a zip comparison"
+        );
+        for (before, after) in fabrics.iter().zip(loaded.iter()) {
+            assert_same_fabric(before, after);
+        }
+        assert!(
+            core::mem::size_of::<Fabrics>() < 128 * 1024,
+            "leave room for the rest of the 512KiB Matter heap"
+        );
     }
     #[test]
     fn store_then_load_yields_equal_fabrics() {
@@ -3087,10 +3148,17 @@ pub(crate) mod tests {
             raw.store(NEXT_FABRIC_INDEX_KEY, unreadable, &mut [])
                 .unwrap();
 
-            assert_eq!(load_all(&kv).next_fab_idx(), idx(4));
+            if cfg!(feature = "strict-fabric-storage") {
+                assert!(kv
+                    .access(|store, buf| Fabrics::new().load_persist(store, buf))
+                    .is_err());
+            } else {
+                assert_eq!(load_all(&kv).next_fab_idx(), idx(4));
+            }
         }
     }
 
+    #[cfg(not(feature = "strict-fabric-storage"))]
     #[test]
     fn unloadable_fabric_keeps_its_index() {
         let mut store = MemKvBlobStore::default();
@@ -3103,6 +3171,31 @@ pub(crate) mod tests {
 
         let fabric = fabrics.add_with_post_init(|_| Ok(())).unwrap();
         assert_eq!(fabric.fab_idx(), idx(2));
+    }
+
+    #[cfg(feature = "strict-fabric-storage")]
+    #[test]
+    fn unreadable_or_misfiled_fabric_rejects_startup() {
+        let crypto = test_only_crypto();
+        let mut fabrics = Fabrics::new();
+        add_fabric(&crypto, &mut fabrics, 0xa, 0x1a);
+        let mut raw = MemKvBlobStore::default();
+        let kv = MemKv::new(raw.clone());
+        store_all(&fabrics, &kv);
+        let mut buf = std::vec![0; crate::persist::KV_BUF_SIZE];
+        let encoded = raw
+            .load(FABRIC_KEYS_START + 1, &mut buf)
+            .unwrap()
+            .unwrap()
+            .to_vec();
+        for bad in [encoded.as_slice(), &[0xff]] {
+            raw.store(FABRIC_KEYS_START + 2, bad, &mut []).unwrap();
+            assert!(kv
+                .access(|store, buf| Fabrics::new().load_persist(store, buf))
+                .is_err());
+        }
+        raw.remove(FABRIC_KEYS_START + 2, &mut []).unwrap();
+        assert_eq!(load_all(&kv).iter().count(), 1);
     }
 
     #[test]

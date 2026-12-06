@@ -10,6 +10,13 @@ use std::{
     path::Path,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum IndicatorPresentation {
+    OnOffLight,
+    ModeSelect,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Physical {
@@ -19,6 +26,8 @@ struct Physical {
     phase: Option<crate::meter::Phase>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tuya_component: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    indicator_presentation: Option<IndicatorPresentation>,
 }
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -44,7 +53,7 @@ fn read(dir: &Path) -> Result<Option<Ledger>> {
     );
     let ledger: Ledger = serde_json::from_reader(file)?;
     ensure!(
-        matches!(ledger.version, 1 | 2 | 3),
+        matches!(ledger.version, 1 | 2 | 3 | 4),
         "unsupported endpoint identity version"
     );
     ensure!(
@@ -59,7 +68,30 @@ fn read(dir: &Path) -> Result<Option<Ledger>> {
         ledger.version >= 3 || ledger.endpoints.values().all(|p| p.phase.is_none()),
         "phase identity requires ledger version 3"
     );
+    ensure!(
+        ledger.version >= 4
+            || ledger
+                .endpoints
+                .values()
+                .all(|p| p.indicator_presentation.is_none()),
+        "indicator presentation requires ledger version 4"
+    );
+    ensure!(
+        ledger.version < 4
+            || ledger
+                .endpoints
+                .values()
+                .all(|p| p.indicator_presentation.is_some()
+                    == (p.tuya_component.as_deref() == Some("backlight_mode"))),
+        "saved indicator presentation is missing or inconsistent; restore the endpoint identity ledger before changing its mapping"
+    );
     Ok(Some(ledger))
+}
+
+pub(crate) fn reserved(dir: &Path) -> Result<std::collections::BTreeSet<u16>> {
+    Ok(read(dir)?
+        .map(|ledger| ledger.endpoints.into_keys().collect())
+        .unwrap_or_default())
 }
 
 fn merge(old: Option<Ledger>, instance: &str, sources: &[Source]) -> Result<Ledger> {
@@ -68,6 +100,16 @@ fn merge(old: Option<Ledger>, instance: &str, sources: &[Source]) -> Result<Ledg
         instance: instance.to_owned(),
         endpoints: BTreeMap::new(),
     });
+    // Before version 4, a recorded backlight component was exposed only as
+    // OnOffLight. Preserve that historical surface instead of silently changing
+    // its commissioned clusters to a setting at the same endpoint ID.
+    if ledger.version < 4 {
+        for physical in ledger.endpoints.values_mut() {
+            if physical.tuya_component.as_deref() == Some("backlight_mode") {
+                physical.indicator_presentation = Some(IndicatorPresentation::OnOffLight);
+            }
+        }
+    }
     ensure!(
         ledger.instance == instance,
         "instance identity differs from the saved endpoint ledger"
@@ -82,8 +124,24 @@ fn merge(old: Option<Ledger>, instance: &str, sources: &[Source]) -> Result<Ledg
                 .as_ref()
                 .and_then(|b| b.component())
                 .map(str::to_owned),
+            indicator_presentation: source
+                .tuya
+                .as_ref()
+                .filter(|binding| binding.property == "backlight_mode")
+                .map(|_| {
+                    if source.kind == matter_frontend::Kind::ModeSelect {
+                        IndicatorPresentation::ModeSelect
+                    } else {
+                        IndicatorPresentation::OnOffLight
+                    }
+                }),
         };
         if let Some(previous) = ledger.endpoints.get(&source.matter_endpoint) {
+            ensure!(
+                previous.indicator_presentation == physical.indicator_presentation,
+                "Matter endpoint {} has a saved indicator-light presentation; allocate a fresh endpoint ID for mode_select, reassign its automations, then retire the old tile. The old ID remains reserved",
+                source.matter_endpoint
+            );
             ensure!(
                 previous == &physical,
                 "Matter endpoint {} belongs to another physical device; restore its mapping or allocate a new endpoint",
@@ -101,7 +159,14 @@ fn merge(old: Option<Ledger>, instance: &str, sources: &[Source]) -> Result<Ledg
         ledger.version = ledger.version.max(2);
     }
     if ledger.endpoints.values().any(|p| p.phase.is_some()) {
-        ledger.version = 3;
+        ledger.version = ledger.version.max(3);
+    }
+    if ledger
+        .endpoints
+        .values()
+        .any(|p| p.indicator_presentation.is_some())
+    {
+        ledger.version = 4;
     }
     Ok(ledger)
 }
@@ -120,6 +185,21 @@ fn has_fabric_storage(dir: &Path) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// Every active endpoint in a previously commissioned backup must already have
+/// a durable identity. A normal configuration check may instead preview additions.
+pub(crate) fn verify_backup(dir: &Path, instance: &str, sources: &[Source]) -> Result<()> {
+    let saved =
+        read(dir)?.context("commissioned backup is missing its endpoint identity ledger")?;
+    ensure!(
+        sources
+            .iter()
+            .all(|source| saved.endpoints.contains_key(&source.matter_endpoint)),
+        "commissioned backup is missing an active endpoint identity"
+    );
+    merge(Some(saved), instance, sources)?;
+    Ok(())
 }
 
 /// Check is read-only. The caller holds the bridge store lock before committing.
@@ -154,6 +234,7 @@ mod tests {
     use super::*;
     fn source(ep: u16, ieee: &str) -> Source {
         Source {
+            motion_hold_seconds: None,
             phase: crate::meter::Phase::A,
             tuya: None,
             ieee: ieee.into(),
@@ -165,6 +246,51 @@ mod tests {
             battery: None,
         }
     }
+    #[test]
+    fn legacy_indicator_ids_cannot_silently_change_their_commissioned_clusters() -> Result<()> {
+        let old: Ledger = serde_json::from_value(serde_json::json!({
+            "version": 2, "instance": "instance", "endpoints": {
+                "143": {"ieee": 1, "endpoint": 1, "tuya_component": "backlight_mode"}
+            }
+        }))?;
+        let mut indicator = source(143, "0000000000000001");
+        indicator.kind = matter_frontend::Kind::ModeSelect;
+        indicator.tuya = Some(crate::tuya::Binding {
+            property: "backlight_mode".into(),
+            radar_hold_time_default: None,
+        });
+        assert!(
+            merge(Some(old), "instance", &[indicator])
+                .unwrap_err()
+                .to_string()
+                .contains("fresh endpoint ID")
+        );
+        let old: Ledger = serde_json::from_value(serde_json::json!({
+            "version": 3, "instance": "instance", "endpoints": {
+                "143": {"ieee": 1, "endpoint": 1, "tuya_component": "backlight_mode"}
+            }
+        }))?;
+        let mut indicator = source(144, "0000000000000001");
+        indicator.kind = matter_frontend::Kind::ModeSelect;
+        indicator.tuya = Some(crate::tuya::Binding {
+            property: "backlight_mode".into(),
+            radar_hold_time_default: None,
+        });
+        let migrated = merge(Some(old), "instance", &[indicator])?;
+        assert_eq!(migrated.version, 4);
+        assert_eq!(
+            migrated.endpoints[&143].indicator_presentation,
+            Some(IndicatorPresentation::OnOffLight)
+        );
+        assert_eq!(
+            migrated.endpoints[&144].indicator_presentation,
+            Some(IndicatorPresentation::ModeSelect)
+        );
+        let reloaded: Ledger = serde_json::from_slice(&serde_json::to_vec(&migrated)?)?;
+        assert_eq!(reloaded, migrated);
+        Ok(())
+    }
+
     #[test]
     fn electrical_phases_cannot_be_reassigned_to_existing_accessories() {
         let instance = "0123456789abcdef0123456789abcdef";

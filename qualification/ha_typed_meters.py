@@ -14,7 +14,7 @@ from pathlib import Path
 async def verify(path, expected_version):
     from homeassistant.const import (__version__, UnitOfPower, UnitOfReactivePower,
                                      UnitOfApparentPower, UnitOfElectricPotential,
-                                     UnitOfElectricCurrent, UnitOfFrequency, UnitOfEnergy)
+                                     UnitOfElectricCurrent, UnitOfFrequency, UnitOfEnergy, UnitOfRatio)
     from homeassistant.components.matter.discovery import async_discover_entities
     from matter_server.common.const import SCHEMA_VERSION
     from matter_server.common.models import MatterNodeData
@@ -31,7 +31,7 @@ async def verify(path, expected_version):
     node = MatterNode(data(captured["snapshots"][0]))
     entities = {}
     descriptions = []
-    for endpoint_id in (200, 201, 202):
+    for endpoint_id in sorted({int(path.split("/")[0]) for path in captured["expected"][0]}):
         endpoint = node.endpoints[endpoint_id]
         for info in async_discover_entities(endpoint, SCHEMA_VERSION):
             attribute = info.primary_attribute
@@ -45,9 +45,9 @@ async def verify(path, expected_version):
                                      unique_id=entity.unique_id, unit=entity.native_unit_of_measurement,
                                      state_class=entity.state_class))
     assert set(entities) == set(captured["expected"][0]), descriptions
-    units = {8: UnitOfPower.MILLIWATT, 9: UnitOfReactivePower.MILLIVOLT_AMPERE_REACTIVE,
+    units = {4: UnitOfElectricPotential.MILLIVOLT, 5: UnitOfElectricCurrent.MILLIAMPERE, 8: UnitOfPower.MILLIWATT, 9: UnitOfReactivePower.MILLIVOLT_AMPERE_REACTIVE,
              10: UnitOfApparentPower.MILLIVOLT_AMPERE, 11: UnitOfElectricPotential.MILLIVOLT,
-             12: UnitOfElectricCurrent.MILLIAMPERE, 14: UnitOfFrequency.MILLIHERTZ}
+             12: UnitOfElectricCurrent.MILLIAMPERE, 14: UnitOfFrequency.MILLIHERTZ, 17: UnitOfRatio.PERCENTAGE}
     identities = {path: entity.unique_id for path, entity in entities.items()}
     for index, snapshot in enumerate(captured["snapshots"]):
         if index:
@@ -56,14 +56,17 @@ async def verify(path, expected_version):
                 entity._update_from_device()
         for key, entity in entities.items():
             _, cluster, attr = map(int, key.split("/"))
-            assert entity.native_value == captured["expected"][index][key], (key, entity.native_value)
+            wanted = captured["expected"][index][key]
+            if cluster == 0x90 and attr == 17:
+                wanted /= 100
+            assert entity.native_value == wanted, (key, entity.native_value, wanted)
             expected_unit = units[attr] if cluster == 0x90 else UnitOfEnergy.MILLIWATT_HOUR
             assert entity.native_unit_of_measurement == expected_unit, (key, entity.native_unit_of_measurement)
             assert entity.state_class == ("measurement" if cluster == 0x90 else "total_increasing")
         assert {path: entity.unique_id for path, entity in entities.items()} == identities
     return dict(home_assistant_version=__version__, image_id=os.getenv("QUALIFICATION_IMAGE_ID"),
                 source=path.name, entities=descriptions,
-                verified=["six distinct electrical sensor quantities", "separate A/B/C phase identities and readings", "import and export cumulative energy",
+                verified=["every electrical quantity present in this capture", "independent endpoint identities and readings",
                           "native captured state updates", "units and state classes", "stable identities"],
                 not_verified=["live HA Matter websocket transport", "HA frontend rendering", "Apple Home UI"])
 

@@ -20,18 +20,18 @@ loss, every device quirk or controller UI behaviour.
 
 | Family | Implemented boundary | Remaining breadth |
 | --- | --- | --- |
-| Lights and outlets | Confirmed On/Off, Toggle once, level, HS/enhanced hue/XY/CT and dimmable sockets; required Lighting/Identify services verified from discovery | Ordinary-HS scenes, weaker legacy command discovery, physical fade/effect qualification and device-specific power-on behaviours |
-| Groups and Scenes | Fabric-scoped membership and storage; command/readback-based recall, transition tracking and supersession | Physical multicast/fade qualification and commissioning power interruption |
-| Environment and occupancy | Typed quantities, independent freshness/unknowns, composed environmental endpoints and evidenced occupancy technology | More hardware profiles; do not infer an occupancy technology from a model name |
+| Lights and outlets | Confirmed On/Off, Toggle once, level, HS/enhanced hue/XY/CT and dimmable sockets; required Lighting/Identify services verified from discovery | Weaker legacy command discovery, physical fade/effect qualification and device-specific power-on behaviours |
+| Groups and Scenes | Fabric-scoped group membership, 128 scene slots per endpoint, ordinary-HS capture, transition tracking and confirmed recall | Physical multicast/fade qualification and commissioning power interruption |
+| Environment and occupancy | Typed quantities, independent freshness/unknowns, composed environmental endpoints, interviewed occupancy technology and reviewed IAS, IKEA and Aqara PIR inputs | More hardware profiles; do not infer an occupancy technology from a model name |
 | Contact and leak | Typed IAS status; durable automatic enrollment and ownership reconciliation | Real sensor enrollment/rejoin qualification and broader IAS device classes |
 | Air measurements | Standard typed concentrations and reviewed PM2.5 units | Additional substances, manufacturer encodings, Air Quality summary semantics |
 | Covers | Position-aware lift, tilt and combined axes; quantized acknowledged targets, independent feedback and evidenced mode writes | Physical combined-axis qualification, device calibration procedures and wider product types |
 | Fans | All standard discrete sequences including Auto; confirmed mode and retained requested manual percentage | Actual speed in Auto, oscillation, direction and variable-speed hardware need additional evidence |
 | Thermostats | Standard heat/cool/Auto, occupied/unoccupied setpoints, bounds, calibration, relay/demand reports and constrained coupled writes | Schedules, valve telemetry, proprietary TRV controls and physical multi-step failure qualification |
 | Electrical metering | Six typed electrical quantities, independent A/B/C phases and imported/exported energy with correlated scales and instrument accuracy | Physical instrument/accuracy qualification and counter-reset semantics |
-| Battery | Evidenced CR2/CR123A sources and reported-percentage sources with unspecified cells; independent measurements | Rechargeable and multiple-source products; replacement-needed information absent from the reviewed Tuya profile |
+| Battery | Evidenced AA/AAA/C/D/CR2/CR123A sources and reported-percentage sources with unspecified cells; independent measurements | Rechargeable and multiple-source products; replacement-needed information absent from the reviewed Tuya profile |
 | Reviewed Tuya datapoints | Soil, radar and socket standard projections; Mode Select settings, indicator light, battery, voltage, sensitivity and whole-second HoldTime; target/arrival-aware legacy cover controls | Physical/Apple Home qualification; cover mandatory readback and unknown-motion handling; range, detection delay, ambiguous current, countdown and motor-speed consumer mappings remain open. Development API transport is not completion. [Field ledger](TUYA-DATAPOINTS.md) |
-| Buttons | Reviewed TS0041 gestures, delivered as events rather than persistent state | Other command/report encodings, release timing, binding-controller roles |
+| Buttons | Reviewed TS0041, SNZB-01P and SOMRIG completed gestures, delivered as events rather than persistent state | Other command/report encodings, release timing, binding-controller roles |
 
 A feature may be deliberately withheld even when a device is from a supported
 family. For example, a generic On/Off interview is insufficient evidence for
@@ -44,16 +44,16 @@ basic control path, but that does not establish complete Lighting conformance.
 | --- | --- | --- |
 | Implemented subset; physical qualification pending | Standard Time server and owned-request default responses | Pure codec/DST tests, interleaved serial requests, cancellation and two-fabric integration; other ZCL servers remain separate |
 | Implemented; physical qualification pending | Reviewed Tuya time, gateway status, MCU version and report acknowledgement | Shared profile codecs, serial address-reuse tests and two-fabric integration; qualify an affected physical family before migration |
-| Required | Lifecycle invalidation of all projected state, pending work and configuration caches | Leave/rejoin and short-address reuse during reads; reset cannot revive previous membership's state |
-| Required | Commissioning/fabric persistence failure qualification | Failure at each multi-key boundary, restart recovery, no silent loss or success acknowledgement on storage failure |
-| Required | Load, queue saturation and shutdown | Many simultaneous commands/events; bounded memory and latency; explicit Busy rather than hidden unbounded queues; no post-shutdown radio sends |
-| Required | Admission and inventory management | Open/close pairing, interview/configure/bind the device, allocate durable endpoints, remove safely and reconcile after restart without editing live identities |
-| Required | Migration and rollback rehearsal | Stable physical/Matter identity, two fabrics, subscription recovery and HA automation mapping before retiring existing entities |
-| Later breadth | OTA server, binding/group administration and device configuration | Shared backend services with explicit authorization and transaction ownership; separate from consumer endpoint projections |
+| Implemented for reviewed inputs and controls | Membership invalidation retires projected state, pending reads, timers and queued control intents; bounded address discovery recovers unattributed reports | Serial fixtures cover table eviction, verified proxy replies, ordering, leave/rejoin and same-short reassignment. Household sleepy-device response is a live qualification item. |
+| Implemented and exercised on a disposable instance | Strict fabric and startup state loading, write-failure shutdown, shared-lock backup validation | An additional commissioner fails at both credential-write boundaries. Both previous fabrics must reconnect after each restart. Electrical power removal during filesystem writeback is a separate hardware test. |
+| Implemented with bounded queues | Concurrent controller commands and radio events | The queue refuses excess admissions with Busy. Compare accepted concurrent commands from two fabrics against actual serial mutations. A house-scale RF latency distribution still requires a house trace. |
+| Implemented for offline inventory and bounded admission | Explicit interview opens and closes pairing; offline export, preview, apply and endpoint retirement | The CLI validates complete interviews, reserves endpoint IDs under the radio owner’s lock, preserves tombstones and performs atomic manifest replacement. Explicit admission also binds reviewed clusters and reads back reporting configuration for evidenced attributes. A silent device ends that setup pass. [Inventory](INVENTORY.md) and [admission reporting](REPORTING-ADMISSION.md) |
+| Operator rehearsal, followed by attended commissioning | Named endpoint inventory, durable identities and IAS allocation import; checked transfer of the single radio | Test stop, launch failure and timeout with stand-ins. Only a walk-through with the actual controllers can verify household automations and replacement entities. |
+| Implemented and exercised on an isolated coordinator | Approved publisher OTA image delivery | The packaged bridge served a 193-byte fixture byte for byte over the Zigbee serial peer, including an interrupted transfer, offset retry, durable completion and rejection of a changed digest. Physical installation requires a device and its publisher image. [Operator procedure](OTA.md) |
+| Later breadth | Operator-managed Zigbee group and binding administration and additional device configurations | Shared backend services with explicit authorization and transaction ownership; separate from consumer endpoint projections |
 
 The session dispatcher runs IAS, [Time and Tuya services](PROTOCOL-SERVICES.md)
-before application filtering and reply correlation. OTA and a general ZCL server
-remain separate. Reusing a catalogue profile does not automatically implement its
+before application filtering and reply correlation. OTA queries receive a compatibility-checked offer when the operator has approved a matching publisher image. Otherwise the response is no image. The general ZCL server remains separate. Reusing a catalogue profile does not automatically implement its
 Matter datapoint projections.
 
 Door locks, alarm panels, pumps, warning devices, appliance-specific functions,
@@ -75,3 +75,12 @@ identity, current confirmed state, reachability and actionable diagnostics first
 protocol detail on demand. A visual theme must not obscure unknown state,
 unconfirmed control or a partial implementation. Visual design is deferred until
 the runtime contract is settled.
+
+The unattended restore qualification stops the disposable coordinator, copies
+its complete state to a new directory and restarts over that copy. Two existing
+controllers reconnect using their previous credentials. The overload test spans
+two controllers and eight endpoint commands per burst. The Linux bridge builds
+with 16 concurrent Matter responders and up to 16 exchanges per session; the
+Zigbee owner serializes radio transactions and keeps a bounded admission queue.
+Those are implementation capacity choices. Measure latency on the real mesh
+before using the bench timings to set a household automation budget.

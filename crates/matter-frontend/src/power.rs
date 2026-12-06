@@ -82,6 +82,7 @@ pub struct Request {
     pub permit: Option<crate::CommandPermit>,
     pub endpoint: u16,
     pub operation: Operation,
+    pub submitted: Instant,
     pub deadline: Instant,
     pub reply: oneshot::Sender<Result<Receipt, CommandError>>,
 }
@@ -98,13 +99,15 @@ async fn submit(
     scope: Option<&crate::CommandPermit>,
 ) -> Result<(Receipt, Instant), Error> {
     let (reply, receipt) = oneshot::channel();
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let submitted = Instant::now();
+    let deadline = submitted + Duration::from_secs(8);
     requests
         .enqueue(
             Request {
                 permit: None,
                 endpoint,
                 operation,
+                submitted: scope.map_or(submitted, |s| s.started),
                 deadline,
                 reply,
             },

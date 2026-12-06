@@ -57,3 +57,11 @@ pinned `zigbee-devices` dependency; no MQTT transport is copied or linked.
 The bundled IANA timezone data is supplied by the locked jiff-tzdb dependency.
 Its upstream package includes the corresponding data provenance and licence;
 retain that source alongside the other locked dependency sources for distribution.
+
+
+The local OTA catalogue reader, approval store and block-transfer handler in
+`crates/ember-coordinator/src/ota` and the wire dispatcher in
+`crates/zigbee-services/src/ota.rs` adapt the MIT OR Apache-2.0 implementation in
+[Monofin/zigbee-bridge-rs at the pinned revision](https://github.com/Monofin/zigbee-bridge-rs/tree/2756abcec6aa00ebf08bb1b579ade94ad6b977e4/src/ota).
+The original contributors retain their copyright. Publisher firmware is supplied
+by the operator under the publisher's terms.

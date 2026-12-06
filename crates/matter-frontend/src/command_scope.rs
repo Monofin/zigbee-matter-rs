@@ -7,6 +7,7 @@ use tokio::sync::{mpsc, watch};
 
 #[derive(Clone, Debug)]
 pub struct CommandPermit {
+    pub(crate) started: std::time::Instant,
     endpoint: u16,
     generation: u64,
     current: watch::Receiver<u64>,
@@ -63,6 +64,7 @@ impl Commands {
             .expect("command change counter exhausted");
         self.epochs.changes.send_replace(next);
         CommandPermit {
+            started: std::time::Instant::now(),
             endpoint,
             generation,
             current: sender.subscribe(),
@@ -118,10 +120,52 @@ mod tests {
         Request {
             endpoint,
             operation: Operation::Power(PowerCommand::On),
+            submitted: std::time::Instant::now(),
             deadline: std::time::Instant::now(),
             reply: tokio::sync::oneshot::channel().0,
             permit: None,
         }
+    }
+    #[test]
+    fn a_saturated_queue_admits_each_intent_once_and_releases_waiters_on_shutdown() {
+        let (sender, mut receiver) = mpsc::channel(32);
+        let commands = Commands::new(sender);
+        let mut waiters = Vec::new();
+        for endpoint in 2..34 {
+            let (reply, waiter) = tokio::sync::oneshot::channel();
+            commands
+                .enqueue(
+                    Request {
+                        reply,
+                        ..request(endpoint)
+                    },
+                    None,
+                )
+                .unwrap();
+            waiters.push(waiter);
+        }
+        assert!(matches!(
+            commands.enqueue(request(99), None),
+            Err(ErrorCode::Busy)
+        ));
+        for endpoint in 2..18 {
+            assert_eq!(receiver.try_recv().unwrap().endpoint, endpoint);
+        }
+        for endpoint in 34..50 {
+            commands.enqueue(request(endpoint), None).unwrap();
+        }
+        drop(receiver);
+        for mut waiter in waiters {
+            assert!(matches!(
+                waiter.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            ));
+        }
+        assert!(matches!(
+            commands.enqueue(request(2), None),
+            Err(ErrorCode::Busy)
+        ));
+        assert!(matches!(commands.reserve_scene(2), Err(ErrorCode::Busy)));
     }
     #[test]
     fn scene_reservation_is_atomic_and_its_first_slot_is_shared_and_released() {

@@ -39,6 +39,15 @@ pub(crate) struct Destination {
     pre_admission: Option<Arc<()>>,
 }
 
+/// An unidentified input can only be recovered inside its original session and
+/// before new membership evidence. Unlike Destination this grants no transmit
+/// authority and does not invent an IEEE address for the observed short.
+#[derive(Clone)]
+pub(crate) struct SenderGuard {
+    session: Arc<()>,
+    generation: u64,
+}
+
 impl Destination {
     pub(crate) fn ieee(&self) -> u64 {
         self.ieee
@@ -270,6 +279,7 @@ pub(crate) fn locally_refused(error: &anyhow::Error) -> bool {
 pub(super) struct Standalone {
     assignments: Mutex<BTreeMap<(u64, u16), Arc<()>>>,
     observers: Mutex<Vec<RetirementObserver>>,
+    sender_generation: std::sync::atomic::AtomicU64,
 }
 struct RetirementObserver {
     peers: Arc<Mutex<BTreeSet<u64>>>,
@@ -344,11 +354,71 @@ impl Standalone {
         }
     }
     pub(super) fn observe(&self, cb: &Callback, protocol: u8) {
+        // Be conservative while the sender is unknown: an IEEE can move to a
+        // different short, so a guard cannot filter lifecycle events by short.
+        let barrier = match cb.id {
+            0x24 => cb.member_update().is_some(),
+            0x7c => true,
+            0x19 => {
+                if protocol == 19 {
+                    !matches!(cb.payload.as_slice(), [0x18 | 0x19, 0x0c, 0, 0])
+                } else {
+                    !matches!(cb.payload.as_slice(), [0x9c | 0x9d])
+                }
+            }
+            0x45 => {
+                let normalized = (protocol == 19)
+                    .then(|| ezsp19::callback(cb.id, &cb.payload).ok().flatten())
+                    .flatten();
+                let bytes = normalized
+                    .as_ref()
+                    .map_or(cb.payload.as_slice(), |c| &c.payload);
+                incoming(bytes).is_ok_and(|m| {
+                    (m.aps.profile, m.aps.src, m.aps.dst, m.aps.cluster) == (0, 0, 0, 0x13)
+                })
+            }
+            _ => false,
+        };
+        if barrier {
+            self.sender_generation
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         self.retain(cb.received, |id, n| !affects(cb, protocol, id, n));
     }
 }
 
 impl Ezsp<'_> {
+    /// Only assignments acquired in this live session, never imported shorts.
+    pub(crate) fn verified_sender(&self, short: u16) -> Option<u64> {
+        let ieee = self
+            .standalone
+            .assignments
+            .lock()
+            .unwrap()
+            .keys()
+            .find_map(|&(id, node)| (node == short).then_some(id))?;
+        let peer = self.destination(ieee, short).ok()?;
+        (self.current(&peer) && self.sender_lookup_unambiguous(short, Some(ieee))).then_some(ieee)
+    }
+
+    pub(crate) fn sender_guard(&self) -> SenderGuard {
+        SenderGuard {
+            session: self.incarnation.clone(),
+            generation: self
+                .standalone
+                .sender_generation
+                .load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn sender_guard_current(&self, guard: &SenderGuard) -> bool {
+        Arc::ptr_eq(&guard.session, &self.incarnation)
+            && guard.generation
+                == self
+                    .standalone
+                    .sender_generation
+                    .load(std::sync::atomic::Ordering::Relaxed)
+    }
     pub(crate) fn manage_addresses(&mut self, authority: impl AddressBook + 'static) {
         if self.authority.replace(Box::new(authority)).is_some() {
             self.incarnation = Arc::new(());

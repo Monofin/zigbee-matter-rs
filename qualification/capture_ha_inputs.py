@@ -31,7 +31,7 @@ async def capture(controller, node, root, phase):
         140: [C.ModeSelect],
         141: [C.ModeSelect],
         142: [C.ModeSelect],
-        143: [C.OnOff],
+        143: [C.ModeSelect],
         160: [C.WindowCovering],
         170: [C.OnOff,C.LevelControl,C.ColorControl],
         180: [C.WindowCovering],
@@ -39,6 +39,9 @@ async def capture(controller, node, root, phase):
         191: [C.Thermostat],
         192: [C.Thermostat],
         193: [C.FanControl],
+        520: [C.OccupancySensing],
+        521: [C.OccupancySensing],
+        522: [C.OccupancySensing],
     }
     paths = [(0, C.Descriptor), (0, C.BasicInformation), (1, C.Descriptor)]
     for ep, clusters in selected.items():
@@ -67,12 +70,19 @@ async def capture(controller, node, root, phase):
             if 0x12 in values:values[0x12]=(0x29,2100 if changed else 2000)
             values[0x29]=(0x19,2 if changed and ep in (1,2) else 1 if ep in (2,3) else 2)
             report_lines.append(f"climate-report 27 {ep} 513 {zcl(values)}\n")
+        # Real IAS occupied/restore payloads for the two reviewed profiles.
+        # IKEA instead transmits a timed On command; the second captured clear
+        # is the bridge's expiry of that radio-supplied hold, not an invented
+        # occupancy-clear packet or an edit to captured Matter attributes.
         report_lines.extend([
+            f"520 {36 if changed else 33} 1280 1\n",
+            f"521 {0 if changed else 1} 1280 0\n",
+            "zcl 522 6 " + ("11b1420005000000" if changed else "11b0420014000000") + "\n",
             f"climate-report 28 1 514 {zcl({0:(0x30,1 if changed else 3)})}\n",
             f"zcl 25 6 {zcl({0:(0x10,int(changed))})}\n",
             f"zcl 25 8 {zcl({0:(0x20,200 if changed else 128),1:(0x21,0)})}\n",
             f"zcl 25 768 {zcl({0:(0x20,64 if changed else 127),1:(0x20,200 if changed else 127),2:(0x21,0),3:(0x21,19661 if changed else 13107),4:(0x21,26214 if changed else 19661),7:(0x21,333 if changed else 250),8:(0x30,int(changed)),0x4001:(0x30,int(changed))})}\n",
-            f"zcl 24 258 {zcl({8:(0x20,75 if changed else 25),9:(0x20,60 if changed else 40)})}\n",
+            f"zcl 24 258 {zcl({7:(0x18,0x18 if changed else 0x19),8:(0x20,75 if changed else 25),9:(0x20,60 if changed else 40),23:(0x18,9 if changed else 8)})}\n",
             f"zcl 24 256 {zcl({2:(0x18,1)})}\n",
         ])
         (root/"reports").write_text("".join(report_lines))
@@ -87,7 +97,7 @@ async def capture(controller, node, root, phase):
                     (140, C.ModeSelect, C.ModeSelect.Attributes.CurrentMode, int(changed)),
                     (141, C.ModeSelect, C.ModeSelect.Attributes.CurrentMode, 1 if changed else 2),
                     (142, C.ModeSelect, C.ModeSelect.Attributes.CurrentMode, int(changed)),
-                    (143, C.OnOff, C.OnOff.Attributes.OnOff, changed),
+                    (143, C.ModeSelect, C.ModeSelect.Attributes.CurrentMode, int(changed)),
                     (160, C.WindowCovering, C.WindowCovering.Attributes.CurrentPositionLiftPercent100ths, 2000 if changed else 8000),
                     (160, C.WindowCovering, C.WindowCovering.Attributes.OperationalStatus, 0),
                     (170,C.OnOff,C.OnOff.Attributes.OnOff,changed),
@@ -97,6 +107,8 @@ async def capture(controller, node, root, phase):
                     (180,C.WindowCovering,C.WindowCovering.Attributes.CurrentPositionLiftPercent100ths,7500 if changed else 2500),
                     (180,C.WindowCovering,C.WindowCovering.Attributes.CurrentPositionTiltPercent100ths,6000 if changed else 4000),
                     (180,C.WindowCovering,C.WindowCovering.Attributes.OperationalStatus,0),
+                    (180,C.WindowCovering,C.WindowCovering.Attributes.ConfigStatus,0x18 if changed else 0x19),
+                    (180,C.WindowCovering,C.WindowCovering.Attributes.Mode,9 if changed else 8),
                     (190,C.Thermostat,C.Thermostat.Attributes.OccupiedCoolingSetpoint,2450 if changed else 2350),
                     (191,C.Thermostat,C.Thermostat.Attributes.SystemMode,1),
                     (191,C.Thermostat,C.Thermostat.Attributes.OccupiedHeatingSetpoint,2100 if changed else 2000),
@@ -105,6 +117,8 @@ async def capture(controller, node, root, phase):
                     (191,C.Thermostat,C.Thermostat.Attributes.PIHeatingDemand,60 if changed else 40),
                     (192,C.Thermostat,C.Thermostat.Attributes.OccupiedHeatingSetpoint,2100 if changed else 2000),
                     (193,C.FanControl,C.FanControl.Attributes.FanMode,1 if changed else 3),
+                    *((ep,C.OccupancySensing,C.OccupancySensing.Attributes.Occupancy,int(not changed))
+                      for ep in (520,521,522)),
                 ]
                 if all(response[ep][cluster].get(attr) == value for ep, cluster, attr, value in expected):
                     break
@@ -118,5 +132,10 @@ async def capture(controller, node, root, phase):
                     attributes[f"{ep}/{cluster.id}/{attribute.attribute_id}"] = json_value(value)
         snapshots.append(attributes)
     output = root / f"ha-standard-{phase}.json"
-    output.write_text(json.dumps({"node_id": node, "snapshots": snapshots}, indent=2))
+    from motion_fixtures import PROFILES
+    motion_profiles = [dict(endpoint=ep, manufacturer=maker, model=model,
+        clear_source="reported IAS restore" if ep in (520,521) else "expiry of radio-supplied timed On hold")
+        for ep,maker,model,*_ in PROFILES if ep in (520,521,522)]
+    output.write_text(json.dumps({"node_id": node, "snapshots": snapshots,
+        "motion_profiles": motion_profiles}, indent=2))
     print(f"PASS {phase} HA consumer input: two actual standard-attribute snapshots exported", flush=True)

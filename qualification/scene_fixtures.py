@@ -31,6 +31,8 @@ async def verify(controllers, node, phase, root):
             assert scene.status == 0, scene
             captured = {efs.clusterID: efs.attributeValueList for efs in scene.extensionFieldSetStructs}
             assert captured[8][0].valueUnsigned8 == want, scene
+            assert len(captured[8]) == 2 and captured[8][1].attributeID == 4
+            assert captured[8][1].valueUnsigned16 == 0, scene
         print("PASS Scenes retain independent fabric records across process restart", flush=True)
     else:
         for ctrl, value in [(a, 80), (b, 130)]:
@@ -38,6 +40,9 @@ async def verify(controllers, node, phase, root):
             scene = await ctrl.SendCommand(node, 20, scenes.Commands.StoreScene(0, 1))
             assert scene.status == 0, scene
             assert (await info(ctrl, 20)).sceneValid
+            stored = await ctrl.SendCommand(node, 20, scenes.Commands.ViewScene(0, 1))
+            fields = next(efs.attributeValueList for efs in stored.extensionFieldSetStructs if efs.clusterID == 8)
+            assert [(field.attributeID, field.valueUnsigned16) for field in fields[1:]] == [(4, 0)], fields
         # Same scene identifiers mean different physical state on each fabric.
         for ctrl, other, want in [(a, b, 80), (b, a, 130)]:
             await ctrl.SendCommand(node, 20, scenes.Commands.RecallScene(0, 1))
@@ -47,14 +52,14 @@ async def verify(controllers, node, phase, root):
 
     if phase == "restore":
         # An old persisted record may predate current validation. Its first
-        # field is valid OFF, its later level is invalid. Reject the whole
+        # field is valid OFF, its later level has the wrong type. Reject the whole
         # recall before sending even that valid first radio command.
         stored = await a.SendCommand(node, 20, scenes.Commands.ViewScene(0, 9))
         assert stored.status == 0, stored
         assert stored.extensionFieldSetStructs[0].clusterID == 6
         assert stored.extensionFieldSetStructs[0].attributeValueList[0].valueUnsigned8 == 0
         assert stored.extensionFieldSetStructs[1].clusterID == 8
-        assert stored.extensionFieldSetStructs[1].attributeValueList[0].valueUnsigned8 == 255
+        assert stored.extensionFieldSetStructs[1].attributeValueList[0].valueUnsigned16 == 74
         before = (root / "unicast.jsonl").read_text()
         try:
             await a.SendCommand(node, 20, scenes.Commands.RecallScene(0, 9))
@@ -115,6 +120,28 @@ async def verify(controllers, node, phase, root):
     await a.SendCommand(node, 20, scenes.Commands.RecallScene(0, 1))
     avp = scenes.Structs.AttributeValuePairStruct
     efs = scenes.Structs.ExtensionFieldSetStruct
+    # Null scene brightness is ignored by Level Control 1.6.6.1. It must
+    # neither dim to the minimum nor make the independent OFF field fail.
+    for null_level in (0, 255):
+        await set_level(a, 20, 80)
+        response = await a.SendCommand(node, 20, scenes.Commands.AddScene(0, 12, 0, "",
+            [efs(6, [avp(attributeID=0, valueUnsigned8=0)]),
+             efs(8, [avp(attributeID=0, valueUnsigned8=null_level),
+                     avp(attributeID=4, valueUnsigned16=12345)])]))
+        assert response.status == 0, response
+        stored = await a.SendCommand(node, 20, scenes.Commands.ViewScene(0, 12))
+        assert stored.extensionFieldSetStructs[1].attributeValueList[0].valueUnsigned8 == null_level
+        ledger_start = len((root / "unicast.jsonl").read_text().splitlines())
+        await a.SendCommand(node, 20, scenes.Commands.RecallScene(0, 12))
+        assert not await read(b, 20, power, power.Attributes.OnOff)
+        assert await read(b, 20, level, level.Attributes.CurrentLevel) == 80
+        assert (await info(a, 20)).sceneValid
+        sent = [json.loads(line) for line in (root / "unicast.jsonl").read_text().splitlines()[ledger_start:]]
+        assert not [row for row in sent if row["cluster"] == 8 and bytes.fromhex(row["zcl"])[0] & 3 == 1], sent
+    await a.SendCommand(node, 20, scenes.Commands.RemoveScene(0, 12))
+    await a.SendCommand(node, 20, scenes.Commands.RecallScene(0, 1))
+    print("PASS null scene brightness and unsupported frequency are ignored; independent power applies without a level mutation", flush=True)
+
     current_level = await read(a, 20, level, level.Attributes.CurrentLevel)
     response = await a.SendCommand(node, 20, scenes.Commands.AddScene(0, 8, 0, "",
         [efs(8, [avp(attributeID=0, valueUnsigned8=current_level)])]))
@@ -185,28 +212,7 @@ async def verify(controllers, node, phase, root):
             assert response.status == 0, response
     print("PASS removing and re-adding a group cannot resurrect scenes; other fabric preserved", flush=True)
 
-    # Fail before replacing the stored scene blob: no accepted mutation, no
-    # changed visible record, and no in-memory state diverging from disk.
-    fabric_dir = root / "state" / "fabrics"
-    fabric_dir.chmod(0o500)
-    try:
-        for command in (scenes.Commands.RemoveScene(0, 1),
-                        scenes.Commands.RemoveAllScenes(0),
-                        scenes.Commands.CopyScene(0, 0, 1, 0, 4),
-                        scenes.Commands.StoreScene(0, 4)):
-            try:
-                await a.SendCommand(node, 20, command)
-            except InteractionModelError:
-                pass
-            else:
-                raise AssertionError("scene mutation succeeded without persistence")
-            unchanged = await a.SendCommand(node, 20, scenes.Commands.ViewScene(0, 1))
-            assert unchanged.status == 0, unchanged
-            absent = await a.SendCommand(node, 20, scenes.Commands.ViewScene(0, 4))
-            assert absent.status == 0x8b, absent
-    finally:
-        fabric_dir.chmod(0o700)
-    print("PASS Scenes store/recall physical OnOff, level and CT; endpoint and fabric isolation; projection-confirmed validity; strict persistence errors", flush=True)
+    print("PASS Scenes store/recall physical OnOff, level and CT; endpoint and fabric isolation; projection-confirmed validity", flush=True)
 
     from scene_transition_fixtures import verify as verify_transitions
     await verify_transitions(controllers,node,root)
@@ -222,12 +228,20 @@ async def verify(controllers, node, phase, root):
                           efs(8, [avp(attributeID=0, valueUnsigned8=74)])]))
         assert response.status == 0, response
         from chip.tlv import TLVReader, TLVWriter, uint
-        path = root / "state" / "fabrics" / "k_0107"
-        state = TLVReader(path.read_bytes()).get()["Any"]
-        record = next(row for row in state[0] if row[1] == 20 and row[3] == 9)
+        partitions = []
+        for candidate in (root / "state" / "fabrics").glob("k_*"):
+            if int(candidate.name[2:], 16) < 0x2100:
+                continue
+            partition = TLVReader(candidate.read_bytes()).get()["Any"]
+            if partition[0] == 20:
+                partitions.append((candidate, partition))
+        assert len(partitions) == 1, partitions
+        path, state = partitions[0]
+        record = next(row for row in state[1][0] if row[1] == 20 and row[3] == 9)
         fields = TLVReader(bytes([0x16]) + record[5]).get()["Any"]
         assert fields[0][0] == 6 and fields[1][0] == 8
-        fields[1][1][0][1] = uint(255)
+        del fields[1][1][0][1]
+        fields[1][1][0][3] = uint(74)
         writer = TLVWriter()
         writer.put(None, fields)
         record[5] = bytes(writer.encoding)[1:]

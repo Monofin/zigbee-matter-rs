@@ -1,5 +1,7 @@
 //! Reconcile reporting on standard clusters advertised by a verified member.
 use super::*;
+mod admission;
+pub(super) use admission::{Evidence, admitted};
 use zigbee_zcl::{
     attributes::WriteStatus,
     reporting::{
@@ -10,6 +12,10 @@ use zigbee_zcl::{
 
 /// Keep coordinator reporting transactions separate from concurrent application and manual bind requests.
 pub(crate) const FIRST_SEQUENCE: u8 = 0xf0;
+// A uint48 change is the largest supported record: 4 × 14 + 3 ZCL bytes.
+// Conservative paging limits overhead; the adapter still decides whether a
+// secured/source-routed transmission fits and its status remains authoritative.
+const CONFIGURATION_PAGE: usize = 4;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Attribute {
@@ -24,6 +30,8 @@ impl Attribute {
             0x20 => Some(Value::from_bytes(ty, &[1])?),
             0x29 => Some(Value::from_bytes(ty, &[10, 0])?),
             0x21 => Some(Value::from_bytes(ty, &[1, 0])?),
+            0x22 | 0x2a => Some(Value::from_bytes(ty, &[1, 0, 0])?),
+            0x25 => Some(Value::from_bytes(ty, &[1, 0, 0, 0, 0, 0])?),
             // Basic I/O floats carry application-defined units. Zero means any change.
             0x39 if zigbee_devices::basic_io::supported(cluster) => {
                 Some(Value::from_bytes(ty, &[0; 4])?)
@@ -57,14 +65,15 @@ pub(crate) async fn reconcile(
     node: u16,
     ieee: [u8; 8],
     coordinator: u64,
+    sequence: u8,
     plans: &[Endpoint],
     record: &mut Recorder<'_>,
-) -> Result<()> {
+) -> Result<bool> {
     let mut t = Target {
         record,
         node,
         ieee,
-        seq: FIRST_SEQUENCE,
+        seq: sequence,
     };
     for p in plans {
         if p.discover_cover {
@@ -95,146 +104,160 @@ pub(crate) async fn reconcile(
                 body,
             )
             .await?;
+        if let Some([_, status]) = bind.as_deref() {
+            (t.record)(Observation::BindingReadback {
+                endpoint: p.endpoint,
+                cluster: p.cluster,
+                destination: coordinator,
+                destination_endpoint: client_endpoint(p.cluster),
+                status: *status,
+            })?;
+        }
         match bind.as_deref() {
             Some([_, 0]) => {}
-            None => break, // Sleepy device. Retry on its next authenticated rejoin.
+            None => return Ok(false),
             _ => continue,
         }
-        let keys: Vec<_> = p
-            .attributes
-            .iter()
-            .map(|a| ReportingKey {
-                direction: ReportingDirection::Reported,
-                id: a.id,
-            })
-            .collect();
-        let read = || Payload::ReadReportingConfiguration(keys.clone());
-        let Some(bytes) = t
-            .foundation(link, p.profile, p.endpoint, p.cluster, read())
-            .await?
-        else {
-            break;
-        };
-        let Ok(Payload::ReadReportingConfigurationResponse(rows)) =
-            Payload::decode(Frame::decode(&bytes)?)
-        else {
-            continue;
-        };
-        let mut missing = Vec::new();
-        for &a in &p.attributes {
-            let desired = a.desired(p.cluster)?;
-            // Ambiguous, omitted and unsupported rows provide no basis for a change.
-            let mut matching = rows.iter().filter(|row| match row {
-                ReportingResult::Success(r) => {
-                    r.id == a.id && matches!(r.configuration, Configuration::Reported { .. })
-                }
-                ReportingResult::Error(e) => {
-                    e.key.id == a.id && e.key.direction == ReportingDirection::Reported
-                }
-            });
-            let first = matching.next();
-            if matching.next().is_some() {
+        for attributes in p.attributes.chunks(CONFIGURATION_PAGE) {
+            let keys: Vec<_> = attributes
+                .iter()
+                .map(|a| ReportingKey {
+                    direction: ReportingDirection::Reported,
+                    id: a.id,
+                })
+                .collect();
+            let read = || Payload::ReadReportingConfiguration(keys.clone());
+            let Some(bytes) = t
+                .foundation(link, p.profile, p.endpoint, p.cluster, read())
+                .await?
+            else {
+                return Ok(false);
+            };
+            let Ok(Payload::ReadReportingConfigurationResponse(rows)) =
+                Payload::decode(Frame::decode(&bytes)?)
+            else {
                 continue;
-            }
-            match first {
-                Some(ReportingResult::Success(r)) => {
-                    if let Configuration::Reported {
-                        data_type,
-                        minimum,
-                        maximum,
-                        ..
-                    } = &r.configuration
-                        && data_type.id() == a.ty
-                    {
-                        if *maximum == u16::MAX {
-                            missing.push(desired);
-                        } else if *minimum != u16::MAX && (*maximum == 0 || minimum <= maximum) {
-                            // A device may clamp intervals or already have a working policy.
-                            confirmed(&mut t, p, r)?;
+            };
+            let mut missing = Vec::new();
+            for &a in attributes {
+                let desired = a.desired(p.cluster)?;
+                // Ambiguous, omitted and unsupported rows provide no basis for a change.
+                let mut matching = rows.iter().filter(|row| match row {
+                    ReportingResult::Success(r) => {
+                        r.id == a.id && matches!(r.configuration, Configuration::Reported { .. })
+                    }
+                    ReportingResult::Error(e) => {
+                        e.key.id == a.id && e.key.direction == ReportingDirection::Reported
+                    }
+                });
+                let first = matching.next();
+                if matching.next().is_some() {
+                    continue;
+                }
+                match first {
+                    Some(ReportingResult::Success(r)) => {
+                        if let Configuration::Reported {
+                            data_type,
+                            minimum,
+                            maximum,
+                            ..
+                        } = &r.configuration
+                            && data_type.id() == a.ty
+                        {
+                            if *maximum == u16::MAX {
+                                missing.push(desired);
+                            } else if *minimum != u16::MAX && (*maximum == 0 || minimum <= maximum)
+                            {
+                                // A device may clamp intervals or already have a working policy.
+                                confirmed(&mut t, p, r)?;
+                            }
                         }
                     }
+                    Some(ReportingResult::Error(e)) if e.status.get() == 0x8b => {
+                        missing.push(desired)
+                    }
+                    _ => {}
                 }
-                Some(ReportingResult::Error(e)) if e.status.get() == 0x8b => missing.push(desired),
-                _ => {}
             }
-        }
-        if missing.is_empty() {
-            continue;
-        }
-        let ids: Vec<_> = missing.iter().map(|r| r.id).collect();
-        let Some(bytes) = t
-            .foundation(
-                link,
-                p.profile,
-                p.endpoint,
-                p.cluster,
-                Payload::ConfigureReporting(missing),
-            )
-            .await?
-        else {
-            break;
-        };
-        let Ok(Payload::ConfigureReportingResponse(accepted)) =
-            Payload::decode(Frame::decode(&bytes)?)
-        else {
-            continue;
-        };
-        let accepted: Vec<_> = ids
-            .into_iter()
-            .filter(|id| match &accepted {
-                WriteStatus::Success => true,
-                WriteStatus::Failures(f) => !f
-                    .iter()
-                    .any(|e| e.key.direction == ReportingDirection::Reported && e.key.id == *id),
-            })
-            .collect();
-        if accepted.is_empty() {
-            continue;
-        }
-        let keys = accepted
-            .iter()
-            .map(|id| ReportingKey {
-                direction: ReportingDirection::Reported,
-                id: *id,
-            })
-            .collect();
-        let Some(bytes) = t
-            .foundation(
-                link,
-                p.profile,
-                p.endpoint,
-                p.cluster,
-                Payload::ReadReportingConfiguration(keys),
-            )
-            .await?
-        else {
-            break;
-        };
-        if let Ok(Payload::ReadReportingConfigurationResponse(rows)) =
-            Payload::decode(Frame::decode(&bytes)?)
-        {
-            for id in accepted {
-                let wanted = p
-                    .attributes
-                    .iter()
-                    .find(|a| a.id == id)
-                    .expect("planned attribute");
-                let matching = rows
-                    .iter()
-                    .filter(|row| match row {
-                        ReportingResult::Success(r) => r.id == id,
-                        ReportingResult::Error(e) => e.key.id == id,
-                    })
-                    .collect::<Vec<_>>();
-                if let [ReportingResult::Success(r)] = matching.as_slice()
-                    && matches!(&r.configuration,Configuration::Reported{data_type,..} if data_type.id()==wanted.ty)
-                {
-                    confirmed(&mut t, p, r)?;
+            if missing.is_empty() {
+                continue;
+            }
+            let ids: Vec<_> = missing.iter().map(|r| r.id).collect();
+            let Some(bytes) = t
+                .foundation(
+                    link,
+                    p.profile,
+                    p.endpoint,
+                    p.cluster,
+                    Payload::ConfigureReporting(missing),
+                )
+                .await?
+            else {
+                return Ok(false);
+            };
+            let Ok(Payload::ConfigureReportingResponse(accepted)) =
+                Payload::decode(Frame::decode(&bytes)?)
+            else {
+                continue;
+            };
+            let accepted: Vec<_> = ids
+                .into_iter()
+                .filter(|id| match &accepted {
+                    WriteStatus::Success => true,
+                    WriteStatus::Failures(f) => !f.iter().any(|e| {
+                        e.key.direction == ReportingDirection::Reported && e.key.id == *id
+                    }),
+                })
+                .collect();
+            if accepted.is_empty() {
+                continue;
+            }
+            let keys = accepted
+                .iter()
+                .map(|id| ReportingKey {
+                    direction: ReportingDirection::Reported,
+                    id: *id,
+                })
+                .collect();
+            let Some(bytes) = t
+                .foundation(
+                    link,
+                    p.profile,
+                    p.endpoint,
+                    p.cluster,
+                    Payload::ReadReportingConfiguration(keys),
+                )
+                .await?
+            else {
+                return Ok(false);
+            };
+            if let Ok(Payload::ReadReportingConfigurationResponse(rows)) =
+                Payload::decode(Frame::decode(&bytes)?)
+            {
+                for id in accepted {
+                    let wanted = attributes
+                        .iter()
+                        .find(|a| a.id == id)
+                        .expect("planned attribute");
+                    let matching = rows
+                        .iter()
+                        .filter(|row| match row {
+                            ReportingResult::Success(r) => r.id == id,
+                            ReportingResult::Error(e) => e.key.id == id,
+                        })
+                        .collect::<Vec<_>>();
+                    if let [ReportingResult::Success(r)] = matching.as_slice()
+                        && matches!(&r.configuration,Configuration::Reported{data_type,minimum,maximum,..}
+                        if data_type.id()==wanted.ty && *minimum != u16::MAX && *maximum != u16::MAX
+                            && (*maximum == 0 || minimum <= maximum))
+                    {
+                        confirmed(&mut t, p, r)?;
+                    }
                 }
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn confirmed(t: &mut Target<'_>, ep: &Endpoint, r: &ReportingRecord<'_>) -> Result<()> {
@@ -345,6 +368,94 @@ mod tests {
             Ok(self.replies.pop_front())
         }
     }
+    #[derive(Default)]
+    struct WideMeter {
+        wire: Thermostat,
+        configured: std::collections::BTreeSet<u16>,
+        batches: Vec<usize>,
+        binds: usize,
+    }
+    impl InterviewIo for WideMeter {
+        async fn send(&mut self, args: &[u8]) -> Result<Vec<u8>> {
+            let seq = args[14];
+            if u16::from_le_bytes(args[5..7].try_into()?) == 0x21 {
+                self.binds += 1;
+                self.wire.reply(0, 0x8021, (0, 0), &[seq, 0]);
+                return Ok(vec![0, 1]);
+            }
+            assert!(args[16..].len() <= 63, "request exceeds the page budget");
+            let response = match Payload::decode(Frame::decode(&args[16..])?)? {
+                Payload::ReadReportingConfiguration(keys) => {
+                    let mut rows = Vec::new();
+                    for key in keys {
+                        rows.push(if self.configured.contains(&key.id) {
+                            ReportingResult::Success(
+                                Attribute {
+                                    id: key.id,
+                                    ty: 0x25,
+                                }
+                                .desired(0x702)?,
+                            )
+                        } else {
+                            ReportingResult::Error(zigbee_zcl::attributes::Failure {
+                                key,
+                                status: std::num::NonZeroU8::new(0x8b).unwrap(),
+                            })
+                        });
+                    }
+                    Payload::ReadReportingConfigurationResponse(rows)
+                }
+                Payload::ConfigureReporting(rows) => {
+                    self.batches.push(rows.len());
+                    self.configured.extend(rows.iter().map(|r| r.id));
+                    Payload::ConfigureReportingResponse(WriteStatus::Success)
+                }
+                _ => panic!("unexpected meter request"),
+            };
+            let mut body = vec![8, seq, response.command() as u8];
+            body.extend(response.encode()?);
+            assert!(body.len() <= 63, "readback exceeds the page budget");
+            self.wire.reply(HA, 0x702, (7, 1), &body);
+            Ok(vec![0, 1])
+        }
+        async fn receive(&mut self, deadline: Instant) -> Result<Option<Callback>> {
+            self.wire.receive(deadline).await
+        }
+    }
+
+    #[tokio::test]
+    async fn wide_configuration_records_are_paged_with_one_binding() -> Result<()> {
+        let mut meter = WideMeter::default();
+        let plan = Endpoint {
+            endpoint: 7,
+            profile: HA,
+            cluster: 0x702,
+            attributes: (0..9).map(|id| Attribute { id, ty: 0x25 }).collect(),
+            discover_cover: false,
+        };
+        let mut confirmed = Vec::new();
+        assert!(
+            reconcile(
+                &mut meter,
+                0x1234,
+                [17; 8],
+                u64::from_le_bytes([34; 8]),
+                FIRST_SEQUENCE,
+                &[plan],
+                &mut |o| {
+                    if let Observation::ReportingReadback { attribute, .. } = o {
+                        confirmed.push(attribute);
+                    }
+                    Ok(())
+                }
+            )
+            .await?
+        );
+        assert_eq!(meter.binds, 1);
+        assert_eq!(meter.batches, [4, 4, 1]);
+        assert_eq!(confirmed, (0..9).collect::<Vec<_>>());
+        Ok(())
+    }
     #[tokio::test]
     async fn sleeping_thermostat_reconciles_after_rejoin_and_existing_intervals_survive_restart()
     -> Result<()> {
@@ -367,6 +478,7 @@ mod tests {
                 0x1234,
                 [17; 8],
                 u64::from_le_bytes([34; 8]),
+                FIRST_SEQUENCE,
                 &plan,
                 &mut |e| {
                     if let Observation::ReportingReadback {
