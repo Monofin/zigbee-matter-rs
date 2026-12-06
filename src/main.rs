@@ -2,6 +2,7 @@
 #![recursion_limit = "256"]
 mod air;
 mod battery;
+mod cache;
 mod catalogue;
 mod color;
 mod controls;
@@ -436,6 +437,12 @@ async fn main() -> Result<()> {
             peer_endpoints.entry(u64::from_str_radix(&source.ieee, 16)?).or_default().insert(source.matter_endpoint);
         }
         let endpoint_peers: std::collections::BTreeMap<_,_> = peer_endpoints.iter().flat_map(|(&ieee, eps)| eps.iter().map(move |&ep| (ep,ieee))).collect();
+        let clock = cache::Clock::current()?;
+        let mut cached = 0;
+        tx.send_modify(|s| cached = cache::restore(&dir, s, &endpoint_peers, clock));
+        if cached > 0 {
+            eprintln!("Restored {cached} last-known values from {}", cache::FILE);
+        }
         let mut directory = device_reports::Directory::for_peers(peer_endpoints.keys().copied());
         let mut lifecycle_wake = directory.subscribe_invalidations();
         let lifecycle = std::cell::RefCell::new(directory.subscribe_invalidations());
@@ -988,15 +995,35 @@ async fn main() -> Result<()> {
             gesture_rx,
             request_tx,
         );
+        let checkpoint = async {
+            let mut saved = tx.borrow().revision();
+            loop {
+                tokio::time::sleep(cache::CHECKPOINT).await;
+                let snapshot = tx.borrow().clone();
+                if snapshot.revision() == saved {
+                    continue;
+                }
+                match cache::Clock::current().and_then(|c| cache::save(&dir, &snapshot, &endpoint_peers, c)) {
+                    Ok(()) => saved = snapshot.revision(),
+                    Err(e) => eprintln!("State cache checkpoint failed: {e:#}"),
+                }
+            }
+        };
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        tokio::select! {
+        let result = tokio::select! {
             ()=motion_expiry=>unreachable!(),
+            ()=checkpoint=>unreachable!(),
             result=receive=>result,
             result=server=>result,
             result=controller.finished()=>result,
             _=term.recv()=>Ok(()),
             result=tokio::signal::ctrl_c()=>Ok(result?),
+        };
+        let snapshot = tx.borrow().clone();
+        if let Err(e) = cache::Clock::current().and_then(|c| cache::save(&dir, &snapshot, &endpoint_peers, c)) {
+            eprintln!("Saving {} on stop failed: {e:#}", cache::FILE);
         }
+        result
     }
     .await;
     let stopped = controller.shutdown().await;
