@@ -195,6 +195,10 @@ impl Routes {
                 }
                 let maker = descriptor.manufacturer.as_deref().unwrap_or_default();
                 let model = descriptor.model.as_deref().unwrap_or_default();
+                features
+                    .names
+                    .entry(s.matter_endpoint)
+                    .or_insert_with(|| (bounded_name(maker), bounded_name(model)));
                 let device_type = observed
                     .device
                     .ok_or_else(|| anyhow::anyhow!("missing endpoint device type"))?;
@@ -1065,5 +1069,27 @@ mod tests {
             None
         );
         Ok(())
+    }
+}
+
+/// Matter VendorName and ProductName allow at most 32 bytes; cut on a character boundary.
+fn bounded_name(value: &str) -> String {
+    let value = value.trim_matches(|c: char| c.is_whitespace() || c == '\0');
+    let mut end = value.len().min(32);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_owned()
+}
+
+#[cfg(test)]
+mod name_tests {
+    #[test]
+    fn bridged_names_are_trimmed_and_bounded_on_char_boundaries() {
+        assert_eq!(super::bounded_name(" IKEA of Sweden\0"), "IKEA of Sweden");
+        let long = "é".repeat(20);
+        let cut = super::bounded_name(&long);
+        assert!(cut.len() <= 32 && cut.chars().all(|c| c == 'é'));
+        assert_eq!(super::bounded_name(""), "");
     }
 }

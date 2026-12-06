@@ -415,6 +415,7 @@ pub fn endpoints<'a>(
 
 struct Basic<'a> {
     labels: std::cell::RefCell<crate::labels::Labels<'a>>,
+    names: &'a BTreeMap<u16, (String, String)>,
     view: Rc<View>,
     instance: &'a str,
     kinds: &'a BTreeMap<u16, Kind>,
@@ -424,7 +425,7 @@ struct Basic<'a> {
 impl basic::ClusterHandler for Basic<'_> {
     const CLUSTER: Cluster<'static> = basic::FULL_CLUSTER
         .with_features(0)
-        .with_attrs(with!(required;basic::AttributeId::UniqueID|basic::AttributeId::Reachable|basic::AttributeId::NodeLabel))
+        .with_attrs(with!(required;basic::AttributeId::UniqueID|basic::AttributeId::Reachable|basic::AttributeId::NodeLabel|basic::AttributeId::VendorName|basic::AttributeId::ProductName))
         .with_cmds(with!());
     fn dataver(&self) -> u32 {
         self.view.basic_version.get()
@@ -451,6 +452,22 @@ impl basic::ClusterHandler for Basic<'_> {
         let ep = ctx.attr().endpoint_id;
         ctx.kv()
             .access(|store, scratch| self.labels.borrow_mut().set(ep, value, store, scratch))
+    }
+    fn vendor_name<P: TLVBuilderParent>(
+        &self,
+        ctx: impl ReadContext,
+        out: Utf8StrBuilder<P>,
+    ) -> Result<P, Error> {
+        let name = self.names.get(&ctx.attr().endpoint_id).map_or("", |n| n.0.as_str());
+        Ok(out.set(name)?)
+    }
+    fn product_name<P: TLVBuilderParent>(
+        &self,
+        ctx: impl ReadContext,
+        out: Utf8StrBuilder<P>,
+    ) -> Result<P, Error> {
+        let name = self.names.get(&ctx.attr().endpoint_id).map_or("", |n| n.1.as_str());
+        Ok(out.set(name)?)
     }
     fn unique_id<P: TLVBuilderParent>(
         &self,
@@ -626,6 +643,7 @@ pub fn handlers<'a>(
     kinds: &'a BTreeMap<u16, Kind>,
     identify_types: &'a BTreeMap<u16, Presentation>,
     labels: crate::labels::Labels<'a>,
+    names: &'a BTreeMap<u16, (String, String)>,
     meters: &'a crate::meter::Calibrations,
     voltages: &'a BTreeMap<u16, crate::Accuracy>,
     power_modes: &'a BTreeMap<u16, crate::PowerMode>,
@@ -710,6 +728,7 @@ pub fn handlers<'a>(
                 |e, c| e >= 2 && c == Basic::CLUSTER.id,
                 Async(basic::HandlerAdaptor(Basic {
                     labels: std::cell::RefCell::new(labels),
+                    names,
                     view: view.clone(),
                     input:input.clone(),
                     kinds,

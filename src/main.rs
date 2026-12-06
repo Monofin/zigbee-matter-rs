@@ -58,6 +58,8 @@ struct Settings {
     service_interviews: Vec<String>,
     #[serde(default)]
     endpoint_labels: std::collections::BTreeMap<u16, String>,
+    #[serde(default)]
+    bridge_name: Option<String>,
     port: String,
     baud: u32,
     hardware_flow: bool,
@@ -109,6 +111,12 @@ fn validate(dir: &std::path::Path, bytes: &[u8], interview_only: bool) -> Result
         interview_only || !routes.kinds.is_empty(),
         "at least one bridged endpoint is required"
     );
+    if let Some(name) = &config.bridge_name {
+        ensure!(
+            !name.is_empty() && name.len() <= 32,
+            "bridge_name requires 1 to 32 UTF-8 bytes"
+        );
+    }
     for (ep, label) in &config.endpoint_labels {
         ensure!(
             routes.kinds.contains_key(ep) && label.len() <= 32,
@@ -908,6 +916,7 @@ async fn main() -> Result<()> {
                 discriminator: config.discriminator,
                 matter_port: config.matter_port,
                 freshness: Duration::from_secs(config.freshness_seconds.into()),
+                bridge_name: config.bridge_name.as_deref().unwrap_or("Zigbee Matter Bridge"),
             },
             &fabric_dir,
             &routes.kinds,

@@ -299,6 +299,8 @@ impl Kind {
 #[derive(Default)]
 pub struct EndpointFeatures {
     pub labels: BTreeMap<u16, String>,
+    /// Zigbee Basic manufacturer and model names, exposed as bridged VendorName and ProductName.
+    pub names: BTreeMap<u16, (String, String)>,
     pub modes: BTreeMap<u16, modes::Definition>,
     pub radar: BTreeMap<u16, radar::Settings>,
     pub lighting: std::collections::BTreeSet<u16>,
@@ -319,6 +321,8 @@ pub struct Instance<'a> {
     pub discriminator: u16,
     pub matter_port: u16,
     pub freshness: Duration,
+    /// Root Basic Information NodeLabel/DeviceName shown by controllers for the bridge.
+    pub bridge_name: &'a str,
 }
 
 const HEAP: usize = 512 * 1024;
@@ -771,8 +775,10 @@ pub async fn serve_with_features(
         }
     }
     let details = Box::leak(Box::new(rs_matter::basic_info::BasicInfoConfig {
-        product_name: "Zigbee Matter Bench",
-        device_name: "Zigbee Matter Bench",
+        vendor_name: "zigbee-matter-rs",
+        product_name: "Zigbee Matter Bridge",
+        sw_ver_str: env!("CARGO_PKG_VERSION"),
+        device_name: Box::leak(settings.bridge_name.to_owned().into_boxed_str()),
         serial_no: Box::leak(settings.instance_id.to_owned().into_boxed_str()),
         ..TEST_DEV_DET
     }));
@@ -802,6 +808,7 @@ pub async fn serve_with_features(
         kinds,
         &features.identification,
         labels,
+        &features.names,
         &features.meters,
         &features.voltages,
         &features.power_modes,
