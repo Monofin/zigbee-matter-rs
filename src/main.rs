@@ -188,7 +188,10 @@ pub(crate) fn validate_manifest(
     dir: &std::path::Path,
     bytes: &[u8],
 ) -> Result<(String, Vec<Source>)> {
-    let valid = validate(dir, bytes, false)?;
+    // An instance that has only adopted devices so far has no sources yet;
+    // the inventory adds its first ones. `inventory::run` refuses to leave a
+    // manifest without any.
+    let valid = validate(dir, bytes, true)?;
     identity::reconcile(dir, &valid.config.instance_id, &valid.sources, false, false)?;
     Ok((valid.config.instance_id, valid.sources))
 }
@@ -242,9 +245,10 @@ async fn main() -> Result<()> {
         _ => None,
     };
     let adopt = match args.as_slice() {
-        [flag, source, _] if flag == "--adopt" => Some(ember_coordinator::adopt::load_candidates(
+        [flag, source, _] if flag == "--adopt" => Some((
             std::path::Path::new(source),
-        )?),
+            ember_coordinator::adopt::load_candidates(std::path::Path::new(source))?,
+        )),
         _ => None,
     };
     let (path, check_only, admit, adopt_identity) = match args.as_slice() {
@@ -335,7 +339,35 @@ async fn main() -> Result<()> {
         server.persist_in(&dir)?;
     }
     let mut interview_log = admit.then(|| store.begin_interview()).transpose()?;
-    let adoption = adopt.map(|c| (c, store.interviews()));
+    let adoption = match adopt {
+        Some((source, candidates)) => {
+            let interviews = store.interviews();
+            let imported = ember_coordinator::adopt::import_records(source, &interviews)?;
+            for ieee in &imported.copied {
+                println!("ADOPTED {ieee:016x}: copied its finished record without using the radio");
+            }
+            for ieee in &imported.present {
+                println!("ADOPT {ieee:016x}: already has a complete interview");
+            }
+            for (file, why) in &imported.unusable {
+                println!("ADOPT: {} needs a radio interview: {why}", file.display());
+            }
+            let done = ember_coordinator::adopt::interviewed(&dir)?;
+            let left: Vec<_> = candidates
+                .into_iter()
+                .filter(|c| !done.contains(&c.ieee))
+                .collect();
+            if left.is_empty() {
+                println!(
+                    "Adoption complete without the radio: {} records copied",
+                    imported.copied.len()
+                );
+                return Ok(());
+            }
+            Some((left, interviews))
+        }
+        None => None,
+    };
     let enrollment = store.ias()?;
     let mut startup = Startup::new(store);
     let flow = if config.hardware_flow {

@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 use tokio::time::Instant;
@@ -183,15 +183,9 @@ fn record_candidate(text: &str) -> Option<(u64, Candidate)> {
     })
 }
 
-/// Read candidates from a file (see `parse_candidates`) or from a state
-/// directory: a zigbee-bridge-rs `members/*.member` set or this bridge's own
-/// `interview-v1-*.jsonl` records. The newest record supplies the short address.
-pub fn load_candidates(path: &Path) -> Result<Vec<Candidate>> {
-    if !path.is_dir() {
-        let text =
-            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        return parse_candidates(&text);
-    }
+/// Interview records in a state directory: a zigbee-bridge-rs
+/// `members/*.member` set or this bridge's own `interview-v1-*.jsonl` files.
+fn record_files(path: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for dir in [path.to_path_buf(), path.join("members")] {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -210,6 +204,19 @@ pub fn load_candidates(path: &Path) -> Result<Vec<Candidate>> {
             }
         }
     }
+    files.sort();
+    Ok(files)
+}
+
+/// Read candidates from a file (see `parse_candidates`) or from a state
+/// directory (see `record_files`). The newest record supplies the short address.
+pub fn load_candidates(path: &Path) -> Result<Vec<Candidate>> {
+    if !path.is_dir() {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        return parse_candidates(&text);
+    }
+    let files = record_files(path)?;
     let mut newest = BTreeMap::<u64, (u64, Candidate)>::new();
     let mut awake = BTreeMap::<u64, Option<bool>>::new();
     for file in files {
@@ -278,6 +285,85 @@ pub fn interviewed(dir: &Path) -> Result<BTreeSet<u64>> {
         }
     }
     Ok(done)
+}
+
+/// What an offline import did with each record it found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Imported {
+    /// Devices whose finished record was copied into the state directory.
+    pub copied: Vec<u64>,
+    /// Devices that already had a complete record here.
+    pub present: Vec<u64>,
+    /// Records that cannot stand in for an interview, with the reason. These
+    /// devices still need an interview over the radio.
+    pub unusable: Vec<(PathBuf, String)>,
+}
+
+/// Copy finished, fully described interview records from another state
+/// directory into this one without using the radio.
+///
+/// zigbee-bridge-rs keeps one `members/<ieee>.member` per admitted device in
+/// the same observation format this bridge writes, so each entry is copied
+/// with its original observation time. The short address inside is historical:
+/// the runtime resolves the current address from the IEEE address in every
+/// session. Like zigbee-bridge-rs's own staging, this sends no Zigbee traffic
+/// and can run while the old bridge still owns the coordinator.
+pub fn import_records(source: &Path, store: &Interviews) -> Result<Imported> {
+    let mut imported = Imported::default();
+    if !source.is_dir() {
+        return Ok(imported);
+    }
+    let same = source.canonicalize()? == store.root().canonicalize()?;
+    if same {
+        return Ok(imported);
+    }
+    let mut done = interviewed(store.root())?;
+    // The newest complete record per device wins.
+    let mut best = BTreeMap::<u64, (u64, PathBuf, InterviewReport)>::new();
+    for file in record_files(source)? {
+        let report = match InterviewReport::open(&file) {
+            Ok(report) => report,
+            Err(error) => {
+                imported.unusable.push((file, format!("{error:#}")));
+                continue;
+            }
+        };
+        let Some(ieee) = complete(&report) else {
+            let why = if report.finished {
+                "endpoints were not all described"
+            } else {
+                "interview did not finish"
+            };
+            imported.unusable.push((file, why.into()));
+            continue;
+        };
+        let at = report.entries.first().map_or(0, |e| e.unix_ms);
+        if best.get(&ieee).is_none_or(|(t, _, _)| at >= *t) {
+            best.insert(ieee, (at, file, report));
+        }
+    }
+    // A device with a usable record no longer needs its incomplete ones.
+    imported.unusable.retain(|(file, _)| {
+        record_candidate(&std::fs::read_to_string(file).unwrap_or_default())
+            .is_none_or(|(_, c)| !best.contains_key(&c.ieee))
+    });
+    for (ieee, (_, _, report)) in best {
+        if done.contains(&ieee) {
+            imported.present.push(ieee);
+            continue;
+        }
+        let mut log = store.begin()?;
+        for entry in &report.entries {
+            log.record_entry(entry)?;
+        }
+        ensure!(
+            complete(&InterviewReport::open(log.path())?) == Some(ieee),
+            "copied record for {ieee:016x} did not read back complete"
+        );
+        done.insert(ieee);
+        imported.copied.push(ieee);
+    }
+    Ok(imported)
 }
 
 struct Pending {
@@ -591,6 +677,75 @@ mod tests {
         assert_eq!(
             interviewed(dir.path())?,
             BTreeSet::from([0xccccccfffe2c4376])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn finished_member_records_are_copied_without_the_radio() -> Result<()> {
+        let source = tempfile::tempdir()?;
+        let members = source.path().join("members");
+        std::fs::create_dir(&members)?;
+        // A zigbee-bridge-rs member record, as written on the bench.
+        let sensor = concat!(
+            r#"{"unix_ms":1795630517579,"event":"target","ieee":"b0e8e8fffeea85ac","short":55429,"identity_source":"announcement"}"#,
+            "\n",
+            r#"{"unix_ms":1795630517579,"event":"request","sequence":1,"profile":0,"endpoint":0,"cluster":5,"payload":[1,133,216]}"#,
+            "\n",
+            r#"{"unix_ms":1795630517791,"event":"active_endpoints","sequence":1,"endpoints":[1]}"#,
+            "\n",
+            r#"{"unix_ms":1795630518062,"event":"simple_descriptor","sequence":2,"endpoint":1,"descriptor":{"profile":260,"device":770,"version":1,"servers":[0,1,3,32,1026,1029],"clients":[25]}}"#,
+            "\n",
+            r#"{"unix_ms":1795630518316,"event":"receiver_on_when_idle","enabled":false}"#,
+            "\n",
+            r#"{"unix_ms":1795630518316,"event":"finished"}"#,
+            "\n"
+        );
+        std::fs::write(members.join("b0e8e8fffeea85ac.member"), sensor)?;
+        // Interrupted: endpoint 2 was never described.
+        std::fs::write(
+            members.join("a4c1381f7de33ba8.member"),
+            concat!(
+                r#"{"unix_ms":5,"event":"target","ieee":"a4c1381f7de33ba8","short":23745,"identity_source":"announcement"}"#,
+                "\n",
+                r#"{"unix_ms":6,"event":"active_endpoints","sequence":1,"endpoints":[1,2]}"#,
+                "\n",
+                r#"{"unix_ms":7,"event":"simple_descriptor","sequence":2,"endpoint":1,"descriptor":{"profile":260,"device":0,"version":1,"servers":[0],"clients":[]}}"#,
+                "\n",
+                r#"{"unix_ms":9,"event":"finished"}"#,
+                "\n"
+            ),
+        )?;
+        std::fs::write(members.join("ccccccfffe2c4376.member"), "not json\n")?;
+
+        let state = tempfile::tempdir()?;
+        let store = Store::open(state.path())?;
+        let interviews = store.interviews();
+        let first = import_records(source.path(), &interviews)?;
+        assert_eq!(first.copied, [0xb0e8e8fffeea85ac]);
+        assert!(first.present.is_empty());
+        assert_eq!(first.unusable.len(), 2);
+        assert_eq!(
+            interviewed(state.path())?,
+            BTreeSet::from([0xb0e8e8fffeea85ac])
+        );
+        // Entries and their times are carried over unchanged.
+        let copied = std::fs::read_dir(state.path())?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| p.to_string_lossy().contains("interview-v1-"))
+            .expect("copied record");
+        let report = InterviewReport::open(&copied)?;
+        assert_eq!(report.entries.len(), 6);
+        assert_eq!(report.entries[0].unix_ms, 1795630517579);
+
+        // A second run copies nothing new.
+        let again = import_records(source.path(), &interviews)?;
+        assert!(again.copied.is_empty());
+        assert_eq!(again.present, [0xb0e8e8fffeea85ac]);
+        // Importing a state directory into itself is a no-op.
+        assert_eq!(
+            import_records(state.path(), &interviews)?,
+            Imported::default()
         );
         Ok(())
     }
