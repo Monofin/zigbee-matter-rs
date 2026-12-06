@@ -262,7 +262,7 @@ async fn main() -> Result<()> {
         "state directory must be private"
     );
     if args.first().is_some_and(|flag| flag == "--check-restore") {
-        return Store::inspect(&dir, |_| {
+        return Store::inspect(&dir, || {
             let Validated {
                 config,
                 sources,

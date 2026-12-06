@@ -7,7 +7,7 @@ mod destination;
 mod ezsp19;
 mod frame;
 pub(crate) use destination::{
-    AddressBook, AddressLease, Destination, DestinationRetired, QueryReservation, SenderGuard,
+    Destination, DestinationRetired, QueryReservation, SenderGuard,
     locally_refused, valid_pair,
 };
 mod v13;

@@ -1,6 +1,5 @@
 //! Destination authority at the host's last cancellable unicast boundary.
 use super::{Callback, Ezsp, MemberUpdate, ezsp19};
-use crate::registry::Incarnation;
 use crate::{coordinator::DEADLINE, interview::incoming};
 use anyhow::{Result, ensure};
 use std::time::Duration;
@@ -11,23 +10,8 @@ use std::{
 };
 use tokio::time::Instant;
 
-/// Permission to attribute an effect to exactly one assignment in one session.
-/// It carries no persistent or wire identity.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct AddressLease {
-    pub(crate) ieee: u64,
-    pub(crate) short: u16,
-    pub(crate) incarnation: Incarnation,
-}
-
 pub(crate) fn valid_pair(ieee: u64, node: u16) -> bool {
     ieee != 0 && ieee != u64::MAX && (1..0xfff8).contains(&node)
-}
-
-pub(crate) trait AddressBook: Send + Sync {
-    fn lease(&self, ieee: u64, short: u16) -> Option<AddressLease>;
-    fn is_current(&self, lease: &AddressLease) -> bool;
-    fn check_adapter(&self, ieee: u64, short: u16) -> bool;
 }
 
 #[derive(Clone, Debug)]
@@ -35,7 +19,6 @@ pub(crate) struct Destination {
     ieee: u64,
     short: u16,
     session: Arc<()>,
-    assignment: Option<AddressLease>,
     pre_admission: Option<Arc<()>>,
 }
 
@@ -59,7 +42,6 @@ impl Destination {
         self.ieee == other.ieee
             && self.short == other.short
             && Arc::ptr_eq(&self.session, &other.session)
-            && self.assignment == other.assignment
             && match (&self.pre_admission, &other.pre_admission) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 (None, None) => true,
@@ -73,7 +55,6 @@ impl Destination {
             ieee,
             short,
             session: Arc::new(()),
-            assignment: None,
             pre_admission: None,
         }
     }
@@ -419,13 +400,6 @@ impl Ezsp<'_> {
                     .sender_generation
                     .load(std::sync::atomic::Ordering::Relaxed)
     }
-    pub(crate) fn manage_addresses(&mut self, authority: impl AddressBook + 'static) {
-        if self.authority.replace(Box::new(authority)).is_some() {
-            self.incarnation = Arc::new(());
-            self.standalone = Standalone::default();
-        }
-    }
-
     pub(crate) fn observe_membership_retirements(
         &self,
         channel: tokio::sync::watch::Sender<BTreeMap<u64, std::time::Instant>>,
@@ -449,47 +423,22 @@ impl Ezsp<'_> {
         }
         self.standalone
             .retain(received, |id, n| (ieee == id) == (short == n));
-        self.authority
-            .as_ref()
-            .is_none_or(|a| a.check_adapter(ieee, short))
+        true
     }
 
     pub(crate) fn destination(&self, ieee: u64, short: u16) -> Result<Destination> {
         ensure!(valid_pair(ieee, short), DestinationRetired);
-        let assignment = match &self.authority {
-            Some(authority) => Some(authority.lease(ieee, short).ok_or(DestinationRetired)?),
-            None => None,
-        };
-        let pre_admission = self
-            .authority
-            .is_none()
-            .then(|| self.standalone.capture(ieee, short));
         Ok(Destination {
             ieee,
             short,
-            assignment,
             session: self.incarnation.clone(),
-            pre_admission,
+            pre_admission: Some(self.standalone.capture(ieee, short)),
         })
-    }
-
-    pub(crate) fn adopt(&self, original: &Destination) -> Result<Destination> {
-        ensure!(
-            Arc::ptr_eq(&original.session, &self.incarnation) && self.standalone.current(original),
-            DestinationRetired
-        );
-        let target = self.destination(original.ieee, original.short)?;
-        ensure!(self.current(&target), DestinationRetired);
-        Ok(target)
     }
 
     pub(crate) fn current(&self, target: &Destination) -> bool {
         Arc::ptr_eq(&target.session, &self.incarnation)
-            && match (&self.authority, &target.assignment) {
-                (Some(a), Some(lease)) => a.is_current(lease),
-                (None, None) => self.standalone.current(target),
-                _ => false,
-            }
+            && self.standalone.current(target)
             && !self
                 .link
                 .callbacks

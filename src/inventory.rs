@@ -357,7 +357,7 @@ pub fn cli(
         let _store = Store::open(&dir)?;
         run(&dir, plan.as_ref(), true, &validate)?
     } else {
-        Store::inspect(&dir, |_| run(&dir, plan.as_ref(), false, &validate))?
+        Store::inspect(&dir, || run(&dir, plan.as_ref(), false, &validate))?
     };
     println!("{}", serde_json::to_string_pretty(&summary)?);
     Ok(true)
@@ -446,7 +446,7 @@ mod tests {
             identity::reconcile(dir.path(), &instance, &[retired], true, false)?;
         }
         let before = files(dir.path())?;
-        let preview = Store::inspect(dir.path(), |_| {
+        let preview = Store::inspect(dir.path(), || {
             run(
                 dir.path(),
                 Some(&plan(vec![2])),
@@ -555,7 +555,7 @@ mod tests {
             // Power loss here leaves the original manifest and a durable reserve.
         }
         assert_eq!(regular(&dir.path().join("bench.json"), true)?, original);
-        let preview = Store::inspect(dir.path(), |_| {
+        let preview = Store::inspect(dir.path(), || {
             run(
                 dir.path(),
                 Some(&plan(vec![])),

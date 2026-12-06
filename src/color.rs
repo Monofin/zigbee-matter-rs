@@ -20,6 +20,7 @@ use zigbee_zcl::{
 };
 
 const CLUSTER: u16 = 0x300;
+#[cfg(test)]
 pub fn classify(report: &InterviewReport, ep: &Endpoint<'_>) -> Option<ColorLimits> {
     let features = classify_features(report, ep)?;
     (!features.hue_saturation && !features.xy && features.startup_temperature)

@@ -74,10 +74,6 @@ pub(crate) fn supports_cluster(cluster: u16, incoming: Direction) -> bool {
     })
 }
 
-pub(crate) fn valid_endpoint(id: u8) -> bool {
-    ENDPOINTS.iter().any(|e| e.id == id)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

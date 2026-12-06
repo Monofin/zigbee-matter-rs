@@ -17,7 +17,6 @@ pub(crate) enum Next<T> {
 
 pub struct Ezsp<'a> {
     pub(super) link: Link<'a>,
-    pub(super) authority: Option<Box<dyn super::AddressBook>>,
     pub(super) recent_requests: super::destination::RecentRequests,
     pub(super) standalone: super::destination::Standalone,
     pub(super) incarnation: std::sync::Arc<()>,
@@ -50,7 +49,6 @@ impl<'a> Ezsp<'a> {
             })?;
         let mut session = Self {
             link,
-            authority: None,
             standalone: Default::default(),
             recent_requests: Default::default(),
             incarnation: Default::default(),
@@ -80,10 +78,6 @@ impl<'a> Ezsp<'a> {
         args: &[u8],
         limit: Duration,
     ) -> anyhow::Result<Vec<u8>> {
-        anyhow::ensure!(
-            id != 0x34 || self.authority.is_none(),
-            "managed unicast requires a destination"
-        );
         self.runtime_checked(id, args, limit).await
     }
 
@@ -111,12 +105,6 @@ impl<'a> Ezsp<'a> {
         args: &[u8],
         limit: Duration,
     ) -> Result<Vec<u8>, ProbeError> {
-        if id == 0x34 && self.authority.is_some() {
-            return Err(ProbeError {
-                cause: Failure::InvalidSession,
-                delivery: Delivery::Unsent,
-            });
-        }
         if id == 0x34 {
             return Err(ProbeError {
                 cause: Failure::InvalidSession,

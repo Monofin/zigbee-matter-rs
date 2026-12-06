@@ -10,7 +10,6 @@ pub mod interview;
 pub mod interview_log;
 pub mod ota;
 mod received_frame;
-pub mod registry;
 pub mod serial;
 pub mod services;
 pub mod session;

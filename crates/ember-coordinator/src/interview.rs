@@ -23,7 +23,7 @@ pub(crate) mod endpoints;
 mod ias;
 #[cfg(test)]
 mod lock_security_test;
-pub(crate) use endpoints::{accepts_cluster, client_endpoint, supports_cluster, valid_endpoint};
+pub(crate) use endpoints::{accepts_cluster, client_endpoint, supports_cluster};
 
 pub async fn register(link: &mut Ezsp<'_>) -> Result<()> {
     register_listener(link).await
@@ -121,7 +121,7 @@ pub async fn clear_transient_keys(link: &mut Ezsp<'_>) -> Result<()> {
     Ok(())
 }
 
-pub(crate) use crate::received_frame::{APS_ENCRYPTION, Aps, Incoming, incoming, word};
+pub(crate) use crate::received_frame::{APS_ENCRYPTION, Aps, incoming, word};
 
 pub(crate) async fn next(link: &mut Ezsp<'_>, until: Instant) -> Result<Option<Callback>> {
     if Instant::now() >= until {
