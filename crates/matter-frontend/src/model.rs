@@ -458,7 +458,10 @@ impl basic::ClusterHandler for Basic<'_> {
         ctx: impl ReadContext,
         out: Utf8StrBuilder<P>,
     ) -> Result<P, Error> {
-        let name = self.names.get(&ctx.attr().endpoint_id).map_or("", |n| n.0.as_str());
+        let name = self
+            .names
+            .get(&ctx.attr().endpoint_id)
+            .map_or("", |n| n.0.as_str());
         Ok(out.set(name)?)
     }
     fn product_name<P: TLVBuilderParent>(
@@ -466,7 +469,10 @@ impl basic::ClusterHandler for Basic<'_> {
         ctx: impl ReadContext,
         out: Utf8StrBuilder<P>,
     ) -> Result<P, Error> {
-        let name = self.names.get(&ctx.attr().endpoint_id).map_or("", |n| n.1.as_str());
+        let name = self
+            .names
+            .get(&ctx.attr().endpoint_id)
+            .map_or("", |n| n.1.as_str());
         Ok(out.set(name)?)
     }
     fn unique_id<P: TLVBuilderParent>(
