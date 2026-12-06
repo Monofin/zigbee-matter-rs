@@ -776,7 +776,7 @@ pub async fn serve_with_features(
     }
     let details = Box::leak(Box::new(rs_matter::basic_info::BasicInfoConfig {
         vendor_name: "zigbee-matter-rs",
-        product_name: "Zigbee Matter Bridge",
+        product_name: Box::leak(settings.bridge_name.to_owned().into_boxed_str()),
         sw_ver_str: env!("CARGO_PKG_VERSION"),
         device_name: Box::leak(settings.bridge_name.to_owned().into_boxed_str()),
         serial_no: Box::leak(settings.instance_id.to_owned().into_boxed_str()),

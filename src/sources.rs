@@ -198,7 +198,7 @@ impl Routes {
                 features
                     .names
                     .entry(s.matter_endpoint)
-                    .or_insert_with(|| (bounded_name(maker), bounded_name(model)));
+                    .or_insert_with(|| (bounded_name(vendor_display(maker)), bounded_name(model)));
                 let device_type = observed
                     .device
                     .ok_or_else(|| anyhow::anyhow!("missing endpoint device type"))?;
@@ -1072,6 +1072,15 @@ mod tests {
     }
 }
 
+/// Tuya white-label modules report an opaque `_TZ…`/`_TY…` manufacturer code.
+fn vendor_display(maker: &str) -> &str {
+    if maker.starts_with("_TZ") || maker.starts_with("_TY") {
+        "Tuya"
+    } else {
+        maker
+    }
+}
+
 /// Matter VendorName and ProductName allow at most 32 bytes; cut on a character boundary.
 fn bounded_name(value: &str) -> String {
     let value = value.trim_matches(|c: char| c.is_whitespace() || c == '\0');
@@ -1091,5 +1100,7 @@ mod name_tests {
         let cut = super::bounded_name(&long);
         assert!(cut.len() <= 32 && cut.chars().all(|c| c == 'é'));
         assert_eq!(super::bounded_name(""), "");
+        assert_eq!(super::vendor_display("_TZ3000_qgwcxxws"), "Tuya");
+        assert_eq!(super::vendor_display("innr"), "innr");
     }
 }
