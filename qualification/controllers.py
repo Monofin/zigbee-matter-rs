@@ -223,6 +223,9 @@ async def run():
         await verify_ac(controllers, node, root, phase)
         await verify_dc(controllers, node, root, phase)
         return
+    if sys.argv[1] in {"scale-only", "scale-check"}:
+        from scale_fixtures import verify
+        return await verify(controllers, node, root, sys.argv[1])
     if sys.argv[1] == "colour-only":
         from color_fixtures import verify
         return await verify(controllers,node,root,"commission")

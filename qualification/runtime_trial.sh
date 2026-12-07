@@ -41,7 +41,8 @@ case "${1:-all}" in
     load) phases="commission-only load-only" ;;
     colour) phases="commission-only colour-only" ;;
     meter) phases="commission-only meter-commission meter-restore" ;;
-    *) echo "usage: runtime_trial.sh [all|fabric-storage|load|colour|meter]" >&2; exit 2 ;;
+    scale) phases="commission-only scale-only" ;;
+    *) echo "usage: runtime_trial.sh [all|fabric-storage|load|colour|meter|scale]" >&2; exit 2 ;;
 esac
 for phase in $phases; do
     if ! run_controller "$phase" "$phase.log"; then
@@ -49,7 +50,7 @@ for phase in $phases; do
         echo "Failed in $phase. Private diagnostics in $PWD" >&2
         exit 1
     fi
-    grep '^PASS' "$phase.log"
+    grep '^PASS\|^INFO' "$phase.log"
     if [ "$phase" = commission ] || [ "$phase" = commission-only ] || [ "$phase" = meter-commission ]; then
         id=$(cat container.id)
         docker stop --time 15 "$id" >/dev/null
@@ -70,6 +71,13 @@ done
 
 
 case "${1:-all}" in load|colour|meter) exit 0 ;; esac
+if [ "${1:-all}" = scale ]; then
+    # Names written by a controller must survive a restart at this size.
+    docker restart --time 15 "$(cat container.id)" >/dev/null
+    run_controller scale-check scale-check.log || { docker logs "$(cat container.id)" > bridge.log 2>&1; echo "Failed in scale-check. Private diagnostics in $PWD" >&2; exit 1; }
+    grep '^PASS\|^INFO' scale-check.log
+    exit 0
+fi
 
 # Exercise both writes made by CommissioningComplete on a real third CASE fabric.
 # These paths belong to the disposable instance created at the top of this script.

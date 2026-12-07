@@ -442,7 +442,7 @@ pub fn check_endpoints(kinds: &BTreeMap<u16, Kind>, features: &EndpointFeatures)
                 features.lighting.contains(id),
                 "dimmable Matter endpoint {id} requires physical Lighting services: its interview \
                  lacks typed OnOff values, writable access or received commands. A record copied \
-                 from another bridge needs a radio interview (--adopt with a candidate list)"
+                 from another bridge needs a radio interview: run --adopt with that record and it is re-interviewed"
             );
             ensure!(
                 features.identification.contains_key(id),
