@@ -2,6 +2,7 @@
 #![recursion_limit = "256"]
 mod air;
 mod battery;
+mod cache;
 mod catalogue;
 mod color;
 mod controls;
@@ -188,7 +189,10 @@ pub(crate) fn validate_manifest(
     dir: &std::path::Path,
     bytes: &[u8],
 ) -> Result<(String, Vec<Source>)> {
-    let valid = validate(dir, bytes, false)?;
+    // An instance that has only adopted devices so far has no sources yet;
+    // the inventory adds its first ones. `inventory::run` refuses to leave a
+    // manifest without any.
+    let valid = validate(dir, bytes, true)?;
     identity::reconcile(dir, &valid.config.instance_id, &valid.sources, false, false)?;
     Ok((valid.config.instance_id, valid.sources))
 }
@@ -212,6 +216,7 @@ fn read_manifest(dir: &std::path::Path) -> Result<Vec<u8>> {
 const USAGE: &str = "\
 Usage: zigbee-matter STATE_DIR
        zigbee-matter --interview STATE_DIR
+       zigbee-matter --adopt CANDIDATES STATE_DIR
        zigbee-matter --check-config STATE_DIR
        zigbee-matter --check-restore BACKUP_DIR
        zigbee-matter --adopt-identity STATE_DIR
@@ -240,8 +245,15 @@ async fn main() -> Result<()> {
         [flag, source, _] if flag == "--import-ias" => Some(std::path::Path::new(source)),
         _ => None,
     };
+    let adopt = match args.as_slice() {
+        [flag, source, _] if flag == "--adopt" => Some((
+            std::path::Path::new(source),
+            ember_coordinator::adopt::load_candidates(std::path::Path::new(source))?,
+        )),
+        _ => None,
+    };
     let (path, check_only, admit, adopt_identity) = match args.as_slice() {
-        [_, _, path] if admin.is_some() => (path, false, false, false),
+        [_, _, path] if admin.is_some() || adopt.is_some() => (path, false, false, false),
         [_, _, path] if import_ias.is_some() => (path, false, false, false),
         [flag, db, lights, report] if flag == "--describe" => {
             let facts = catalogue::describe(db.as_ref(), lights.as_ref(), report.as_ref())?;
@@ -293,7 +305,11 @@ async fn main() -> Result<()> {
         sources,
         routes,
         service_profiles,
-    } = validate(&dir, &read_manifest(&dir)?, admit || admin.is_some())?;
+    } = validate(
+        &dir,
+        &read_manifest(&dir)?,
+        admit || admin.is_some() || adopt.is_some(),
+    )?;
     if check_only {
         identity::reconcile(&dir, &config.instance_id, &sources, false, false)?;
         println!("Instance configuration valid");
@@ -313,7 +329,7 @@ async fn main() -> Result<()> {
         .as_ref()
         .map(|plan| operator::inventory(&dir, &sources, &config.service_interviews, plan))
         .transpose()?;
-    if !admit && admin.is_none() {
+    if !admit && admin.is_none() && adopt.is_none() {
         identity::reconcile(&dir, &config.instance_id, &sources, true, adopt_identity)?;
     }
     if adopt_identity {
@@ -324,6 +340,35 @@ async fn main() -> Result<()> {
         server.persist_in(&dir)?;
     }
     let mut interview_log = admit.then(|| store.begin_interview()).transpose()?;
+    let adoption = match adopt {
+        Some((source, candidates)) => {
+            let interviews = store.interviews();
+            let imported = ember_coordinator::adopt::import_records(source, &interviews)?;
+            for ieee in &imported.copied {
+                println!("ADOPTED {ieee:016x}: copied its finished record without using the radio");
+            }
+            for ieee in &imported.present {
+                println!("ADOPT {ieee:016x}: already has a complete interview");
+            }
+            for (file, why) in &imported.unusable {
+                println!("ADOPT: {} needs a radio interview: {why}", file.display());
+            }
+            let done = ember_coordinator::adopt::interviewed(&dir)?;
+            let left: Vec<_> = candidates
+                .into_iter()
+                .filter(|c| !done.contains(&c.ieee))
+                .collect();
+            if left.is_empty() {
+                println!(
+                    "Adoption complete without the radio: {} records copied",
+                    imported.copied.len()
+                );
+                return Ok(());
+            }
+            Some((left, interviews))
+        }
+        None => None,
+    };
     let enrollment = store.ias()?;
     let mut startup = Startup::new(store);
     let flow = if config.hardware_flow {
@@ -359,6 +404,25 @@ async fn main() -> Result<()> {
             eprintln!("Interview completed and pairing closed");
             return Ok(());
         }
+        if let Some((candidates, interviews)) = adoption {
+            println!("ADOPT: {} candidate devices; Zigbee joining stays closed", candidates.len());
+            let left = ember_coordinator::adopt::run(
+                &mut radio,
+                &interviews,
+                candidates,
+                Duration::from_secs(600),
+            )
+            .await?;
+            if left.is_empty() {
+                eprintln!("Adoption complete");
+            } else {
+                eprintln!(
+                    "Adoption incomplete; run again to finish: {}",
+                    left.iter().map(|i| format!("{i:016x}")).collect::<Vec<_>>().join(", ")
+                );
+            }
+            return Ok(());
+        }
         if let (Some(plan), Some(inventory)) = (&admin, &admin_inventory) {
             operator::run(&mut radio, inventory, plan).await?;
             return Ok(());
@@ -373,6 +437,12 @@ async fn main() -> Result<()> {
             peer_endpoints.entry(u64::from_str_radix(&source.ieee, 16)?).or_default().insert(source.matter_endpoint);
         }
         let endpoint_peers: std::collections::BTreeMap<_,_> = peer_endpoints.iter().flat_map(|(&ieee, eps)| eps.iter().map(move |&ep| (ep,ieee))).collect();
+        let clock = cache::Clock::current()?;
+        let mut cached = 0;
+        tx.send_modify(|s| cached = cache::restore(&dir, s, &endpoint_peers, clock));
+        if cached > 0 {
+            eprintln!("Restored {cached} last-known values from {}", cache::FILE);
+        }
         let mut directory = device_reports::Directory::for_peers(peer_endpoints.keys().copied());
         let mut lifecycle_wake = directory.subscribe_invalidations();
         let lifecycle = std::cell::RefCell::new(directory.subscribe_invalidations());
@@ -925,15 +995,35 @@ async fn main() -> Result<()> {
             gesture_rx,
             request_tx,
         );
+        let checkpoint = async {
+            let mut saved = tx.borrow().revision();
+            loop {
+                tokio::time::sleep(cache::CHECKPOINT).await;
+                let snapshot = tx.borrow().clone();
+                if snapshot.revision() == saved {
+                    continue;
+                }
+                match cache::Clock::current().and_then(|c| cache::save(&dir, &snapshot, &endpoint_peers, c)) {
+                    Ok(()) => saved = snapshot.revision(),
+                    Err(e) => eprintln!("State cache checkpoint failed: {e:#}"),
+                }
+            }
+        };
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        tokio::select! {
+        let result = tokio::select! {
             ()=motion_expiry=>unreachable!(),
+            ()=checkpoint=>unreachable!(),
             result=receive=>result,
             result=server=>result,
             result=controller.finished()=>result,
             _=term.recv()=>Ok(()),
             result=tokio::signal::ctrl_c()=>Ok(result?),
+        };
+        let snapshot = tx.borrow().clone();
+        if let Err(e) = cache::Clock::current().and_then(|c| cache::save(&dir, &snapshot, &endpoint_peers, c)) {
+            eprintln!("Saving {} on stop failed: {e:#}", cache::FILE);
         }
+        result
     }
     .await;
     let stopped = controller.shutdown().await;

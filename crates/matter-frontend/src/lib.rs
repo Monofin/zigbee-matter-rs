@@ -128,6 +128,10 @@ impl Samples {
             .checked_add(1)
             .expect("observation revision exhausted");
     }
+    /// When each endpoint was last confirmed active, if it was.
+    pub fn activity(&self) -> impl Iterator<Item = (u16, Instant)> + '_ {
+        self.activity.iter().map(|(&ep, &at)| (ep, at))
+    }
     pub fn invalidate_endpoint(&mut self, endpoint: u16, at: Instant) {
         if self
             .invalidated
@@ -148,7 +152,7 @@ impl Samples {
             .checked_add(1)
             .expect("observation revision exhausted");
     }
-    pub(crate) fn reachable(&self, endpoint: u16, now: Instant, freshness: Duration) -> bool {
+    pub fn reachable(&self, endpoint: u16, now: Instant, freshness: Duration) -> bool {
         if let Some(&active) = self.activity.get(&endpoint) {
             return active + freshness > now;
         }

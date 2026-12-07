@@ -270,6 +270,10 @@ fn run(
             candidate_instance == instance,
             "inventory cannot change instance identity"
         );
+        ensure!(
+            !sources.is_empty(),
+            "at least one bridged endpoint is required"
+        );
         for source in sources
             .iter()
             .filter(|source| added.contains(&source.matter_endpoint))
@@ -490,6 +494,37 @@ mod tests {
                 & 0o777,
             0o600
         );
+        Ok(())
+    }
+
+    #[test]
+    fn an_adopted_instance_without_sources_gets_its_first_endpoint() -> Result<()> {
+        let dir = setup()?;
+        let path = dir.path().join("bench.json");
+        let mut manifest: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        manifest["sources"] = json!([]);
+        manifest
+            .as_object_mut()
+            .expect("object")
+            .remove("endpoint_labels");
+        fs::write(&path, serde_json::to_vec_pretty(&manifest)?)?;
+        let _lock = Store::open(dir.path())?;
+        let applied = run(
+            dir.path(),
+            Some(&plan(vec![])),
+            true,
+            &crate::validate_manifest,
+        )?;
+        assert_eq!(applied.added, vec![2]);
+        // Removing the only endpoint again would leave nothing to bridge.
+        let empty = Plan {
+            version: 1,
+            remove: vec![2],
+            add: vec![],
+        };
+        let before = files(dir.path())?;
+        assert!(run(dir.path(), Some(&empty), true, &crate::validate_manifest).is_err());
+        assert_eq!(files(dir.path())?, before);
         Ok(())
     }
 
