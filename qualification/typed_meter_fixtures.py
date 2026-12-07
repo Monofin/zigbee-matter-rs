@@ -178,9 +178,28 @@ async def verify(controllers, node, root, run_phase):
                 while await read_value(ctrl, key, endpoint) != want:
                     await asyncio.sleep(.025)
     async def all_values(values):
-        for phase, endpoint, _ in PHASES:
-            for key, want in expected(values, phase).items():
-                await both(key, want, endpoint)
+        # Read every phase's quantities in one request per controller. One
+        # trigger produces one set of samples, and the fixture's 4 s freshness
+        # can lapse while a slow controller reads them one attribute at a time.
+        wanted = {(endpoint, key): want for phase, endpoint, _ in PHASES
+                  for key, want in expected(values, phase).items()}
+        request = [(endpoint, paths[key][1]) for endpoint, key in wanted]
+        def value(rows, endpoint, key):
+            cluster, attr = paths[key]
+            v = rows[endpoint][cluster][attr]
+            return v if v == NullValue or key[0] == 0x90 else v.energy
+        for ctrl in controllers:
+            got = {}
+            try:
+                async with asyncio.timeout(6):
+                    while True:
+                        rows = await ctrl.ReadAttribute(node, request)
+                        got = {k: value(rows, *k) for k in wanted}
+                        if got == wanted:
+                            break
+                        await asyncio.sleep(.025)
+            except TimeoutError:
+                raise AssertionError(f"typed meter values differ: {[(k, got.get(k), w) for k, w in wanted.items() if got.get(k) != w]}")
     def update(values, **faults):
         save(root, values, **faults)
         trigger(root, values)
