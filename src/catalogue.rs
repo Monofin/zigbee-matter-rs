@@ -13,6 +13,7 @@ pub fn describe(database: &Path, light_index: &Path, interview: &Path) -> Result
     let definitions = zigbee_catalogue::identify(database, &descriptor)?;
     let index = LightIndex::from_reader(File::open(light_index)?)?;
     let standard = StandardLights::builtin()?;
+    let outlets = zigbee_devices::outlet::Outlets::builtin()?;
     let mut endpoints = Vec::new();
     for ep in &descriptor.endpoints {
         if let (Some(profile), Some(device), Some(servers), Some(clients)) =
@@ -118,6 +119,53 @@ pub fn describe(database: &Path, light_index: &Path, interview: &Path) -> Result
         }
         if crate::dimming::is_outlet(&ep, device) {
             functions.push(json!({"source_endpoint":ep.id,"function":"dimmable_outlet","evidence":"interviewed_outlet_and_level_control_server"}));
+        } else {
+            // The same rule the runtime applies to an "outlet" source: a reviewed
+            // fingerprint, or a standard On/Off plug, outlet or relay device type.
+            let (maker, model) = identity.unwrap_or_default();
+            let reviewed = outlets.resolve(maker, model, &ep, device);
+            // A valve is not an outlet, even though it switches with On/Off.
+            if let Some(outlet) = reviewed
+                .or_else(|| zigbee_devices::outlet::Outlet::standard(&ep, device))
+                .filter(|o| o.kind() != zigbee_devices::outlet::Kind::Valve)
+            {
+                let relay = outlet.kind() == zigbee_devices::outlet::Kind::Relay;
+                functions.push(json!({"source_endpoint":ep.id,"function":"outlet",
+                    "evidence":if reviewed.is_some() {"reviewed_outlet_fingerprint"} else {"interviewed_on_off_outlet_device_type"},
+                    "zigbee_kind":if relay {"relay"} else {"outlet"},
+                    "note":if relay {"Matter has no relay type. Controllers such as Apple Home can show an outlet as a light."} else {""}}));
+            }
+        }
+        if standard.matches(&ep, device)
+            && ep.servers.contains(&6)
+            && !ep.servers.contains(&8)
+            && identity.is_none_or(|(maker, model)| {
+                ember_coordinator::buttons::Button::resolve(maker, model, &ep, device)
+                    .ok()
+                    .flatten()
+                    .is_none()
+            })
+            && !functions
+                .iter()
+                .any(|f| f["source_endpoint"] == ep.id && f["function"] == "light")
+        {
+            functions.push(json!({"source_endpoint":ep.id,"function":"on_off_light","evidence":"interviewed_standard_on_off_light"}));
+        }
+        if let Some(meter) = zigbee_devices::metering::Meter::standard(&ep) {
+            // Calibration is evidence the interview cannot supply. A source needs
+            // the documented minimum, maximum and maximum absolute error.
+            let mut quantities = Vec::new();
+            if meter.supports_watts() {
+                quantities.extend(["ac_active_power", "ac_voltage"]);
+            }
+            if meter.supports_delivered_kwh() {
+                quantities.push("cumulative_imported_energy");
+            }
+            for quantity in quantities {
+                functions.push(json!({"source_endpoint":ep.id,"function":quantity,
+                    "evidence":"interviewed_standard_meter_server",
+                    "requires":["accuracy: documented minimum, maximum and fixed_max"]}));
+            }
         }
         if crate::lighting::classify(&report, &ep) {
             functions.push(json!({"source_endpoint":ep.id,"function":"physical_lighting_services","evidence":"typed_values_writable_access_and_received_commands","ownership":"physical_device"}));
