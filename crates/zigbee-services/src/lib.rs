@@ -150,7 +150,9 @@ pub fn datapoint_query(device: Device, sequence: u8) -> Option<[u8; 3]> {
     use tuya::household::Family;
     matches!(
         device.family(),
-        Family::MeteredSwitch | Family::DoubleSocket
+        // Covers too: a curtain motor reports its position only after it moves,
+        // so without a read-all a controller would see it unreachable until then.
+        Family::MeteredSwitch | Family::DoubleSocket | Family::Cover
     )
     .then_some([0x11, sequence, 0x03])
 }
