@@ -2,6 +2,7 @@
 #![recursion_limit = "256"]
 mod air;
 mod battery;
+mod stable_waker;
 pub use battery::{Battery, PrimaryCell};
 mod fan;
 mod thermostat;
@@ -353,6 +354,22 @@ pub async fn serve(
 }
 
 pub async fn serve_with_features(
+    settings: Instance<'_>,
+    fabric_dir: &Path,
+    kinds: &BTreeMap<u16, Kind>,
+    features: &EndpointFeatures,
+    rx: watch::Receiver<Samples>,
+    gestures: tokio::sync::mpsc::Receiver<(u16, Gesture)>,
+    requests: tokio::sync::mpsc::Sender<Request>,
+) -> Result<()> {
+    // See stable_waker: without it rs-matter's timer queue keeps the task awake.
+    stable_waker::StableWaker::new(serve_matter(
+        settings, fabric_dir, kinds, features, rx, gestures, requests,
+    ))
+    .await
+}
+
+async fn serve_matter(
     settings: Instance<'_>,
     fabric_dir: &Path,
     kinds: &BTreeMap<u16, Kind>,
