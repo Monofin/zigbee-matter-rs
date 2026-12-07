@@ -7,7 +7,7 @@ publish = false
 license = "(MIT OR Apache-2.0) AND Apache-2.0"
 
 [dependencies]
-rs-matter = { git = "https://github.com/project-chip/rs-matter", rev = "caeeff5835ed31af12b36da3146ac55c751535c8", features = ["max-fabrics-5", "max-groups-per-fabric-32", "max-group-keys-per-fabric-5", "max-sessions-32", "max-exchanges-per-session-16", "stack-max-responders-16", "persistent-subscriptions", "groups", "kv-blob-store-32768"] }
+rs-matter = { git = "https://github.com/project-chip/rs-matter", rev = "caeeff5835ed31af12b36da3146ac55c751535c8", features = ["max-fabrics-5", "max-groups-per-fabric-32", "max-group-keys-per-fabric-5", "max-sessions-64", "max-exchanges-per-session-16", "stack-max-responders-16", "stack-max-subscriptions-64", "max-acls-per-fabric-8", "max-subjects-per-acl-16", "persistent-subscriptions", "groups", "kv-blob-store-32768"] }
 anyhow = "1"
 tokio = { version = "1", features = ["macros", "rt", "signal", "sync", "time"] }
 static_cell = "2"
