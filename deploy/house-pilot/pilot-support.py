@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -19,6 +20,10 @@ DOCKER = "/usr/bin/docker"
 DOCKER_PREFIX = []
 SYSTEMCTL = "/usr/bin/systemctl"
 HERE = Path(__file__).resolve().parent
+OWNER = "zigbee-bridge.service"
+PILOT = "zigbee-matter-house-pilot"
+# Starts the same container at boot; it has no handover label.
+BOOT = "zigbee-matter-boot.service"
 
 
 def docker(*args):
@@ -51,9 +56,10 @@ def run(args, *, timeout=15, **kwargs):
 
 
 def unit(name):
-    output = run([SYSTEMCTL, "show", name, "--property=LoadState,ActiveState,MainPID,User"])
+    output = run([SYSTEMCTL, "show", name,
+                  "--property=LoadState,ActiveState,MainPID,User,UnitFileState,ExecStart"])
     result = dict(line.split("=", 1) for line in output.splitlines())
-    if not {"LoadState", "ActiveState", "MainPID", "User"} <= result.keys():
+    if not {"LoadState", "ActiveState", "MainPID", "User", "UnitFileState"} <= result.keys():
         raise RuntimeError("systemd did not return complete unit state")
     result["MainPID"] = int(result["MainPID"])
     return result
@@ -330,27 +336,39 @@ def wait_return(plan):
     raise RuntimeError("handback was requested but exclusive original ownership was not confirmed")
 
 
-def preflight(release):
-    settings = json.loads((release / "pilot-settings.json").read_text())
-    image = settings["image"]
-    if not re.fullmatch(r"sha256:[a-f0-9]{64}", image):
-        raise RuntimeError("pilot-settings.json must name an immutable local image")
-    minutes = settings.get("runtime_minutes", 10)
-    if type(minutes) is not int or not 0 <= minutes <= 120:
-        raise RuntimeError("runtime_minutes must be 0 (no limit) or a whole number up to 120")
-    owner = "zigbee-bridge.service"
-    current = unit(owner)
-    if current["LoadState"] != "loaded" or current["ActiveState"] != "active" or not current["MainPID"]:
-        raise RuntimeError("original coordinator is not active")
-    run([SYSTEMCTL, "is-enabled", "--quiet", owner])
+def owner_cli(current):
+    """The original coordinator's CLI, from its process or, when stopped, its start script."""
+    if current["ActiveState"] == "active" and current["MainPID"]:
+        raw = (Path("/proc") / str(current["MainPID"]) / "cmdline").read_bytes()
+        return raw.rstrip(b"\0").decode().split("\0")
+    match = re.search(r"path=(/[^ ;]+)", current.get("ExecStart", ""))
+    if not match:
+        raise RuntimeError("original coordinator has no readable start command")
+    script = Path(match.group(1))
+    info = script.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022:
+        raise RuntimeError("original start script is not a private regular file")
+    lines = [line for line in script.read_text().splitlines() if line.startswith("exec ")]
+    if len(lines) != 1:
+        raise RuntimeError("original start script must have exactly one exec line")
+    return shlex.split(lines[0])[1:]
+
+
+def base_plan(release):
+    """Radio, state and identity of the house network, whichever bridge holds the radio now."""
+    current = unit(OWNER)
+    # Rollback needs an original owner that can still be started, not one that
+    # starts at boot: the new bridge's boot unit replaced that.
+    if current["LoadState"] != "loaded" or current["UnitFileState"] == "masked":
+        raise RuntimeError("original coordinator unit cannot be started for rollback")
     account = pwd.getpwnam(current["User"])
-    args = (Path("/proc") / str(current["MainPID"]) / "cmdline").read_bytes().rstrip(b"\0").decode().split("\0")
+    args = owner_cli(current)
     if len(args) < 7 or args[1] != "listen" or not args[2].startswith("/dev/serial/by-id/"):
         raise RuntimeError("unexpected production CLI")
     radio = args[2]
-    source = str(Path(args[3]).resolve(strict=True))
     if not os.path.isabs(args[3]):
         raise RuntimeError("production state must use an absolute path")
+    source = str(Path(args[3]).resolve(strict=True))
     candidate = release / "instance"
     cfg = json.loads((candidate / "bench.json").read_text())
     def flag(name):
@@ -362,35 +380,81 @@ def preflight(release):
     expected = tuple(cfg[key] for key in ("channel", "pan", "extended_pan", "baud", "hardware_flow", "max_children", "tx_power_dbm"))
     if observed != expected or cfg["port"] != "/dev/zigbee":
         raise RuntimeError("candidate and live radio settings differ")
-    pilot = unit("zigbee-matter-house-pilot.service")
-    if pilot["ActiveState"] not in ("inactive", "failed"):
-        raise RuntimeError("pilot unit is still occupied")
-    names = containers()
-    if any(name in names for name in ("zigbee-matter-house-pilot", "zigbee-matter-house-pilot-import")):
-        raise RuntimeError("pilot container name is occupied")
     device = os.stat(radio)
-    plan = dict(version=1, image=image, token=uuid.uuid4().hex, owner=owner,
-                unit="zigbee-matter-house-pilot", container="zigbee-matter-house-pilot",
-                import_container="zigbee-matter-house-pilot-import", uid=account.pw_uid, gid=account.pw_gid,
+    plan = dict(version=1, token=uuid.uuid4().hex, owner=OWNER, unit=PILOT, container=PILOT,
+                import_container=PILOT + "-import", uid=account.pw_uid, gid=account.pw_gid,
                 radio=radio, radio_rdev=device.st_rdev, radio_gid=device.st_gid,
-                source=source, candidate=str(candidate), snapshot="", runtime_seconds=minutes * 60,
-                manual_handback=minutes == 0)
-    if os.geteuid() == 0:
-        if radio_holders(plan) != {current["MainPID"]}:
+                source=source, candidate=str(candidate), snapshot="")
+    return plan, current, cfg
+
+
+def preflight(release):
+    """Validate a start. Nothing is stopped here, so a refusal leaves the running bridge alone."""
+    settings = json.loads((release / "pilot-settings.json").read_text())
+    image = settings["image"]
+    if not re.fullmatch(r"sha256:[a-f0-9]{64}", image):
+        raise RuntimeError("pilot-settings.json must name an immutable local image (sha256:...)")
+    minutes = settings.get("runtime_minutes", 10)
+    if type(minutes) is not int or not 0 <= minutes <= 120:
+        raise RuntimeError("runtime_minutes must be 0 (no limit) or a whole number up to 120")
+    plan, current, cfg = base_plan(release)
+    plan.update(image=image, runtime_seconds=minutes * 60, manual_handback=minutes == 0)
+    owner_active = current["ActiveState"] == "active" and current["MainPID"]
+    if owner_active:
+        if os.geteuid() == 0 and radio_holders(plan) != {current["MainPID"]}:
             raise RuntimeError("original coordinator is not the exclusive radio owner")
-    else:
-        own_fds = (Path("/proc") / str(current["MainPID"]) / "fd").iterdir()
-        if not any(fd.stat().st_rdev == device.st_rdev for fd in own_fds):
-            raise RuntimeError("original coordinator does not hold the expected radio")
-    port = cfg["matter_port"]
-    if not isinstance(port, int) or not 1 <= port <= 65535:
-        raise RuntimeError("invalid Matter UDP port")
-    if run(["/usr/bin/ss", "-Huln", f"sport = :{port}"]):
-        raise RuntimeError("configured Matter UDP port is occupied")
+        if os.geteuid() != 0:
+            own_fds = (Path("/proc") / str(current["MainPID"]) / "fd").iterdir()
+            if not any(fd.stat().st_rdev == plan["radio_rdev"] for fd in own_fds):
+                raise RuntimeError("original coordinator does not hold the expected radio")
+        for name in (PILOT + ".service", BOOT):
+            if unit(name)["ActiveState"] not in ("inactive", "failed"):
+                raise RuntimeError(f"{name} is active while the original coordinator runs")
+        names = containers()
+        if any(name in names for name in (plan["container"], plan["import_container"])):
+            raise RuntimeError("pilot container name is occupied")
+        port = cfg["matter_port"]
+        if not isinstance(port, int) or not 1 <= port <= 65535:
+            raise RuntimeError("invalid Matter UDP port")
+        if run(["/usr/bin/ss", "-Huln", f"sport = :{port}"]):
+            raise RuntimeError("configured Matter UDP port is occupied")
+    elif current["ActiveState"] not in ("inactive", "failed"):
+        raise RuntimeError("original coordinator is changing state; try again")
+    # Otherwise the new bridge runs (pilot or boot unit) and start replaces it.
     run(docker("run", "--pull=never", "--rm", "--read-only", "--network", "none",
          "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", f'{plan["uid"]}:{plan["gid"]}',
-         "--mount", f"type=bind,src={candidate},dst=/state,readonly", image, "--check-config", "/state"), timeout=60)
-    return plan
+         "--mount", f'type=bind,src={plan["candidate"]},dst=/state,readonly', image, "--check-config", "/state"), timeout=60)
+    return plan, bool(owner_active)
+
+
+def saved_plan(release):
+    """The newest saved plan for this release, from this helper or an earlier installed one."""
+    found = []
+    for path in Path("/run").glob("zigbee-matter-pilot-*/plans/current-plan.json"):
+        try:
+            plan = load(path)
+        except (OSError, ValueError, KeyError, RuntimeError):
+            continue
+        if Path(plan["candidate"]).parent == release:
+            found.append((path.stat().st_mtime, path, plan))
+    return max(found, key=lambda item: item[0])[2] if found else None
+
+
+def stop_new_bridge(plan, *, returning=False):
+    """Stop whichever unit runs the new bridge, leaving the original owner stopped."""
+    for name in (BOOT, PILOT + ".service"):
+        state = unit(name)
+        if state["ActiveState"] not in ("inactive", "failed"):
+            run([SYSTEMCTL, "stop", name], timeout=100)
+    names = containers()
+    if plan["container"] in names or plan["import_container"] in names:
+        raise RuntimeError("a bridge container remained after its unit stopped")
+    owner = unit(plan["owner"])
+    if owner["ActiveState"] not in ("inactive", "failed"):
+        if returning:
+            return  # a time-limited pilot hands back by itself when stopped
+        raise RuntimeError("original coordinator started while the new bridge stopped")
+    require_free_radio(plan)
 
 
 def pilot(action, release):
@@ -404,22 +468,20 @@ def pilot(action, release):
     with os.fdopen(fd, "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if action == "return":
-            path = HERE / "plans" / "current-plan.json"
-            if not path.exists():
-                raise RuntimeError("no saved handover plan; refusing to infer radio ownership")
-            plan = load(path)
-            if Path(plan["candidate"]).parent != release:
-                raise RuntimeError("saved plan belongs to another release")
-            state = unit(plan["unit"] + ".service")
-            if state["ActiveState"] not in ("inactive", "failed"):
-                run([SYSTEMCTL, "stop", plan["unit"] + ".service"], timeout=100)
+            # After a reboot only the boot unit runs and no plan survives in /run.
+            plan = saved_plan(release) or base_plan(release)[0]
+            stop_new_bridge(plan, returning=True)
             handback(plan)
             wait_return(plan)
             return
-        plan = preflight(release)
-        print("Preflight passed; original coordinator has the expected radio. Exclusive ownership is rechecked at privileged start.", flush=True)
+        plan, owner_active = preflight(release)
+        print("Preflight passed: " + ("the original coordinator holds the radio and is replaced."
+              if owner_active else "the new bridge is replaced directly, without the original coordinator."), flush=True)
         if action == "check":
             return
+        previous = None if owner_active else saved_plan(release)
+        if not owner_active:
+            stop_new_bridge(plan)
         snapshot = tempfile.mkdtemp(prefix="pretrial.", dir=release)
         os.chown(snapshot, plan["uid"], plan["gid"])
         plan["snapshot"] = snapshot
@@ -429,7 +491,20 @@ def pilot(action, release):
         save(path, plan, 0, 0)
         save(plans / "current-plan.json", plan, 0, 0)
         load(path)  # Validate the exact durable plan before stopping the old owner.
-        print(launch(plan, path), flush=True)
+        try:
+            print(launch(plan, path), flush=True)
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            if previous is None or previous["image"] == plan["image"]:
+                raise
+            # The new image would not start: bring back the one that was running.
+            run([SYSTEMCTL, "reset-failed", plan["unit"] + ".service"], timeout=15)
+            remove_containers(plan)
+            plan.update(image=previous["image"], token=uuid.uuid4().hex)
+            path = plans / (plan["token"] + ".json")
+            save(path, plan, 0, 0)
+            save(plans / "current-plan.json", plan, 0, 0)
+            print(launch(load(path), path), flush=True)
+            raise RuntimeError("the new image did not start; the previous image is running again")
         print((f"Pilot process launched with a {plan['runtime_seconds'] // 60}-minute limit" if plan["runtime_seconds"] else "Pilot process launched with no time limit and manual handback only: ./pilot return restores the original owner") + "; application readiness must be checked separately.")
 
 
