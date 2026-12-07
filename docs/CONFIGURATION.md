@@ -67,6 +67,12 @@ report is required after restart. Choose instance freshness long enough to cover
 the intended hold. These mappings expose occupancy. IKEA’s brightness-threshold
 flag is a separate function.
 
+## Thermostats reading sensors directly
+
+A Matter thermostat can take its room temperature straight from a bridged sensor: an administrator gives the thermostat a Binding entry for the sensor's Temperature Measurement endpoint, turns on its remote sensing, and grants it View access to that cluster on the bridge. The thermostat then subscribes to the bridge itself, with no controller in the path. When a sensor misses its freshness window the bridge reports the measurement as null, so the thermostat never keeps a stale reading.
+
+Each such thermostat holds its own session and subscription. The bridge is built for 64 sessions, 64 subscriptions and 8 access control entries per fabric with up to 16 subjects each, which leaves room for a house of thermostats next to the usual controllers. The Thread border routers must advertise a route to the thermostats' prefix and the bridge host must accept it.
+
 ## Interviewing a new device
 
 With an existing valid instance manifest and the Compose environment set, stop the running instance, perform one admission interview, then resume it.
