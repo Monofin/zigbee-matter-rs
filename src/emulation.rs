@@ -49,6 +49,8 @@ pub struct Parts {
     pub startup: bool,
     /// Level StartUpCurrentLevel.
     pub startup_level: bool,
+    /// Color Control StartUpColorTemperatureMireds.
+    pub startup_temperature: bool,
 }
 
 /// One ordinary device command the emulation asks the backend to send.
@@ -152,6 +154,9 @@ pub struct Saved {
     /// Matter StartUpCurrentLevel: 0 minimum, 1..=254; None is null (previous).
     #[serde(default)]
     pub startup_level: Option<u8>,
+    /// Matter StartUpColorTemperatureMireds; None is null (previous).
+    #[serde(default)]
+    pub startup_mireds: Option<u16>,
     #[serde(default)]
     pub scene: Option<Scene>,
     #[serde(default)]
@@ -163,6 +168,7 @@ impl Default for Saved {
             global_scene_control: true,
             startup_on_off: None,
             startup_level: None,
+            startup_mireds: None,
             scene: None,
             timers: SavedTimers::default(),
         }
@@ -177,6 +183,7 @@ pub struct Light {
     /// The lamp's last observed OnOff and when it was observed.
     on: Option<(bool, Instant)>,
     level: Option<u8>,
+    mireds: Option<u16>,
     /// Timer values as of `at`; counting only while `active`.
     on_time: u16,
     off_wait_time: u16,
@@ -214,6 +221,7 @@ impl Light {
             dimmable,
             on: None,
             level: None,
+            mireds: None,
             on_time: t.on_time,
             off_wait_time: t.off_wait_time,
             at: now,
@@ -325,6 +333,13 @@ impl Light {
     pub fn observe_level(&mut self, level: u8) {
         if (1..=254).contains(&level) {
             self.level = Some(level);
+        }
+    }
+
+    /// The lamp's colour temperature while it is in colour temperature mode.
+    pub fn observe_mireds(&mut self, mireds: u16) {
+        if (1..=0xfeff).contains(&mireds) {
+            self.mireds = Some(mireds);
         }
     }
 
@@ -445,6 +460,21 @@ impl Light {
         self.dirty = true;
     }
 
+    /// `limits` is the light's supported colour temperature range.
+    pub fn set_startup_mireds(&mut self, value: Option<u16>, limits: (u16, u16)) -> Result<()> {
+        anyhow::ensure!(
+            self.parts.startup_temperature,
+            "StartUpColorTemperatureMireds is the lamp's own"
+        );
+        anyhow::ensure!(
+            value.is_none_or(|v| (limits.0..=limits.1).contains(&v)),
+            "invalid StartUpColorTemperatureMireds"
+        );
+        self.saved.startup_mireds = value;
+        self.dirty = true;
+        Ok(())
+    }
+
     pub fn set_startup_level(&mut self, value: Option<u8>) -> Result<()> {
         anyhow::ensure!(
             self.parts.startup_level,
@@ -464,6 +494,7 @@ impl Light {
     pub fn power_up(&mut self, now: Instant) -> PowerUp {
         let previous = self.is_on();
         let previous_level = self.level;
+        let previous_mireds = self.mireds;
         if self.parts.timers {
             // A rebooted lamp's own timers would be zero.
             self.on_time = 0;
@@ -493,7 +524,12 @@ impl Light {
         } else {
             None
         };
-        PowerUp { on, level }
+        let mireds = if self.parts.startup_temperature {
+            self.saved.startup_mireds.or(previous_mireds)
+        } else {
+            None
+        };
+        PowerUp { on, level, mireds }
     }
 
     /// Bridge-owned attribute values to publish as observations.
@@ -509,6 +545,14 @@ impl Light {
             ));
             out.push(Observation::known(6, 0x4001, on_time, now));
             out.push(Observation::known(6, 0x4002, off_wait, now));
+        }
+        if self.parts.startup_temperature {
+            out.push(Observation::known(
+                0x300,
+                0x4010,
+                self.saved.startup_mireds.unwrap_or(u16::MAX),
+                now,
+            ));
         }
         out
     }
@@ -555,16 +599,32 @@ impl Light {
 pub struct PowerUp {
     pub on: Option<bool>,
     pub level: Option<u8>,
+    pub mireds: Option<u16>,
 }
 impl PowerUp {
     /// The commands that bring the lamp from what it shows now to the target.
-    pub fn actions(&self, now_on: Option<bool>, now_level: Option<u8>) -> Vec<Action> {
+    pub fn actions(
+        &self,
+        now_on: Option<bool>,
+        now_level: Option<u8>,
+        now_mireds: Option<u16>,
+    ) -> Vec<Action> {
         let mut out = Vec::new();
         let target_on = self.on.or(now_on);
         if let (Some(level), Some(true)) = (self.level, target_on)
             && now_level != Some(level)
         {
             out.push(Action::Level(level));
+        }
+        if let (Some(mireds), Some(true)) = (self.mireds, target_on)
+            && now_mireds != Some(mireds)
+        {
+            out.push(Action::Color(ColorCommand::To {
+                mireds,
+                time: 0,
+                mask: 1,
+                overrides: 1,
+            }));
         }
         match (self.on, now_on) {
             (Some(true), Some(false) | None) => out.push(Action::Power(PowerCommand::On)),
@@ -745,6 +805,7 @@ mod tests {
         timers: true,
         startup: true,
         startup_level: true,
+        startup_temperature: false,
     };
 
     fn light(now: Instant) -> Light {
@@ -964,25 +1025,26 @@ mod tests {
             up,
             PowerUp {
                 on: Some(false),
-                level: Some(80)
+                level: Some(80),
+                mireds: None
             }
         );
         assert!(matches!(
-            up.actions(Some(true), Some(254))[..],
+            up.actions(Some(true), Some(254), None)[..],
             [Action::Power(PowerCommand::Off)]
         ));
-        assert!(up.actions(Some(false), Some(254)).is_empty());
+        assert!(up.actions(Some(false), Some(254), None).is_empty());
         // On at a fixed level.
         l.begin(LightingCommand::Startup(Some(1)), t0, NONE)
             .unwrap();
         l.set_startup_level(Some(200)).unwrap();
         let up = l.power_up(t0);
         assert!(matches!(
-            up.actions(Some(true), Some(254))[..],
+            up.actions(Some(true), Some(254), None)[..],
             [Action::Level(200)]
         ));
         assert!(matches!(
-            up.actions(Some(false), Some(254))[..],
+            up.actions(Some(false), Some(254), None)[..],
             [Action::Level(200), Action::Power(PowerCommand::On)]
         ));
         // Toggle from the previous state; minimum level is 1.
@@ -993,7 +1055,8 @@ mod tests {
             l.power_up(t0),
             PowerUp {
                 on: Some(true),
-                level: Some(1)
+                level: Some(1),
+                mireds: None
             }
         );
         assert!(
@@ -1006,7 +1069,8 @@ mod tests {
             fresh.power_up(t0),
             PowerUp {
                 on: None,
-                level: None
+                level: None,
+                mireds: None
             }
         );
     }
@@ -1018,6 +1082,7 @@ mod tests {
             timers: true,
             startup: false,
             startup_level: false,
+            startup_temperature: false,
         };
         let mut l = Light::new(parts, true, Saved::default(), t0, 0);
         assert!(
@@ -1031,13 +1096,15 @@ mod tests {
             l.power_up(t0),
             PowerUp {
                 on: None,
-                level: None
+                level: None,
+                mireds: None
             }
         );
         let parts = Parts {
             timers: false,
             startup: true,
             startup_level: false,
+            startup_temperature: false,
         };
         let mut l = Light::new(parts, true, Saved::default(), t0, 0);
         assert!(
@@ -1133,5 +1200,43 @@ mod tests {
         assert_eq!(identify_seconds(0xff), Some(0));
         assert_eq!(identify_seconds(0xfe), None);
         assert_eq!(identify_seconds(3), None);
+    }
+
+    #[test]
+    fn startup_colour_temperature_is_applied_only_to_a_lit_lamp_and_published() {
+        let t0 = Instant::now();
+        let parts = Parts {
+            timers: false,
+            startup: false,
+            startup_level: false,
+            startup_temperature: true,
+        };
+        let mut l = Light::new(parts, true, Saved::default(), t0, 0);
+        // Null: the previous colour temperature.
+        l.observe_mireds(250);
+        let up = l.power_up(t0);
+        assert_eq!(up.mireds, Some(250));
+        assert!(matches!(
+            up.actions(Some(true), None, Some(153))[..],
+            [Action::Color(ColorCommand::To { mireds: 250, .. })]
+        ));
+        assert!(up.actions(Some(true), None, Some(250)).is_empty());
+        assert!(up.actions(Some(false), None, Some(153)).is_empty());
+        let null: Vec<_> = l
+            .observations(t0)
+            .iter()
+            .map(|o| (o.cluster, o.attr, o.value))
+            .collect();
+        assert_eq!(null, [(0x300, 0x4010, Some(0xffff))]);
+        // A fixed value within the light's range.
+        assert!(l.set_startup_mireds(Some(500), (153, 370)).is_err());
+        l.set_startup_mireds(Some(370), (153, 370)).unwrap();
+        assert_eq!(l.power_up(t0).mireds, Some(370));
+        assert_eq!(l.observations(t0)[0].value, Some(370));
+        // A lamp that has its own setting keeps it.
+        let mut own = light(t0);
+        assert!(own.set_startup_mireds(Some(200), (153, 370)).is_err());
+        own.observe_mireds(200);
+        assert_eq!(own.power_up(t0).mireds, None);
     }
 }

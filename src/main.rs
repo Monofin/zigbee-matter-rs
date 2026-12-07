@@ -538,6 +538,12 @@ async fn main() -> Result<()> {
                     {
                         light.observe_level(level);
                     }
+                    if samples.get(&(ep, 0x300, 8)).and_then(|s| s.value).is_none_or(|mode| mode == 2)
+                        && let Some(mireds) = samples.get(&(ep, 0x300, 7)).and_then(|s| s.value)
+                        && let Ok(mireds) = u16::try_from(mireds)
+                    {
+                        light.observe_mireds(mireds);
+                    }
                     if let Some(sample) = samples.get(&(ep, 6, 0))
                         && let Some(value @ (0 | 1)) = sample.value
                         && light.seen().is_none_or(|at| at < sample.received)
@@ -547,8 +553,12 @@ async fn main() -> Result<()> {
                             owed.borrow_mut().entry(ep).or_default().push(action);
                         }
                         stale.push(ep);
-                    } else if light.parts.timers && samples.get(&(ep, 6, 0x4000)).is_none() {
-                        // A membership change dropped the published values.
+                    } else if !republished.borrow().contains_key(&ep)
+                        || light.parts.timers && samples.get(&(ep, 6, 0x4000)).is_none()
+                        || light.parts.startup_temperature
+                            && samples.get(&(ep, 0x300, 0x4010)).is_none()
+                    {
+                        // Due again, or a membership change dropped the values.
                         stale.push(ep);
                     }
                 }
@@ -842,6 +852,18 @@ async fn main() -> Result<()> {
                                 let light = em.lights.get_mut(&q.endpoint).expect("emulated");
                                 light.set_startup_level(value).map(|()| vec![Observation::known(8, 0x4000, light.startup_level().expect("emulated part"), Instant::now())])
                                     .and_then(|v| em.save_if_dirty().map(|()| v))
+                            }
+                            Operation::Color(matter_frontend::ColorCommand::Startup(value)) if routes.emulated.get(&q.endpoint).is_some_and(|p| p.startup_temperature) => {
+                                match routes.kinds[&q.endpoint].color().and_then(|c| c.temperature) {
+                                    None => Err(anyhow::anyhow!("colour temperature is not supported")),
+                                    Some(limits) => {
+                                        let mut em = emulation.borrow_mut();
+                                        let light = em.lights.get_mut(&q.endpoint).expect("emulated");
+                                        light.set_startup_mireds(value, (limits.min_mireds, limits.max_mireds))
+                                            .map(|()| vec![Observation::known(0x300, 0x4010, value.unwrap_or(u16::MAX), Instant::now())])
+                                            .and_then(|v| em.save_if_dirty().map(|()| v))
+                                    }
+                                }
                             }
                             Operation::IdentifyEffect(effect) if routes.emulated_effects.contains(&q.endpoint) => {
                                 match (emulation::identify_seconds(effect), routes.identify_peers.get(&q.endpoint)) {
@@ -1163,7 +1185,7 @@ async fn main() -> Result<()> {
                             let mut ups = power_ups.borrow_mut();
                             if ups.get(&ep).is_some_and(|&(_, due)| due <= now) { ups.remove(&ep).map(|(up, _)| up) } else { None }
                         };
-                        if let Some(up) = up.filter(|up| up.on.is_some() || up.level.is_some()) {
+                        if let Some(up) = up.filter(|up| up.on.is_some() || up.level.is_some() || up.mireds.is_some()) {
                             // Read what the lamp chose by itself before correcting it.
                             let peer = routes.power[&ep];
                             let mut seen = Vec::new();
@@ -1173,14 +1195,21 @@ async fn main() -> Result<()> {
                             if up.level.is_some() && let Ok(values) = dimming::refresh(&mut radio, &mut directory, peer, false, &mut sequence, until, &mut handle).await {
                                 seen.extend(values);
                             }
+                            if up.mireds.is_some() && let Some(mut features) = routes.kinds[&ep].color() {
+                                features.startup_temperature = false;
+                                if let Ok(values) = color::refresh(&mut radio, &mut directory, peer, features, &mut sequence, until, &mut handle).await {
+                                    seen.extend(values);
+                                }
+                            }
                             let now_on = seen.iter().find(|o| (o.cluster, o.attr) == (6, 0)).and_then(|o| o.value).map(|v| v == 1);
                             let now_level = seen.iter().find(|o| (o.cluster, o.attr) == (8, 0)).and_then(|o| o.value).and_then(|v| u8::try_from(v).ok());
+                            let now_mireds = seen.iter().find(|o| (o.cluster, o.attr) == (0x300, 7)).and_then(|o| o.value).and_then(|v| u16::try_from(v).ok());
                             tx.send_modify(|s| { let mut latest = latest.borrow_mut(); for &o in &seen { latest.merge(s, ep, o); } });
                             if now_on.is_none() {
                                 eprintln!("Emulated Lighting: endpoint {ep} did not answer after power-up; power-on settings not applied");
                             } else {
-                                let more = up.actions(now_on, now_level);
-                                eprintln!("Emulated Lighting: endpoint {ep} powered up {now_on:?}/{now_level:?}; applying {more:?}");
+                                let more = up.actions(now_on, now_level, now_mireds);
+                                eprintln!("Emulated Lighting: endpoint {ep} powered up {now_on:?}/{now_level:?}/{now_mireds:?}; applying {more:?}");
                                 actions.extend(more);
                             }
                         }

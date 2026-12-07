@@ -134,9 +134,17 @@ pub async fn read(
             .await
         }
         Function::Color => {
-            let Some(limits) = routes.kinds[&ep].color() else {
+            let Some(mut limits) = routes.kinds[&ep].color() else {
                 anyhow::bail!("endpoint has no color temperature control")
             };
+            // A bridge-owned startup setting is not read from the lamp.
+            if routes
+                .emulated
+                .get(&ep)
+                .is_some_and(|p| p.startup_temperature)
+            {
+                limits.startup_temperature = false;
+            }
             crate::color::refresh(
                 radio,
                 directory,

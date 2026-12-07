@@ -24,6 +24,7 @@ The services are judged in three groups, so the lamp keeps any group it has:
 | Timers and global scene | typed GlobalSceneControl/OnTime/OffWaitTime, write access to the timers, and received commands 0x40–0x42 |
 | Power-on state | typed StartUpOnOff with write access |
 | Power-on level (dimmable only) | typed StartUpCurrentLevel with write access and Level commands 0–7 |
+| Power-on colour temperature (colour temperature lights) | a StartUpColorTemperatureMireds value within the lamp's range (null or in range) |
 
 Identify TriggerEffect is emulated when the lamp does not list command 0x40 and
 its presentation is `light_output`. The bridge logs the emulated groups for each
@@ -53,6 +54,9 @@ changes only when the lamp confirms or reports it.
   only if the lamp ends up on. The bridge never guesses: if it did not know the
   state before, or the lamp does not answer, nothing is applied and the log
   says so.
+- **StartUpColorTemperatureMireds** is applied the same way, after the level:
+  a fixed value, or for null the colour temperature the lamp had before. It is
+  applied only if the lamp ends up on and is not already at that value.
 - **TriggerEffect** becomes a timed Identify: Blink 1 s, Okay 2 s, ChannelChange
   8 s, Breathe 15 s, StopEffect ends it, FinishEffect lets it end by itself.
 

@@ -444,11 +444,31 @@ impl Routes {
                                 "not an interviewed light"
                             );
                             if let Some(limits) = s.kind.color() {
+                                let physical = crate::color::classify_features(&report, &ep);
+                                // The lamp's own startup colour temperature, or
+                                // the bridge's when the source asks for it.
+                                let own = physical.is_some_and(|p| colour_subset(limits, p));
+                                let emulated_startup = !own
+                                    && s.emulate_lighting
+                                    && physical.is_some_and(|p| {
+                                        colour_subset(
+                                            limits,
+                                            matter_frontend::ColorFeatures {
+                                                startup_temperature: p.temperature.is_some(),
+                                                ..p
+                                            },
+                                        )
+                                    });
                                 ensure!(
-                                    crate::color::classify_features(&report, &ep)
-                                        .is_some_and(|physical| colour_subset(limits, physical)),
+                                    own || emulated_startup,
                                     "selected colour capabilities or physical startup setting were not established by interview"
                                 );
+                                if emulated_startup {
+                                    emulated
+                                        .entry(s.matter_endpoint)
+                                        .or_insert_with(crate::emulation::Parts::default)
+                                        .startup_temperature = true;
+                                }
                                 ensure!(
                                     routes
                                         .insert((ieee, s.endpoint, 0x300), s.matter_endpoint)
@@ -491,8 +511,13 @@ impl Routes {
                                 );
                                 lighting.insert(s.matter_endpoint, (ieee, s.endpoint));
                                 features.lighting.insert(s.matter_endpoint);
-                                emulated
-                                    .insert(s.matter_endpoint, physical.missing(s.kind.dimmable()));
+                                let parts = emulated
+                                    .entry(s.matter_endpoint)
+                                    .or_insert_with(crate::emulation::Parts::default);
+                                *parts = crate::emulation::Parts {
+                                    startup_temperature: parts.startup_temperature,
+                                    ..physical.missing(s.kind.dimmable())
+                                };
                             }
                             power.insert(s.matter_endpoint, (ieee, s.endpoint));
                         }
