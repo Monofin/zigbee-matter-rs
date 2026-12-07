@@ -532,7 +532,11 @@ pub async fn run(
         .filter(|p| p.candidate.awake != Some(false))
     {
         seq = seq.wrapping_add(1);
-        ask_address(link, p.candidate.ieee, seq).await?;
+        // The adapter has a small broadcast table: when it is full, ask again at the next reminder.
+        if let Err(e) = ask_address(link, p.candidate.ieee, seq).await {
+            println!("ADOPT address requests deferred: {e}");
+            break;
+        }
         asked.insert(seq);
     }
     let mut gave_up = Vec::new();
@@ -559,7 +563,10 @@ pub async fn run(
                 .filter(|p| p.candidate.awake != Some(false))
             {
                 seq = seq.wrapping_add(1);
-                ask_address(link, p.candidate.ieee, seq).await?;
+                if let Err(e) = ask_address(link, p.candidate.ieee, seq).await {
+                    println!("ADOPT address requests deferred: {e}");
+                    break;
+                }
                 asked.insert(seq);
             }
         }

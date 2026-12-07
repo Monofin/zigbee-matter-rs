@@ -64,25 +64,56 @@ pub fn classify(
             _ => (),
         }
     }
+    // A lamp that ignored both discovery requests (older ZLL firmware such as
+    // Hue) can only show its Lighting services through typed samples.
+    let silent = silent_discovery(report, ep.id);
     let onoff = ATTRIBUTES.iter().all(|&(attr, ty)| {
         attributes
             .get(&(6, attr))
             .is_some_and(|&(got, bytes)| got == ty && decode(attr, ty, bytes).is_some())
-    }) && [(0x4001, 0x21), (0x4002, 0x21), (0x4003, 0x30)]
-        .iter()
-        .all(|&(attr, ty)| access.contains(&(6, attr, ty)))
-        && commands.get(&6).is_some_and(|set| {
-            [0, 1, 2, 0x40, 0x41, 0x42]
-                .iter()
-                .all(|id| set.contains(id))
-        });
+    }) && (silent
+        || [(0x4001, 0x21), (0x4002, 0x21), (0x4003, 0x30)]
+            .iter()
+            .all(|&(attr, ty)| access.contains(&(6, attr, ty)))
+            && commands.get(&6).is_some_and(|set| {
+                [0, 1, 2, 0x40, 0x41, 0x42]
+                    .iter()
+                    .all(|id| set.contains(id))
+            }));
     let level = !ep.servers.contains(&8)
         || (matches!(attributes.get(&(8, 0x4000)), Some((0x20, [_])))
-            && access.contains(&(8, 0x4000, 0x20))
-            && commands
-                .get(&8)
-                .is_some_and(|set| (0..=7).all(|id| set.contains(&id))));
+            && (silent
+                || access.contains(&(8, 0x4000, 0x20))
+                    && commands
+                        .get(&8)
+                        .is_some_and(|set| (0..=7).all(|id| set.contains(&id)))));
     onoff && level
+}
+/// The interview asked this endpoint to discover both received commands and
+/// attribute access, and it answered neither for any cluster: the device does
+/// not implement discovery, which is different from denying a service.
+pub fn silent_discovery(
+    report: &ember_coordinator::interview_log::InterviewReport,
+    endpoint: u8,
+) -> bool {
+    use ember_coordinator::interview_log::Observation as Evidence;
+    let asked = |command: u8| {
+        report.entries.iter().any(|entry| {
+            matches!(&entry.observation,
+                Evidence::Request { endpoint: e, profile: 0x104, payload, .. }
+                if *e == endpoint
+                    && payload.len() >= 3
+                    && payload[0] & 0x07 == 0
+                    && payload[2] == command)
+        })
+    };
+    asked(0x11)
+        && asked(0x15)
+        && !report.entries.iter().any(|entry| {
+            matches!(&entry.observation,
+                Evidence::CommandsReceived { endpoint: e, .. }
+                | Evidence::AttributeAccess { endpoint: e, .. } if *e == endpoint)
+        })
 }
 fn decode(attr: u16, ty: u8, data: &[u8]) -> Option<i32> {
     match (attr, ty, data) {
@@ -468,6 +499,75 @@ mod tests {
                 Evidence::CommandsReceived { cluster: 6, .. }
             )
         });
+        assert!(!classify(&report, &ep));
+    }
+    #[test]
+    fn a_lamp_that_ignores_discovery_is_judged_by_its_typed_samples() {
+        use ember_coordinator::interview_log::{
+            AttributeResult, Entry, InterviewReport, Observation as Evidence,
+        };
+        let ep = zigbee_devices::Endpoint {
+            id: 11,
+            profile: 0x104,
+            servers: &[6, 8],
+            clients: &[],
+        };
+        let entry = |observation| Entry {
+            unix_ms: 0,
+            observation,
+        };
+        let request = |cluster, command| {
+            entry(Evidence::Request {
+                sequence: 0,
+                profile: 0x104,
+                endpoint: 11,
+                cluster,
+                payload: vec![0x10, 0, command, 0, 64, 1],
+            })
+        };
+        let mut report = InterviewReport {
+            finished: true,
+            entries: vec![],
+        };
+        for &(attr, ty) in &ATTRIBUTES {
+            let bytes = match attr {
+                0 | 0x4000 => vec![1],
+                0x4003 => vec![255],
+                _ => vec![0, 0],
+            };
+            report.entries.push(entry(Evidence::Attribute {
+                sequence: 0,
+                endpoint: 11,
+                cluster: 6,
+                attribute: attr,
+                result: AttributeResult::Value {
+                    data_type: ty,
+                    bytes,
+                },
+            }));
+        }
+        report.entries.push(entry(Evidence::Attribute {
+            sequence: 0,
+            endpoint: 11,
+            cluster: 8,
+            attribute: 0x4000,
+            result: AttributeResult::Value {
+                data_type: 0x20,
+                bytes: vec![254],
+            },
+        }));
+        // Never asked: no evidence either way.
+        assert!(!classify(&report, &ep));
+        report.entries.push(request(6, 0x11));
+        assert!(!classify(&report, &ep));
+        report.entries.push(request(6, 0x15));
+        assert!(classify(&report, &ep));
+        // A partial answer is a real answer: missing Lighting commands now count.
+        report.entries.push(entry(Evidence::CommandsReceived {
+            endpoint: 11,
+            cluster: 6,
+            commands: vec![0, 1, 2],
+        }));
         assert!(!classify(&report, &ep));
     }
 }

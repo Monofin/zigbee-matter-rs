@@ -199,7 +199,8 @@ impl Routes {
                         matches!(&entry.observation,
                         Observation::CommandsReceived {endpoint,cluster:3,commands}
                         if *endpoint==s.endpoint && commands.contains(&0x40))
-                    }) {
+                    }) || crate::lighting::silent_discovery(&report, s.endpoint)
+                    {
                         features.identification_effects.insert(s.matter_endpoint);
                     }
                     wanted.insert((s.endpoint, 3));
