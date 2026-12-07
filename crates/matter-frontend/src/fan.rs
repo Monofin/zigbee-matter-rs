@@ -23,6 +23,26 @@ use tokio::sync::{Mutex, watch};
 
 const INTENTS_KEY: u16 = VENDOR_KEYS_START + 2;
 
+pub(crate) fn load_intents(
+    kv: impl rs_matter::persist::KvBlobStoreAccess,
+) -> Result<BTreeMap<u16, u8>, Error> {
+    Ok(Persist::strict(kv)
+        .load(INTENTS_KEY, |buf| {
+            if buf.first() != Some(&1) || (buf.len() - 1) % 3 != 0 {
+                return Err(ErrorCode::InvalidData.into());
+            }
+            let mut values = BTreeMap::new();
+            for entry in buf[1..].chunks_exact(3) {
+                let ep = u16::from_le_bytes([entry[0], entry[1]]);
+                if entry[2] > 100 || values.insert(ep, entry[2]).is_some() {
+                    return Err(ErrorCode::InvalidData.into());
+                }
+            }
+            Ok(values)
+        })?
+        .unwrap_or_default())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FanSequence {
@@ -210,22 +230,7 @@ impl fan::ClusterAsyncHandler for Fan<'_> {
     fn lifecycle(&self, ctx: impl HandlerContext, op: LifecycleOp) -> Result<(), Error> {
         match op {
             LifecycleOp::Startup => {
-                let saved = Persist::strict(ctx.kv())
-                    .load(INTENTS_KEY, |buf| {
-                        if buf.first() != Some(&1) || (buf.len() - 1) % 3 != 0 {
-                            return Err(ErrorCode::InvalidData.into());
-                        }
-                        let mut values = BTreeMap::new();
-                        for entry in buf[1..].chunks_exact(3) {
-                            let ep = u16::from_le_bytes([entry[0], entry[1]]);
-                            if entry[2] > 100 || values.insert(ep, entry[2]).is_some() {
-                                return Err(ErrorCode::InvalidData.into());
-                            }
-                        }
-                        Ok(values)
-                    })?
-                    .unwrap_or_default();
-                *self.intents.borrow_mut() = saved;
+                *self.intents.borrow_mut() = load_intents(ctx.kv())?;
             }
             LifecycleOp::FactoryReset => {
                 Persist::strict(ctx.kv()).remove(INTENTS_KEY)?;

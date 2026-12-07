@@ -51,6 +51,12 @@ async def verify(controllers, node, phase, root):
                     assert len(matches) == 1, matches
                     return matches[0], before, int(time.time())
                 await asyncio.sleep(.02)
+    # Valid Query Next Image, including hardware version. Unavailable is a
+    # specific OTA response even when the client disabled default responses.
+    ota, _, _ = await request(20, 0x19, bytes.fromhex("11a1010134120100020000000300"))
+    assert ota == bytes.fromhex("19a10298"), ota
+    malformed, _, _ = await request(20, 0x19, bytes.fromhex("11a20101"))
+    assert malformed == bytes.fromhex("18a20b0180"), malformed
     reply, before, after = await request(20, 10, bytes([0x10, 0xc1, 0, 0, 0, 1, 0, 7, 0]))
     assert reply[:3] == bytes([0x18, 0xc1, 1]), reply
     utc = int.from_bytes(reply[7:11], "little") + 946684800
@@ -79,4 +85,4 @@ async def verify(controllers, node, phase, root):
     for ctrl in controllers:
         value = await ctrl.ReadAttribute(node, [(20, C.OnOff.Attributes.OnOff)])
         assert value[20][C.OnOff][C.OnOff.Attributes.OnOff] is True
-    print(f"PASS {phase} peer services: Time, Tuya clock/status/alternate report ACK, profile refusal, preserved sequences; concurrent Matter command and both fabrics remain usable", flush=True)
+    print(f"PASS {phase} peer services: OTA no-image reply, Time, Tuya clock/status/alternate report ACK, profile refusal, preserved sequences; concurrent Matter command and both fabrics remain usable", flush=True)

@@ -636,7 +636,12 @@ impl BasicInfoSettings {
     pub fn load_persist<S: KvBlobStoreAccess>(&mut self, kv: S) -> Result<(), Error> {
         self.reset();
 
-        if Persist::new(kv)
+        let mut persistence = if cfg!(feature = "strict-fabric-storage") {
+            Persist::strict(kv)
+        } else {
+            Persist::new(kv)
+        };
+        if persistence
             .load(BASIC_INFO_KEY, |data| self.load(data))?
             .is_some()
         {

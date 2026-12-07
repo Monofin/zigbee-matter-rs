@@ -72,6 +72,10 @@ impl Projection {
                         .is_some_and(|v| (1..=1500).contains(&v))),
             "invalid radar hold-time default"
         );
+        ensure!(
+            binding.property != "backlight_mode" || kind != Kind::OnOffLight,
+            "Tuya backlight_mode is a setting, not a Matter luminaire. Use kind mode_select; if this endpoint was commissioned as on_off_light, allocate a new Matter endpoint ID and reassign its automation before retiring the old tile"
+        );
         let eligible = match (binding.property.as_str(), kind, device.family()) {
             ("configuration", Kind::DeviceConfiguration(mask), _) => {
                 mask != 0 && mask == configuration_mask(device)
@@ -84,7 +88,7 @@ impl Projection {
                 Family::MeteredSwitch | Family::DoubleSocket,
             )
             | ("child_lock", Kind::ModeSelect, Family::DoubleSocket)
-            | ("backlight_mode", Kind::OnOffLight, Family::MeteredSwitch | Family::DoubleSocket) => {
+            | ("backlight_mode", Kind::ModeSelect, Family::MeteredSwitch | Family::DoubleSocket) => {
                 true
             }
             ("state", Kind::Outlet, Family::MeteredSwitch)
@@ -139,6 +143,7 @@ impl Projection {
             "temperature_unit" => "Display temperature unit",
             "power_on_behavior" => "Power-on behaviour",
             "child_lock" => "Child lock",
+            "backlight_mode" => "Indicator light",
             _ => return None,
         }
         .into();
@@ -440,10 +445,16 @@ impl Routes {
         operation: matter_frontend::Operation,
     ) -> Vec<matter_frontend::AttributePath> {
         use matter_frontend::Operation;
-        let Some(source) = self.0.get(&endpoint).and_then(|p| p.first()) else {
+        let source = match operation {
+            Operation::Power(_) => self.power(endpoint),
+            Operation::Configure { .. } => self.configuration(endpoint),
+            _ => self.setting(endpoint),
+        };
+        let Some(source) = source else {
             return vec![];
         };
         let name = match operation {
+            Operation::Power(_) => source.property.as_str(),
             Operation::SelectMode(_) if source.kind == Kind::ModeSelect => source.property.as_str(),
             Operation::Sensitivity(_) => "radar_sensitivity",
             Operation::HoldTime(_) => "fading_time",
@@ -457,6 +468,7 @@ impl Routes {
         for (&id, ports) in &self.0 {
             for p in ports.iter().filter(|p| p.peer == source.peer) {
                 match p.kind {
+                    Kind::Outlet | Kind::OnOffLight if p.property == name => paths.push((id, 6, 0)),
                     Kind::ModeSelect if p.property == name => paths.push((id, 0x50, 3)),
                     Kind::DeviceConfiguration(mask) => {
                         if let Some((index, _)) = config::FIELDS
@@ -573,7 +585,7 @@ pub fn coverage(device: Device) -> Vec<serde_json::Value> {
             (Family::Soil, "battery" | "battery_state") => Some("Power Source: percentage and advisory charge level"),
             (Family::Soil, "temperature_unit") | (Family::MeteredSwitch | Family::DoubleSocket, "power_on_behavior")
                 | (Family::DoubleSocket, "child_lock") => Some("Mode Select"),
-            (Family::MeteredSwitch | Family::DoubleSocket, "backlight_mode") => Some("On/Off indicator light"),
+            (Family::MeteredSwitch | Family::DoubleSocket, "backlight_mode") => Some("Mode Select: indicator off/on"),
             (Family::Radar, "presence" | "fading_time") => Some("Occupancy Sensing; whole-second HoldTime requires an evidenced default"),
             (Family::Radar, "radar_sensitivity") => Some("Boolean State Configuration"),
             (Family::Radar, "illuminance") => Some("Illuminance Measurement"),
@@ -598,26 +610,16 @@ fn observed_values(
     device: Device,
     frame: Frame<'_>,
 ) -> Result<serde_json::Map<String, serde_json::Value>> {
-    if device.family() == Family::Cover && device.accepts(frame) {
-        for dp in zigbee_devices::tuya::decode(
-            frame
-                .payload
-                .get(2..)
-                .ok_or_else(|| anyhow::anyhow!("missing MCU transaction"))?,
-        )? {
-            if matches!(dp.id, 2 | 3) && dp.kind == 2 {
-                let bytes: [u8; 4] = dp.bytes.try_into()?;
-                ensure!(u32::from_be_bytes(bytes) <= 100, "invalid cover position");
-            }
-        }
-    }
+    let arrival = if device.family() == Family::Cover && device.accepts(frame) {
+        crate::tuya_cover::arrived(frame)?
+    } else {
+        None
+    };
     let mut values = device.observe(frame)?;
     if device.family() == Family::Cover {
         values.remove("position");
         values.remove("state");
-        if device.accepts(frame)
-            && let Some(position) = crate::tuya_cover::arrived(frame)?
-        {
+        if let Some(position) = arrival {
             values.insert("position".into(), serde_json::json!(position));
         }
     }
@@ -906,6 +908,83 @@ mod tests {
         );
     }
     #[test]
+    fn indicator_uncertainty_spans_standard_and_configuration_views_only() {
+        let maker = "_TZE284_lq0ffndf";
+        let mut routes = Routes::default();
+        routes
+            .insert(10, p(maker, "state_left", Kind::Outlet))
+            .unwrap();
+        routes
+            .insert(11, p(maker, "backlight_mode", Kind::ModeSelect))
+            .unwrap();
+        let device = p(maker, "backlight_mode", Kind::ModeSelect).device;
+        routes
+            .insert(
+                12,
+                p(
+                    maker,
+                    "configuration",
+                    Kind::DeviceConfiguration(configuration_mask(device)),
+                ),
+            )
+            .unwrap();
+        let mut other = p(maker, "backlight_mode", Kind::ModeSelect);
+        other.peer.0 = 2;
+        routes.insert(13, other).unwrap();
+        let expected = vec![(11, 0x50, 3), (12, config::CLUSTER_ID, 10)];
+        assert_eq!(
+            routes.affected_setting(11, matter_frontend::Operation::SelectMode(1)),
+            expected
+        );
+        assert_eq!(
+            routes.affected_setting(
+                12,
+                matter_frontend::Operation::Configure {
+                    field: 10,
+                    value: 1
+                }
+            ),
+            expected
+        );
+        assert_eq!(
+            routes.affected_setting(10, matter_frontend::Operation::Power(PowerCommand::On)),
+            vec![(10, 6, 0)]
+        );
+    }
+    #[test]
+    fn indicator_is_a_reviewed_setting_and_rejects_a_false_luminaire_contract() {
+        for maker in ["_TZE284_lq0ffndf", "_TZE200_gbagoilo"] {
+            let ep = Endpoint {
+                id: 1,
+                profile: 0x104,
+                servers: &[CLUSTER],
+                clients: &[],
+            };
+            // Only the reviewed family-specific DP profile determines support.
+            let device = Device::resolve(maker, "TS0601", &ep).unwrap().unwrap();
+            assert!(matches!(
+                device.family(),
+                Family::MeteredSwitch | Family::DoubleSocket
+            ));
+            let binding = Binding {
+                property: "backlight_mode".into(),
+                radar_hold_time_default: None,
+            };
+            assert!(
+                Projection::new((1, 1), &ep, maker, "TS0601", &binding, Kind::OnOffLight).is_err()
+            );
+            let projection =
+                Projection::new((1, 1), &ep, maker, "TS0601", &binding, Kind::ModeSelect).unwrap();
+            let definition = projection.mode_definition().unwrap();
+            assert_eq!(definition.description, "Indicator light");
+            assert_eq!(definition.labels, ["OFF", "ON"]);
+            assert_eq!(projection.value(&json!("OFF")), Some(0));
+            assert_eq!(projection.value(&json!("ON")), Some(1));
+            assert_eq!(projection.value(&json!("status")), None);
+        }
+    }
+
+    #[test]
     fn projections_preserve_units_and_reject_misleading_aliases() {
         let soil = p(
             "_TZE284_oitavov2",
@@ -1074,6 +1153,8 @@ mod tests {
             bytes.extend(raw.to_be_bytes());
             assert!(observed_values(device, Frame::decode(&bytes).unwrap()).is_err());
         }
+        let wrong_kind = [0x19, 1, 2, 0, 1, 3, 4, 0, 1, 100];
+        assert!(observed_values(device, Frame::decode(&wrong_kind).unwrap()).is_err());
         let normal = [0x19, 1, 2, 0, 1, 3, 2, 0, 4, 0, 0, 0, 100];
         assert_eq!(
             observed_values(device, Frame::decode(&normal).unwrap()).unwrap()["position"],

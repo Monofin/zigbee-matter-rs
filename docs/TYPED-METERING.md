@@ -13,12 +13,18 @@ active power, and importing energy is independent of exporting it.
 | RMSVoltage | ElectricalPowerMeasurement.RMSVoltage | mV |
 | RMSCurrent | ElectricalPowerMeasurement.RMSCurrent | mA |
 | ACFrequency | ElectricalPowerMeasurement.Frequency | mHz |
+| PowerFactor | ElectricalPowerMeasurement.PowerFactor | hundredths of a percent |
+| DCVoltage | ElectricalPowerMeasurement.Voltage | mV |
+| DCCurrent | ElectricalPowerMeasurement.ActiveCurrent | mA |
+| DCPower | ElectricalPowerMeasurement.ActivePower | mW |
 | CurrentSummationDelivered | ElectricalEnergyMeasurement.CumulativeEnergyImported | mWh |
 | CurrentSummationReceived | ElectricalEnergyMeasurement.CumulativeEnergyExported | mWh |
 
 The [Matter 1.4.2 application specification](https://csa-iot.org/wp-content/uploads/2025/08/3-27350_matter-1-4-2-adopted-application-cluster-specification.pdf#page=236)
 defines these distinct types and milli-units. Frequency additionally has a
-0–1,000,000 mHz range. Calibration ranges and absolute error are declared per
+0–1,000,000 mHz range. Power factor preserves signed -100% through +100%,
+converting Zigbee integer percent to Matter hundredths of a percent without
+applying an unrelated power scale. Calibration ranges and absolute error are declared per
 quantity, in that quantity's units. Imported and exported cumulative energy
 share one cluster accuracy declaration, so their configured calibrations must
 agree.
@@ -50,6 +56,25 @@ numbers are synthetic test inputs, not accuracy claims for real products.
 The native run also writes `ha-typed-meters-<phase>.json`. Run
 `qualification/ha_typed_meters.py` against that capture inside the pinned HA image
 with networking disabled. It uses HA's actual Matter discovery and sensor
-implementations to check all 18 quantity/direction/phase entities, their units,
+implementations to check the 21 AC quantity/direction/phase entities and the
+three DC entities in the separate `ha-dc-meters-<phase>.json` capture, their units,
 state classes, state updates and identities. This consumer check does not qualify
 the live Matter websocket transport, HA dashboard rendering or Apple Home UI.
+
+DC sources use the same reusable quantity interface with an explicit mode, for
+example `{"electrical_measurement":{"quantity":"voltage","power_mode":"dc",
+"accuracy":{"minimum":-50000,"maximum":50000,"fixed_max":100}}}`.
+Those illustrative accuracy values are not a calibration for a real instrument.
+Co-locate a calibrated `active_power` source as required by Matter. The bridge
+reads Zigbee MeasurementType bit 6 with every DC sample and its DC multiplier
+and divisor. An absent DC bit, unsigned sample, sentinel, lost response, or
+invalid ratio yields unknown. No AC phase, RMS reading, frequency or reactive
+quantity is fabricated. AC and DC sources cannot be mixed on one endpoint; a
+single physical endpoint currently selects one of those measurement modes.
+Existing configurations without `power_mode` retain AC behavior.
+
+`runtime_trial.sh meter` runs just AC/DC native qualification, including both
+independent fabrics and a restart from a copied backup. The DC fixture verifies
+DirectCurrent metadata and exact signed mV/mA/mW values. The pinned HA consumer
+uses its ordinary voltage, active-current, power and power-factor sensor classes;
+Apple Home presentation still requires a physical controller/UI check.

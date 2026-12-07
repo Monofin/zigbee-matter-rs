@@ -26,7 +26,7 @@ Apple Home or Home Assistant interoperability.
 | Radar | `fading_time` | Occupancy HoldTime, whole seconds 1–1500; requires an evidenced default |
 | Radar | `illuminance` | Illuminance Measurement; lux converted to the standard logarithmic value |
 | Both metered families | `power_on_behavior` | Mode Select: off/on/previous, without claiming unsupported OnOff Lighting commands |
-| Both metered families | `backlight_mode` | Separate On/Off indicator-light endpoint |
+| Both metered families | `backlight_mode` | Mode Select indicator setting with reviewed OFF/ON choices |
 | Both metered families | `voltage` | Electrical Power Measurement Voltage in mV, with independent calibration and co-located ActivePower |
 | Double socket | `child_lock` | Mode Select: unlocked/locked; does not pretend to be a door lock or outlet |
 | Legacy covers | `position`, open/close/stop, reversal | Standard Window Covering controls; target and arrival kept separate; [limitations](TUYA-COVERS.md) |
@@ -225,10 +225,25 @@ choices. The Tuya adapter derives those choices from the shared reviewed profile
 The order is part of the mode identity and is never alphabetically sorted.
 
 Use a separate endpoint with `kind: "mode_select"` and a `tuya.property` of
-`temperature_unit`, `power_on_behavior` or `child_lock`. Use
-`kind: "on_off_light"` and `tuya.property: "backlight_mode"` for the physical
-indicator. Their component identity prevents silently exchanging one setting
-for another under an existing Matter endpoint.
+`temperature_unit`, `power_on_behavior`, `child_lock` or `backlight_mode`.
+The indicator setting exposes the reviewed `OFF`/`ON` choices; it does not
+claim to be a luminaire with global-scene, timed-off or startup-lighting services.
+Its component identity prevents silently exchanging settings under an existing
+Matter endpoint.
+
+Earlier prototypes exposed `backlight_mode` as `on_off_light`. That configuration
+now fails with an actionable migration error, rather than silently changing an
+existing accessory. For a commissioned installation, allocate a fresh unused
+endpoint ID for the Mode Select setting, reassign its controller automations, and
+retire the old tile. The identity ledger retains the old ID as reserved and
+records presentation in version 4; versions 2/3 identify old backlight components
+as the previous light presentation. Reusing that ID as Mode Select is rejected.
+Back up the manifest and endpoint ledger before deliberately migrating. An
+uncommissioned fresh instance can use Mode Select directly.
+
+Home Assistant consumption is qualified separately from native Matter command
+coverage. Apple Home's UI support for generic Mode Select remains unverified;
+this mapping does not claim to preserve an Apple light tile.
 
 The radar's existing `presence` endpoint automatically acquires its standard
 sensitivity configuration. To expose HoldTime, additionally set

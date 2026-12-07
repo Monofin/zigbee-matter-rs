@@ -18,6 +18,8 @@ os.mkfifo(control, 0o600)
 queue = collections.deque()
 peers = Peers(directory)
 policies = {}
+radio_config = {0x19: 2, 0x11: 32}
+tx_power = 0
 extended = bytes(range(1, 9))
 pan = b"\x34\x12"
 rx = tx = 0
@@ -44,7 +46,7 @@ def send(control, data=b""):
 
 
 def command(request):
-    global online, ready
+    global online, ready, tx_power
     if len(request) == 4 and request[1:3] == b"\0\0":
         queue.append(bytes([request[0], 0x80, 0, 13, 2, 0x40, 0x74]))
         return
@@ -57,8 +59,12 @@ def command(request):
     if ident == 0x102:
         value += (16).to_bytes(4,"little") + pan + bytes([0,20,2,1,0,0]) + extended
     elif ident == 0x52:
-        assert args == bytes([0x19])
-        value += bytes([2,0])
+        value += radio_config[args[0]].to_bytes(2, "little")
+    elif ident == 0x53:
+        if args[0] in radio_config:
+            radio_config[args[0]] = int.from_bytes(args[1:], "little")
+    elif ident == 0x99:
+        tx_power = args[0]
     elif ident == 0x55:
         policies[args[0]] = args[1]
     elif ident == 0x56:
@@ -69,7 +75,7 @@ def command(request):
         online = True
         after.append(bytes([0,0x90,1,0x19,0,0x90]))
     elif ident == 0x28:
-        value += bytes([1]) + extended + pan + bytes([0,20,0,0,0,0]) + (1<<20).to_bytes(4,"little")
+        value += bytes([1]) + extended + pan + bytes([tx_power,20,0,0,0,0]) + (1<<20).to_bytes(4,"little")
     elif ident == 0x26:
         value = (0x8877665544332211).to_bytes(8, "little")
     elif ident == 0x27:
@@ -132,6 +138,9 @@ with os.fdopen(os.open(control, os.O_RDWR), "rb", buffering=0) as commands:
             elif fields[0] == "zcl-ep":
                 _, short, endpoint, cluster, payload = fields
                 queue.append(incoming(int(short,0),int(endpoint,0),int(cluster,0),bytes.fromhex(payload)))
+            elif fields[0] == "zcl-to":
+                _, short, endpoint, destination, cluster, payload = fields
+                queue.append(incoming(int(short,0),int(endpoint,0),int(cluster,0),bytes.fromhex(payload),int(destination,0)))
             elif fields[0] == "drop_reply":
                 peers.drop_reply = tuple(int(word, 0) for word in fields[1:])
             elif fields[0] == "zcl":

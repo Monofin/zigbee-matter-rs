@@ -51,7 +51,7 @@ use rs_matter::{
     Matter, clusters, devices,
     dm::{
         Async, Cluster, DataModel, Dataver, EmptyHandler, Endpoint, HandlerContext, InvokeContext,
-        Node, ReadContext,
+        Node, ReadContext, WriteContext,
         clusters::{
             decl::{
                 bridged_device_basic_information as basic, flow_measurement as flow,
@@ -414,6 +414,8 @@ pub fn endpoints<'a>(
 }
 
 struct Basic<'a> {
+    labels: std::cell::RefCell<crate::labels::Labels<'a>>,
+    names: &'a BTreeMap<u16, (String, String)>,
     view: Rc<View>,
     instance: &'a str,
     kinds: &'a BTreeMap<u16, Kind>,
@@ -423,7 +425,7 @@ struct Basic<'a> {
 impl basic::ClusterHandler for Basic<'_> {
     const CLUSTER: Cluster<'static> = basic::FULL_CLUSTER
         .with_features(0)
-        .with_attrs(with!(required;basic::AttributeId::UniqueID|basic::AttributeId::Reachable))
+        .with_attrs(with!(required;basic::AttributeId::UniqueID|basic::AttributeId::Reachable|basic::AttributeId::NodeLabel|basic::AttributeId::VendorName|basic::AttributeId::ProductName))
         .with_cmds(with!());
     fn dataver(&self) -> u32 {
         self.view.basic_version.get()
@@ -437,6 +439,41 @@ impl basic::ClusterHandler for Basic<'_> {
             .reachable
             .borrow()
             .contains(&ctx.attr().endpoint_id))
+    }
+    fn node_label<P: TLVBuilderParent>(
+        &self,
+        ctx: impl ReadContext,
+        out: Utf8StrBuilder<P>,
+    ) -> Result<P, Error> {
+        Ok(out.set(self.labels.borrow().get(ctx.attr().endpoint_id))?)
+    }
+    fn set_node_label(&self, ctx: impl WriteContext, value: &str) -> Result<(), Error> {
+        use rs_matter::persist::KvBlobStoreAccess;
+        let ep = ctx.attr().endpoint_id;
+        ctx.kv()
+            .access(|store, scratch| self.labels.borrow_mut().set(ep, value, store, scratch))
+    }
+    fn vendor_name<P: TLVBuilderParent>(
+        &self,
+        ctx: impl ReadContext,
+        out: Utf8StrBuilder<P>,
+    ) -> Result<P, Error> {
+        let name = self
+            .names
+            .get(&ctx.attr().endpoint_id)
+            .map_or("", |n| n.0.as_str());
+        Ok(out.set(name)?)
+    }
+    fn product_name<P: TLVBuilderParent>(
+        &self,
+        ctx: impl ReadContext,
+        out: Utf8StrBuilder<P>,
+    ) -> Result<P, Error> {
+        let name = self
+            .names
+            .get(&ctx.attr().endpoint_id)
+            .map_or("", |n| n.1.as_str());
+        Ok(out.set(name)?)
     }
     fn unique_id<P: TLVBuilderParent>(
         &self,
@@ -461,6 +498,7 @@ impl basic::ClusterHandler for Basic<'_> {
         let mut readiness =
             crate::notifications::Readiness::new(self.kinds.keys().flat_map(|&ep| {
                 (4..=14)
+                    .chain([17])
                     .map(move |attr| (ep, 0x90, attr))
                     .chain([0, 1, 2, 3, 4, 7, 0x4000].map(move |attr| (ep, 0x300, attr)))
             }));
@@ -610,8 +648,11 @@ pub fn handlers<'a>(
     endpoints: &'a [Endpoint<'a>],
     kinds: &'a BTreeMap<u16, Kind>,
     identify_types: &'a BTreeMap<u16, Presentation>,
+    labels: crate::labels::Labels<'a>,
+    names: &'a BTreeMap<u16, (String, String)>,
     meters: &'a crate::meter::Calibrations,
     voltages: &'a BTreeMap<u16, crate::Accuracy>,
+    power_modes: &'a BTreeMap<u16, crate::PowerMode>,
     batteries: &'a BTreeMap<u16, crate::Battery>,
     modes: &'a BTreeMap<u16, crate::modes::Definition>,
     radar: &'a BTreeMap<u16, crate::radar::Settings>,
@@ -626,7 +667,12 @@ pub fn handlers<'a>(
     let requests = crate::Commands::new(requests);
     let view = Rc::new(View {
         projected: watch::channel(0).0,
-        scenes: Rc::new(crate::scenes_core::ScenesState::new()),
+        scenes: Rc::new(crate::scenes_core::ScenesState::for_endpoints(
+            endpoints
+                .iter()
+                .filter(|ep| ep.clusters.iter().any(|cluster| cluster.id == SCENES.id))
+                .map(|ep| ep.id),
+        )),
         reachable: Default::default(),
         energy_seconds: Default::default(),
         values: Default::default(),
@@ -687,6 +733,8 @@ pub fn handlers<'a>(
             .chain(
                 |e, c| e >= 2 && c == Basic::CLUSTER.id,
                 Async(basic::HandlerAdaptor(Basic {
+                    labels: std::cell::RefCell::new(labels),
+                    names,
                     view: view.clone(),
                     input:input.clone(),
                     kinds,
@@ -694,9 +742,9 @@ pub fn handlers<'a>(
                     freshness,
                 })),
             )
-            .chain(|e,c| e>=2 && c==power_topology::FULL_CLUSTER.id,Async(power_topology::HandlerAdaptor(Electrical{view:view.clone(),kinds,meters,voltages})))
-            .chain(|e,c| e>=2 && c==electrical_power::FULL_CLUSTER.id,Async(electrical_power::HandlerAdaptor(Electrical{view:view.clone(),kinds,meters,voltages})))
-            .chain(|e,c| e>=2 && c==electrical_energy::FULL_CLUSTER.id,Async(electrical_energy::HandlerAdaptor(Electrical{view:view.clone(),kinds,meters,voltages})))
+            .chain(|e,c| e>=2 && c==power_topology::FULL_CLUSTER.id,Async(power_topology::HandlerAdaptor(Electrical{view:view.clone(),kinds,meters,voltages,power_modes})))
+            .chain(|e,c| e>=2 && c==electrical_power::FULL_CLUSTER.id,Async(electrical_power::HandlerAdaptor(Electrical{view:view.clone(),kinds,meters,voltages,power_modes})))
+            .chain(|e,c| e>=2 && c==electrical_energy::FULL_CLUSTER.id,Async(electrical_energy::HandlerAdaptor(Electrical{view:view.clone(),kinds,meters,voltages,power_modes})))
             .chain(|e,c| e >= 2 && c == air_quality::FULL_CLUSTER.id, Async(air_quality::HandlerAdaptor(Overall(view.clone()))))
             .chain(|e,c| e >= 2 && c == co::FULL_CLUSTER.id, Async(co::HandlerAdaptor(Concentration(view.clone()))))
             .chain(|e,c| e >= 2 && c == co2::FULL_CLUSTER.id, Async(co2::HandlerAdaptor(Concentration(view.clone()))))

@@ -1,21 +1,9 @@
-use crate::registry::{Device, Registry};
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
-    io::{self, BufReader, BufWriter, Write},
+    io,
     path::{Path, PathBuf},
 };
-
-// Reserved inside a bridge-owned state directory. Only the lock holder uses it.
-const PENDING: &str = "devices.json.pending";
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Snapshot {
-    version: u8,
-    devices: Vec<Device>,
-}
 
 // Open first and check the returned handle. A pathname check before open
 // would race replacement and a blocking FIFO open could wait for a peer.
@@ -48,12 +36,6 @@ fn create_state_directory(path: &Path) -> io::Result<()> {
         Err(e) => return Err(e),
     }
     File::open(parent)?.sync_all()
-}
-
-fn decode_registry(file: File) -> Result<Registry> {
-    let s: Snapshot = serde_json::from_reader(BufReader::new(file))?;
-    ensure!(s.version == 1, "unsupported device store version");
-    Registry::from_snapshot(s.devices)
 }
 
 /// Only the process that acquired this lock may release it. A forked child
@@ -105,22 +87,15 @@ pub struct Store {
     root: PathBuf,
     lock: std::sync::Arc<StoreLock>,
     ias: Option<crate::ias::EnrollmentStore>,
-    registry: Registry,
-    writable: bool,
 }
 impl Store {
-    /// Hold a shared lock across an offline read of names and member records.
+    /// Hold a shared lock across an offline read of the state directory.
     /// Inspection cannot create a state directory or perform crash recovery.
-    pub fn inspect<T>(root: &Path, read: impl FnOnce(&Registry) -> Result<T>) -> Result<T> {
+    pub fn inspect<T>(root: &Path, read: impl FnOnce() -> Result<T>) -> Result<T> {
         let lock = open_regular(&root.join("bridge.lock"), File::options().read(true))?;
         lock.try_lock_shared().context("staged state is in use")?;
         let _guard = StoreLock::acquired(lock);
-        let registry = match open_regular(&root.join("devices.json"), File::options().read(true)) {
-            Ok(file) => decode_registry(file)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Registry::default(),
-            Err(e) => return Err(e.into()),
-        };
-        read(&registry)
+        read()
     }
 
     pub fn open(root: &Path) -> Result<Self> {
@@ -142,28 +117,10 @@ impl Store {
             Err(TryLockError::Error(err)) => return Err(err).context("locking bridge.lock"),
         }
         let lock = StoreLock::acquired(lock);
-        let registry = match open_regular(&root.join("devices.json"), File::options().read(true)) {
-            Ok(file) => decode_registry(file)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Registry::default(),
-            Err(e) => return Err(e).context("opening devices.json"),
-        };
-        // A crash before rename can leave an incomplete staging file. Only
-        // the committed snapshot above is authoritative. Reclaim staging
-        // under the lock, after validating that snapshot.
-        match fs::remove_file(root.join(PENDING)) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e).context("reclaiming pending snapshot"),
-        }
-        File::open(&root)?
-            .sync_all()
-            .context("confirming recovered directory state")?;
         Ok(Self {
             root,
             lock: std::sync::Arc::new(lock),
             ias: None,
-            registry,
-            writable: true,
         })
     }
     /// The enrollment writer shares this lock and cannot outlive its authority.
@@ -182,44 +139,6 @@ impl Store {
             "store was acquired by another process"
         );
         crate::interview_log::InterviewLog::create(&self.root)
-    }
-    pub fn registry(&self) -> &Registry {
-        &self.registry
-    }
-    pub fn update<T>(&mut self, edit: impl FnOnce(&mut Registry) -> Result<T>) -> Result<T> {
-        ensure!(
-            self.lock.owned_here(),
-            "store was acquired by another process"
-        );
-        ensure!(
-            self.writable,
-            "snapshot durability uncertain; reopen the store"
-        );
-        let mut next = self.registry.staged();
-        let value = edit(&mut next)?;
-        let mut temp = tempfile::Builder::new()
-            .prefix(PENDING)
-            .rand_bytes(0)
-            .tempfile_in(&self.root)?;
-        let mut writer = BufWriter::new(&mut temp);
-        serde_json::to_writer(
-            &mut writer,
-            &Snapshot {
-                version: 1,
-                devices: next.devices().cloned().collect(),
-            },
-        )?;
-        writer.flush().context("flushing snapshot contents")?;
-        drop(writer);
-        temp.as_file().sync_all()?;
-        temp.persist(self.root.join("devices.json"))?;
-        self.registry = next;
-        self.writable = false;
-        File::open(&self.root)
-            .and_then(|dir| dir.sync_all())
-            .context("snapshot replaced but directory sync failed; durability is uncertain")?;
-        self.writable = true;
-        Ok(value)
     }
 }
 

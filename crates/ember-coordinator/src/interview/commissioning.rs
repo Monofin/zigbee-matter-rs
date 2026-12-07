@@ -48,10 +48,6 @@ impl Commissioning {
         }
     }
 
-    pub(crate) fn admitted(&self, ieee: &[u8; 8]) -> bool {
-        self.collecting && self.peers.contains_key(ieee)
-    }
-
     fn reason(&self, now: Instant) -> Option<&'static str> {
         let end = self.deadline?;
         if self.peers.is_empty() {

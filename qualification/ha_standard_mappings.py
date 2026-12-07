@@ -81,8 +81,20 @@ async def verify(path, expected_version):
     hold = entities[112, 0x406, 3]
     battery = entities[110, 0x2f, 12]
     voltage = entities[102, 0x90, 4]
-    backlight = entities[143, 6, 0]
+    backlight = entities[143, 0x50, 3]
     cover = entities[160, 0x102, 10]
+    from homeassistant.components.binary_sensor import BinarySensorDeviceClass
+    from homeassistant.components.matter.binary_sensor import MatterBinarySensor
+    motion = {ep: entities[ep,0x406,0] for ep in (520,521,522)}
+    for ep, sensor in motion.items():
+        assert type(sensor) is MatterBinarySensor, (ep,type(sensor).__name__)
+        assert sensor.device_class == BinarySensorDeviceClass.OCCUPANCY
+        assert sensor.is_on is True, (ep,sensor.is_on)
+    assert {(row["endpoint"],row["manufacturer"],row["model"]) for row in captured["motion_profiles"]} == {
+        (520,"TUYATEC-b5g40alm","RH3040"),
+        (521,"_TZ3000_otvn3lne","TS0202"),
+        (522,"IKEA of Sweden","TRADFRI motion sensor"),
+    }
     def entity_for(endpoint, class_name):
         matches=[entity for (ep,*_),entity in entities.items() if ep==endpoint and type(entity).__name__==class_name]
         assert len(matches)==1,(endpoint,class_name,[type(e).__name__ for e in matches])
@@ -90,6 +102,12 @@ async def verify(path, expected_version):
     cool=entity_for(190,"MatterClimate");dual=entity_for(191,"MatterClimate");heat=entity_for(192,"MatterClimate")
     colour=entity_for(170,"MatterLight");combined=entity_for(180,"MatterCover");fan=entity_for(193,"MatterFan")
     calibration=entities[191,0x201,0x10];demand=entities[191,0x201,8]
+    cover_problem=entities[180,0x102,7];reverse=entities[180,0x102,23]
+    assert type(cover_problem) is MatterBinarySensor
+    assert cover_problem.device_class == BinarySensorDeviceClass.PROBLEM
+    assert cover_problem.is_on is False
+    from homeassistant.components.matter.switch import MatterBitmapSwitch
+    assert type(reverse) is MatterBitmapSwitch and reverse.is_on is False
     assert calibration.native_value==-0.5 and calibration.native_step==0.1
     assert demand.native_value==40 and demand.native_unit_of_measurement=="%"
     from homeassistant.components.climate import HVACMode, HVACAction
@@ -118,7 +136,7 @@ async def verify(path, expected_version):
     assert hold.native_value == 30 and hold.native_unit_of_measurement == "s"
     assert battery.native_value == 88 and battery.native_unit_of_measurement == "%"
     assert voltage.native_value == 230100 and voltage.native_unit_of_measurement == "mV"
-    assert backlight.is_on is False
+    assert backlight.options == ["OFF", "ON"] and backlight.current_option == "OFF"
     assert cover.current_cover_position == 20 and not cover.is_opening and not cover.is_closing
 
     # Invoke the real entity methods. The client boundary captures precisely what
@@ -128,7 +146,7 @@ async def verify(path, expected_version):
     await lock.async_select_option("LOCK")
     await sensitivity.async_set_native_value(10)
     await hold.async_set_native_value(90)
-    await backlight.async_turn_on()
+    await backlight.async_select_option("ON")
     await cover.async_open_cover()
     await cover.async_set_cover_position(position=65)
     await cover.async_stop_cover()
@@ -138,11 +156,12 @@ async def verify(path, expected_version):
             for c in calls[:3]] == [(140, 0x50, 0, 1), (141, 0x50, 0, 2), (142, 0x50, 0, 1)], calls
     assert calls[3]["path"] == "112/128/0" and calls[3]["value"] == 9, calls
     assert calls[4]["path"] == "112/1030/3" and calls[4]["value"] == 90, calls
-    assert (calls[5]["endpoint"], calls[5]["cluster"], calls[5]["command"]) == (143, 6, 1), calls
+    assert (calls[5]["endpoint"], calls[5]["cluster"], calls[5]["command"]) == (143, 0x50, 0), calls
+    assert calls[5]["payload"]["newMode"] == 1
     assert [(c["endpoint"],c["cluster"],c["command"]) for c in calls[6:]] == [(160,0x102,0),(160,0x102,5),(160,0x102,2)], calls
     assert calls[7]["payload"]["liftPercent100thsValue"] == 3500, calls
     # No optimistic state: dispatching the command alone did not change the entity.
-    assert units.current_option == "celsius" and backlight.is_on is False
+    assert units.current_option == "celsius" and backlight.current_option == "OFF"
     assert cover.current_cover_position == 20
     # Climate, full colour, both cover axes and Auto fan use the installed HA
     # entity methods, not locally reimplemented unit/command conversions.
@@ -182,12 +201,18 @@ async def verify(path, expected_version):
     assert [(c["path"],c["value"]) for c in additional[13:]]==[("193/514/0",5),("193/514/2",75),("191/513/16",-12)]
     assert colour.is_on is False and combined.current_cover_position==75 and fan.preset_mode=="high"
     assert cool.native_target_temperature==23.5
+    before_direction=len(client.calls)
+    await reverse.async_turn_on()
+    await reverse.async_turn_off()
+    assert [(call["path"],call["value"]) for call in client.calls[before_direction:]] == [
+        ("180/258/23",9),("180/258/23",8)]  # preserve the LED-mode bit
+    assert reverse.is_on is False and cover_problem.is_on is False
     old_ids = {path: entity.unique_id for path, entity in entities.items()}
     node.update(data(captured["snapshots"][1]))
     for entity in entities.values():
         entity._update_from_device()
     assert units.current_option == "fahrenheit" and startup.current_option == "on"
-    assert lock.current_option == "LOCK" and backlight.is_on is True
+    assert lock.current_option == "LOCK" and backlight.current_option == "ON"
     assert sensitivity.native_value == 8 and hold.native_value == 40
     assert battery.native_value == 87 and voltage.native_value == 229900
     assert cover.current_cover_position == 80 and not cover.is_opening and not cover.is_closing
@@ -200,6 +225,9 @@ async def verify(path, expected_version):
     assert math.isclose(colour.xy_color[0],.3,abs_tol=0.001) and math.isclose(colour.xy_color[1],.4,abs_tol=0.001)
     assert (combined.current_cover_position,combined.current_cover_tilt_position)==(25,40)
     assert fan.preset_mode=="low" and fan.percentage==33
+    assert reverse.is_on is True and cover_problem.is_on is True
+    for ep, sensor in motion.items():
+        assert sensor.is_on is False, (ep,sensor.is_on)
     assert {path: entity.unique_id for path, entity in entities.items()} == old_ids
 
     # These are explicitly derived capability variants, not additional native
@@ -251,7 +279,10 @@ async def verify(path, expected_version):
         "hold_time_device_range": [limits.holdTimeMin, limits.holdTimeMax],
         "consequence": "HA can offer values above the device limit; the bridge must reject them"}
     return {"home_assistant_version": __version__, "image_id": os.getenv("QUALIFICATION_IMAGE_ID"), "source": path.name,
-        "entities": descriptions, "control_calls": calls, "derived_descriptor_variants":sparse_results,"consumer_limitations": [limitation,
+        "entities": descriptions, "control_calls": calls,
+        "motion_profiles": [dict(**row,entity=type(motion[row["endpoint"]]).__name__,
+            device_class=motion[row["endpoint"]].device_class,states=[True,False],
+            unique_id=motion[row["endpoint"]].unique_id) for row in captured["motion_profiles"]], "derived_descriptor_variants":sparse_results,"consumer_limitations": [limitation,
             {"thermostat_ui_limits":"HA uses absolute bounds instead of adjustable user bounds; bridge validates the latter",
              "temperature_ui_entity_paths":[item["path"] for item in descriptions if item["path"].startswith(("190/","191/","192/"))]},
             {"thermostat_mode_state":"HA updates its local SystemMode after successful write RPC; a rejected RPC leaves it unchanged"},
@@ -260,7 +291,7 @@ async def verify(path, expected_version):
              "zigbee_calibration_range":[-2.5,2.5],
              "calibration_constraint":"HA's newer Matter range is wider; the bridge clamps to the supported Zigbee offset and confirms it, as Matter requires"}],
         "verified": ["real discovery and entity construction", "captured state updates",
-            "standard command/write conversion", "stable identities", "confirmed state updates and HA climate mode cache behavior", "cooling and heat/cool climate entities", "full colour and combined cover axes", "Auto fan preset and percentage controls"],
+            "standard command/write conversion", "stable identities", "confirmed state updates and HA climate mode cache behavior", "cooling and heat/cool climate entities", "full colour and combined cover axes", "Auto fan preset and percentage controls", "RH3040 and TS0202 IAS occupied/restore and IKEA timed occupancy in actual HA binary sensors", "cover operational diagnostic and reverse-direction switch with unrelated mode bits preserved"],
         "not_verified": ["live HA Matter websocket transport", "HA frontend rendering", "Apple Home UI"]}
 
 

@@ -12,10 +12,12 @@ import multigang_fixture
 import air_fixtures
 import meter_fixtures
 import typed_meter_fixtures
+import dc_meter_fixtures
 import climate_fixtures
 import color_fixtures
 import combined_cover_fixtures
 import cover_fixtures
+import motion_fixtures
 import detector_fixtures
 import dimming_fixtures
 import protocol_services
@@ -31,10 +33,10 @@ import group_multicast_fixtures
 
 def install(state):
     state.mkdir(mode=0o700)
-    config = dict(port="/dev/zigbee", baud=115200, hardware_flow=False, channel=20, pan=0x1234,
+    config = dict(port="/dev/zigbee", baud=115200, hardware_flow=False, max_children=64, tx_power_dbm=20, channel=20, pan=0x1234,
                   extended_pan=list(range(1, 9)), sensor_ieee="1122334455660001", endpoint=1,
                   instance_id=secrets.token_hex(16), matter_port=5540, discriminator=secrets.randbelow(4096),
-                  freshness_seconds=4, sources=[])
+                  freshness_seconds=4, endpoint_labels={"2": "Bench temperature", "520": "Bench movement"}, sources=[])
     while True:
         pin = secrets.randbelow(99999998) + 1
         if len(set(str(pin).zfill(8))) > 1 and pin not in (12345678, 87654321):
@@ -47,7 +49,9 @@ def install(state):
     manifest.write_text(json.dumps(config))
     for fixture in (detector_fixtures, dimming_fixtures, cover_fixtures, air_fixtures, meter_fixtures):
         fixture.install(state)
+    motion_fixtures.install(state)
     typed_meter_fixtures.install(state)
+    dc_meter_fixtures.install(state)
     climate_fixtures.install(state)
     color_fixtures.install(state)
     combined_cover_fixtures.install(state)

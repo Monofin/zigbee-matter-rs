@@ -9,6 +9,7 @@ Run [the example generator](../examples/init_temperature.py) once as shown in th
 | Field | What to enter |
 | --- | --- |
 | `port`, `baud`, `hardware_flow` | Use the absolute serial path visible **inside** the process. Use the baud rate and RTS/CTS setting for the coordinator firmware. |
+| `max_children`, `tx_power_dbm` | Optional. Supply the existing coordinator’s direct-child limit and transmit power when resuming an installation. The coordinator checks the adapter readback. |
 | `channel`, `pan`, `extended_pan` | Use the channel (11–26), numeric PAN ID and eight extended PAN bytes **in adapter order** from the existing coordinator. JSON numbers are decimal. Startup checks these against the resumed network. |
 | `sources[].ieee`, `endpoint` | The paired sensor's IEEE address as a hex string without a prefix, and the Zigbee endpoint that serves the Temperature Measurement cluster. |
 | `sources[].matter_endpoint`, `kind` | The sample exposes a `temperature` at Matter endpoint 2. Choose a stable endpoint in 2–65534. The bridge uses 0 and 1 for its own endpoints. |
@@ -17,6 +18,25 @@ Run [the example generator](../examples/init_temperature.py) once as shown in th
 | `passcode`, `discriminator` | The private Matter setup PIN and 12-bit discriminator. The generator chooses them for each instance. Use these to generate the first controller's onboarding payload. |
 
 Use a paired device's stable IEEE identity even when its short address changes. Add another object to `sources` for each additional physical function. Some functions (including dimmable lights and thermostats) require a completed interview, and some meters require calibration. The [device table](../README.md#device-ports) links each family to its requirements. The optional `services` and `service_interviews` fields configure the [Time and Tuya services](PROTOCOL-SERVICES.md).
+
+## Motion sensors
+
+For a reviewed PIR, set `kind` to `{"occupancy":"pir"}` and supply its completed
+interview. The bridge matches the manufacturer, model and endpoint. Standard
+Occupancy Sensing reports retain the technology read from the sensor.
+
+| Zigbee input | How occupancy clears |
+| --- | --- |
+| RH3040 and the reviewed TS0202 report profile | IAS Alarm1 clearing in a status notification or typed ZoneStatus report. |
+| Reviewed pulse-only TS0202 variants | The bridge accepts a reported clear immediately. Without the restore-notify bit it also arms a replaceable hold on detection. The default is 90 seconds, following the [upstream converter](https://github.com/Koenkk/zigbee-herdsman-converters/blob/ed29f80014f11cd3234e0e7371d1aace44e08982/src/converters/fromZigbee.ts#L1284). Set a positive `motion_hold_seconds` on this source to override it. |
+| IKEA TRÅDFRI motion sensor | The accepted On With Timed Off command supplies the hold in tenths of a second. |
+| Aqara lumi.motion.ac02 | The reviewed handler uses the reported detection interval plus two seconds, with a 30-second interval until the device reports one. |
+
+A local expiry changes projected occupancy while preserving the last radio
+observation time. Rejoin, leave and shutdown retire the previous hold. A fresh
+report is required after restart. Choose instance freshness long enough to cover
+the intended hold. These mappings expose occupancy. IKEA’s brightness-threshold
+flag is a separate function.
 
 ## Interviewing a new device
 
@@ -45,3 +65,21 @@ cargo xtask onboard --passcode "$(jq -r .passcode "$MATTER_STATE/bench.json")" \
 ## Upgrades and backups
 
 Stop the service before backing up the entire private state directory, including the fabric store, instance manifest, interviews and endpoint identity ledger. Preserve ownership and permissions. Back up the Zigbee coordinator separately. Build the new revision with a distinct local image tag, set `MATTER_IMAGE`, validate the saved configuration with the new image and use `docker compose up -d`. Check an existing device’s state and subscriptions from its commissioned controllers. For rollback, stop the service and restore the saved directory with the matching previous image. The identity ledger reserves retired endpoint numbers for their original devices.
+
+### Restore verification and IAS migration
+
+For a stopped, previously commissioned instance, mount a private copy of the complete state directory read-only. Run the candidate image without networking or a serial device.
+
+```sh
+docker run --rm --network none --read-only --user "$MATTER_UID:$MATTER_GID" \
+  --mount "type=bind,src=$BACKUP,dst=/state,readonly" \
+  "$MATTER_IMAGE" --check-restore /state
+```
+
+The check takes shared locks and validates every active endpoint against the identity ledger. It checks IAS allocations against the configured network and decodes Matter credentials, root settings, the saved clock, fan settings, endpoint labels and active scene tables. Startup reconciliation runs in memory so the backup stays read-only. The command reports the number of recovered fabrics. Compare the count to the controllers commissioned before backup. To prove that each controller still holds the matching credentials, reconnect each one and read an existing endpoint after the controlled restart.
+
+A migration from the Rust MQTT bridge can preserve the existing IAS zone numbers. Stop the previous radio owner and take its backup first. Run `zigbee-matter --import-ias /backup/ias-zones.redb /private/matter-state` against that quiescent source. This reserves existing IDs by IEEE address and endpoint. The running coordinator still verifies CIE identity, sensor type and membership before enrollment. A conflicting allocation aborts the whole import. Rollback uses the previous bridge and its own complete state directory.
+
+Set `endpoint_labels` in the manifest to an object such as `{"2":"Hall motion","3":"Kitchen socket"}`. Each key must be a configured Matter endpoint. Labels allow 32 UTF-8 bytes. Both fabrics see a controller's saved name, including an intentionally empty name. Controller interfaces can also maintain their own display names.
+
+Each bridged endpoint also publishes VendorName and ProductName from its source interview's Zigbee Basic manufacturer and model, cut to 32 bytes. Opaque Tuya manufacturer codes (`_TZ…`, `_TY…`) are shown as `Tuya`. Set the optional `bridge_name` (1 to 32 UTF-8 bytes) to name the bridge itself (root ProductName and commissioning name); it defaults to `Zigbee Matter Bridge`. Apple Home keeps the names it saw at pairing, so rename an existing accessory in the Home app or re-add the bridge to pick up new names.

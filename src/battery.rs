@@ -1,5 +1,5 @@
 //! ZCL Power Configuration source 1. Voltage is in 100 mV and percentage in half-percent units.
-//! Primary CR2/CR123A cells have an unambiguous routine replacement action.
+//! Replacement applies only with the separate user-replaceable-primary installation assertion.
 use anyhow::{Result, ensure};
 use ember_coordinator::interview_log::{AttributeResult, InterviewReport, Observation};
 use matter_frontend::{Battery, PrimaryCell};
@@ -50,6 +50,10 @@ pub fn classify(report: &InterviewReport, ep: &Endpoint<'_>) -> Result<Option<Ba
         return Ok(None);
     }
     let cell = match observed.get(&(1, 0x31)) {
+        Some((0x30, [3])) => PrimaryCell::Aa,
+        Some((0x30, [4])) => PrimaryCell::Aaa,
+        Some((0x30, [5])) => PrimaryCell::C,
+        Some((0x30, [6])) => PrimaryCell::D,
         Some((0x30, [7])) => PrimaryCell::Cr2,
         Some((0x30, [8])) => PrimaryCell::Cr123a,
         _ => return Ok(None),
@@ -178,7 +182,7 @@ mod tests {
         }
         for (index, ty, raw) in [
             (0, 0x30, vec![1]),
-            (1, 0x30, vec![3]),
+            (1, 0x30, vec![2]),
             (2, 0x20, vec![0]),
             (3, 0x18, vec![2]),
             (4, 0x23, vec![0; 4]),
@@ -205,6 +209,33 @@ mod tests {
         }
         conflict.entries.push(extra);
         assert!(classify(&conflict, &ep).is_err());
+        Ok(())
+    }
+    #[test]
+    fn standard_primary_sizes_share_units_without_claiming_chemistry() -> Result<()> {
+        let ep = Endpoint {
+            id: 1,
+            profile: 0x104,
+            servers: &[0, 1],
+            clients: &[],
+        };
+        for (size, cell) in [
+            (3, PrimaryCell::Aa),
+            (4, PrimaryCell::Aaa),
+            (5, PrimaryCell::C),
+            (6, PrimaryCell::D),
+            (7, PrimaryCell::Cr2),
+            (8, PrimaryCell::Cr123a),
+        ] {
+            let mut report = evidence();
+            if let Observation::Attribute { result, .. } = &mut report.entries[1].observation {
+                *result = AttributeResult::Value {
+                    data_type: 0x30,
+                    bytes: vec![size],
+                };
+            }
+            assert_eq!(classify(&report, &ep)?.unwrap().cell, cell);
+        }
         Ok(())
     }
     #[test]

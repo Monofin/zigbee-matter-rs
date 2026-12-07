@@ -7,7 +7,7 @@ publish = false
 license = "(MIT OR Apache-2.0) AND Apache-2.0"
 
 [dependencies]
-rs-matter = { git = "https://github.com/project-chip/rs-matter", rev = "caeeff5835ed31af12b36da3146ac55c751535c8", features = ["max-fabrics-5", "max-groups-per-fabric-32", "max-group-keys-per-fabric-5", "max-sessions-32", "persistent-subscriptions", "groups", "kv-blob-store-32768"] }
+rs-matter = { git = "https://github.com/project-chip/rs-matter", rev = "caeeff5835ed31af12b36da3146ac55c751535c8", features = ["max-fabrics-5", "max-groups-per-fabric-32", "max-group-keys-per-fabric-5", "max-sessions-32", "max-exchanges-per-session-16", "stack-max-responders-16", "persistent-subscriptions", "groups", "kv-blob-store-32768"] }
 anyhow = "1"
 tokio = { version = "1", features = ["macros", "rt", "signal", "sync", "time"] }
 static_cell = "2"
@@ -18,4 +18,4 @@ serde = {version="1", features=["derive"]}
 
 libc = "0.2"
 
-rs-matter-node-core = { git = "https://github.com/project-chip/rs-matter", rev = "caeeff5835ed31af12b36da3146ac55c751535c8", default-features = false, features = ["max-group-endpoints-per-fabric-128"] }
+rs-matter-node-core = { git = "https://github.com/project-chip/rs-matter", rev = "caeeff5835ed31af12b36da3146ac55c751535c8", default-features = false, features = ["max-group-endpoints-per-fabric-128", "strict-fabric-storage"] }

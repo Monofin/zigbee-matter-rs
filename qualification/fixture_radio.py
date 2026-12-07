@@ -4,9 +4,9 @@ import math
 import time
 
 
-def incoming(short, endpoint, cluster, zcl):
+def incoming(short, endpoint, cluster, zcl, destination=1):
     header = bytearray(19)
-    header[1:7] = bytes([4, 1]) + cluster.to_bytes(2, "little") + bytes([endpoint, 1])
+    header[1:7] = bytes([4, 1]) + cluster.to_bytes(2, "little") + bytes([endpoint, destination])
     header[14:16] = short.to_bytes(2, "little")
     header[18] = len(zcl)
     return bytes([0, 0x90, 1, 0x45, 0]) + header + zcl
@@ -107,10 +107,15 @@ class Peers:
         body = payload[3:]
         with (self.directory / "unicast.jsonl").open("a") as ledger:
             print(json.dumps(dict(short=short, endpoint=ep, cluster=cluster, zcl=payload.hex())), file=ledger)
+        if short==30 and cluster==0x0b04 and control & 3==0 and cmd==0:
+            from dc_meter_fixtures import read
+            return read(self,short,ep,cluster,seq,body)
         if short==29 and cluster in (0x0b04,0x702) and control & 3==0 and cmd==0:
             from typed_meter_fixtures import read
             return read(self,short,ep,cluster,seq,body)
         # Peer-initiated services receive responses, never another default reply.
+        if cluster == 0x19 and control & 8:
+            return []
         if (cluster==10 and control & 3==0 and cmd in (1,4,11,13)) or (cluster==0xef00 and (control & 3==0 and cmd==11 or control & 3==1 and cmd in (0x24,0x25))):
             return []
         if cluster==0xef00 and control & 3==1 and cmd in (0,3):

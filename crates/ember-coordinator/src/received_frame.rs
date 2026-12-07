@@ -20,6 +20,8 @@ pub(crate) struct Incoming<'a> {
     pub(crate) aps: Aps,
     pub(crate) sender: u16,
     /// Quality measured at the coordinator for the last MAC hop.
+    // Decoded and tested; kept for link-quality diagnostics.
+    #[allow(dead_code)]
     pub(crate) last_hop_lqi: u8,
     pub(crate) body: &'a [u8],
 }

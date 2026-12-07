@@ -17,7 +17,6 @@ pub(crate) enum Next<T> {
 
 pub struct Ezsp<'a> {
     pub(super) link: Link<'a>,
-    pub(super) authority: Option<Box<dyn super::AddressBook>>,
     pub(super) recent_requests: super::destination::RecentRequests,
     pub(super) standalone: super::destination::Standalone,
     pub(super) incarnation: std::sync::Arc<()>,
@@ -50,7 +49,6 @@ impl<'a> Ezsp<'a> {
             })?;
         let mut session = Self {
             link,
-            authority: None,
             standalone: Default::default(),
             recent_requests: Default::default(),
             incarnation: Default::default(),
@@ -80,10 +78,6 @@ impl<'a> Ezsp<'a> {
         args: &[u8],
         limit: Duration,
     ) -> anyhow::Result<Vec<u8>> {
-        anyhow::ensure!(
-            id != 0x34 || self.authority.is_none(),
-            "managed unicast requires a destination"
-        );
         self.runtime_checked(id, args, limit).await
     }
 
@@ -111,12 +105,6 @@ impl<'a> Ezsp<'a> {
         args: &[u8],
         limit: Duration,
     ) -> Result<Vec<u8>, ProbeError> {
-        if id == 0x34 && self.authority.is_some() {
-            return Err(ProbeError {
-                cause: Failure::InvalidSession,
-                delivery: Delivery::Unsent,
-            });
-        }
         if id == 0x34 {
             return Err(ProbeError {
                 cause: Failure::InvalidSession,
@@ -247,7 +235,25 @@ impl<'a> Ezsp<'a> {
     ) -> Result<(Next<T>, Option<u64>), Failure> {
         tokio::pin!(wake);
         loop {
-            let (next, source) = match self.raw_callback_or(wake.as_mut()).await? {
+            let (next, source) = self.input_or(wake.as_mut()).await?;
+            if let Next::Callback(cb) = &next
+                && self.dispatch_services(cb, source).await?
+            {
+                continue;
+            }
+            return Ok((next, source));
+        }
+    }
+
+    /// Directory consumers own attribution and deferred FIFO recovery before
+    /// services run. Other consumers retain immediate service dispatch above.
+    pub(crate) async fn input_or<T>(
+        &mut self,
+        wake: impl std::future::Future<Output = T>,
+    ) -> Result<(Next<T>, Option<u64>), Failure> {
+        tokio::pin!(wake);
+        loop {
+            return Ok(match self.raw_callback_or(wake.as_mut()).await? {
                 Next::Callback(raw) if self.protocol == 19 => {
                     let Some(mut cb) = ezsp19::callback(raw.id, &raw.payload)? else {
                         continue;
@@ -257,30 +263,34 @@ impl<'a> Ezsp<'a> {
                     (Next::Callback(cb), source)
                 }
                 next => (next, None),
-            };
-            if let Next::Callback(cb) = &next
-                && let Some(mut services) = self.services.take()
-            {
-                let handled = services.handle(self, cb, source).await;
-                self.services = Some(services);
-                match handled {
-                    Ok(true) => continue,
-                    Ok(false) => (),
-                    Err(error)
-                        if crate::ash::locally_refused(&error)
-                            || error.is::<crate::services::DeliveryRefused>() =>
-                    {
-                        eprintln!("protocol peer no longer available: {error}");
-                    }
-                    Err(error) => {
-                        eprintln!("protocol service stopped: {error:#}");
-                        self.usable = false;
-                        return Err(Failure::InvalidSession);
-                    }
+            });
+        }
+    }
+
+    pub(crate) async fn dispatch_services(
+        &mut self,
+        cb: &Callback,
+        source: Option<u64>,
+    ) -> Result<bool, Failure> {
+        if let Some(mut services) = self.services.take() {
+            let handled = services.handle(self, cb, source).await;
+            self.services = Some(services);
+            match handled {
+                Ok(consumed) => return Ok(consumed),
+                Err(error)
+                    if crate::ash::locally_refused(&error)
+                        || error.is::<crate::services::DeliveryRefused>() =>
+                {
+                    eprintln!("protocol peer no longer available: {error}");
+                }
+                Err(error) => {
+                    eprintln!("protocol service stopped: {error:#}");
+                    self.usable = false;
+                    return Err(Failure::InvalidSession);
                 }
             }
-            return Ok((next, source));
         }
+        Ok(false)
     }
 
     async fn raw_callback_or<T>(

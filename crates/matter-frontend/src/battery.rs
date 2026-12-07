@@ -13,6 +13,10 @@ use std::{collections::BTreeMap, rc::Rc};
 pub enum PrimaryCell {
     /// The source reports charge but does not identify its physical battery.
     Unspecified,
+    Aa,
+    Aaa,
+    C,
+    D,
     Cr2,
     Cr123a,
 }
@@ -20,6 +24,10 @@ impl PrimaryCell {
     fn description(self) -> &'static str {
         match self {
             Self::Unspecified => "Battery",
+            Self::Aa => "AA primary cell",
+            Self::Aaa => "AAA primary cell",
+            Self::C => "C primary cell",
+            Self::D => "D primary cell",
             Self::Cr2 => "CR2 primary lithium cell",
             Self::Cr123a => "CR123A primary lithium cell",
         }
@@ -165,6 +173,10 @@ impl power::ClusterHandler for PowerSource<'_> {
     ) -> Result<power::BatCommonDesignationEnum, Error> {
         Ok(match self.battery(ctx)?.cell {
             PrimaryCell::Unspecified => power::BatCommonDesignationEnum::Unspecified,
+            PrimaryCell::Aa => power::BatCommonDesignationEnum::AA,
+            PrimaryCell::Aaa => power::BatCommonDesignationEnum::AAA,
+            PrimaryCell::C => power::BatCommonDesignationEnum::C,
+            PrimaryCell::D => power::BatCommonDesignationEnum::D,
             PrimaryCell::Cr2 => power::BatCommonDesignationEnum::CR2,
             PrimaryCell::Cr123a => power::BatCommonDesignationEnum::CR123A,
         })

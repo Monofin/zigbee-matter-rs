@@ -1,6 +1,5 @@
 //! Destination authority at the host's last cancellable unicast boundary.
 use super::{Callback, Ezsp, MemberUpdate, ezsp19};
-use crate::registry::Incarnation;
 use crate::{coordinator::DEADLINE, interview::incoming};
 use anyhow::{Result, ensure};
 use std::time::Duration;
@@ -11,23 +10,8 @@ use std::{
 };
 use tokio::time::Instant;
 
-/// Permission to attribute an effect to exactly one assignment in one session.
-/// It carries no persistent or wire identity.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct AddressLease {
-    pub(crate) ieee: u64,
-    pub(crate) short: u16,
-    pub(crate) incarnation: Incarnation,
-}
-
 pub(crate) fn valid_pair(ieee: u64, node: u16) -> bool {
     ieee != 0 && ieee != u64::MAX && (1..0xfff8).contains(&node)
-}
-
-pub(crate) trait AddressBook: Send + Sync {
-    fn lease(&self, ieee: u64, short: u16) -> Option<AddressLease>;
-    fn is_current(&self, lease: &AddressLease) -> bool;
-    fn check_adapter(&self, ieee: u64, short: u16) -> bool;
 }
 
 #[derive(Clone, Debug)]
@@ -35,8 +19,16 @@ pub(crate) struct Destination {
     ieee: u64,
     short: u16,
     session: Arc<()>,
-    assignment: Option<AddressLease>,
     pre_admission: Option<Arc<()>>,
+}
+
+/// An unidentified input can only be recovered inside its original session and
+/// before new membership evidence. Unlike Destination this grants no transmit
+/// authority and does not invent an IEEE address for the observed short.
+#[derive(Clone)]
+pub(crate) struct SenderGuard {
+    session: Arc<()>,
+    generation: u64,
 }
 
 impl Destination {
@@ -50,7 +42,6 @@ impl Destination {
         self.ieee == other.ieee
             && self.short == other.short
             && Arc::ptr_eq(&self.session, &other.session)
-            && self.assignment == other.assignment
             && match (&self.pre_admission, &other.pre_admission) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 (None, None) => true,
@@ -64,7 +55,6 @@ impl Destination {
             ieee,
             short,
             session: Arc::new(()),
-            assignment: None,
             pre_admission: None,
         }
     }
@@ -270,6 +260,7 @@ pub(crate) fn locally_refused(error: &anyhow::Error) -> bool {
 pub(super) struct Standalone {
     assignments: Mutex<BTreeMap<(u64, u16), Arc<()>>>,
     observers: Mutex<Vec<RetirementObserver>>,
+    sender_generation: std::sync::atomic::AtomicU64,
 }
 struct RetirementObserver {
     peers: Arc<Mutex<BTreeSet<u64>>>,
@@ -344,18 +335,71 @@ impl Standalone {
         }
     }
     pub(super) fn observe(&self, cb: &Callback, protocol: u8) {
+        // Be conservative while the sender is unknown: an IEEE can move to a
+        // different short, so a guard cannot filter lifecycle events by short.
+        let barrier = match cb.id {
+            0x24 => cb.member_update().is_some(),
+            0x7c => true,
+            0x19 => {
+                if protocol == 19 {
+                    !matches!(cb.payload.as_slice(), [0x18 | 0x19, 0x0c, 0, 0])
+                } else {
+                    !matches!(cb.payload.as_slice(), [0x9c | 0x9d])
+                }
+            }
+            0x45 => {
+                let normalized = (protocol == 19)
+                    .then(|| ezsp19::callback(cb.id, &cb.payload).ok().flatten())
+                    .flatten();
+                let bytes = normalized
+                    .as_ref()
+                    .map_or(cb.payload.as_slice(), |c| &c.payload);
+                incoming(bytes).is_ok_and(|m| {
+                    (m.aps.profile, m.aps.src, m.aps.dst, m.aps.cluster) == (0, 0, 0, 0x13)
+                })
+            }
+            _ => false,
+        };
+        if barrier {
+            self.sender_generation
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         self.retain(cb.received, |id, n| !affects(cb, protocol, id, n));
     }
 }
 
 impl Ezsp<'_> {
-    pub(crate) fn manage_addresses(&mut self, authority: impl AddressBook + 'static) {
-        if self.authority.replace(Box::new(authority)).is_some() {
-            self.incarnation = Arc::new(());
-            self.standalone = Standalone::default();
+    /// Only assignments acquired in this live session, never imported shorts.
+    pub(crate) fn verified_sender(&self, short: u16) -> Option<u64> {
+        let ieee = self
+            .standalone
+            .assignments
+            .lock()
+            .unwrap()
+            .keys()
+            .find_map(|&(id, node)| (node == short).then_some(id))?;
+        let peer = self.destination(ieee, short).ok()?;
+        (self.current(&peer) && self.sender_lookup_unambiguous(short, Some(ieee))).then_some(ieee)
+    }
+
+    pub(crate) fn sender_guard(&self) -> SenderGuard {
+        SenderGuard {
+            session: self.incarnation.clone(),
+            generation: self
+                .standalone
+                .sender_generation
+                .load(std::sync::atomic::Ordering::Relaxed),
         }
     }
 
+    pub(crate) fn sender_guard_current(&self, guard: &SenderGuard) -> bool {
+        Arc::ptr_eq(&guard.session, &self.incarnation)
+            && guard.generation
+                == self
+                    .standalone
+                    .sender_generation
+                    .load(std::sync::atomic::Ordering::Relaxed)
+    }
     pub(crate) fn observe_membership_retirements(
         &self,
         channel: tokio::sync::watch::Sender<BTreeMap<u64, std::time::Instant>>,
@@ -379,47 +423,22 @@ impl Ezsp<'_> {
         }
         self.standalone
             .retain(received, |id, n| (ieee == id) == (short == n));
-        self.authority
-            .as_ref()
-            .is_none_or(|a| a.check_adapter(ieee, short))
+        true
     }
 
     pub(crate) fn destination(&self, ieee: u64, short: u16) -> Result<Destination> {
         ensure!(valid_pair(ieee, short), DestinationRetired);
-        let assignment = match &self.authority {
-            Some(authority) => Some(authority.lease(ieee, short).ok_or(DestinationRetired)?),
-            None => None,
-        };
-        let pre_admission = self
-            .authority
-            .is_none()
-            .then(|| self.standalone.capture(ieee, short));
         Ok(Destination {
             ieee,
             short,
-            assignment,
             session: self.incarnation.clone(),
-            pre_admission,
+            pre_admission: Some(self.standalone.capture(ieee, short)),
         })
-    }
-
-    pub(crate) fn adopt(&self, original: &Destination) -> Result<Destination> {
-        ensure!(
-            Arc::ptr_eq(&original.session, &self.incarnation) && self.standalone.current(original),
-            DestinationRetired
-        );
-        let target = self.destination(original.ieee, original.short)?;
-        ensure!(self.current(&target), DestinationRetired);
-        Ok(target)
     }
 
     pub(crate) fn current(&self, target: &Destination) -> bool {
         Arc::ptr_eq(&target.session, &self.incarnation)
-            && match (&self.authority, &target.assignment) {
-                (Some(a), Some(lease)) => a.is_current(lease),
-                (None, None) => self.standalone.current(target),
-                _ => false,
-            }
+            && self.standalone.current(target)
             && !self
                 .link
                 .callbacks

@@ -105,12 +105,14 @@ async fn trial(directory: &Directory, ieee: u64, scenario: Scenario) -> Result<(
             NODE
         };
         p.reply(&forward, 0x60, &node.to_le_bytes()).await?;
-        if !matches!(scenario, Scenario::Reassigned) {
+        if matches!(scenario, Scenario::WrongForward) {
             p.reverse(ieee).await?;
             let req = p.request().await?;
             p.reply(&req, 0x60, &NODE.to_le_bytes()).await?;
         }
-        p.reverse(ieee).await?;
+        if matches!(scenario, Scenario::Reassigned) {
+            p.reverse(ieee).await?;
+        }
         anyhow::Ok(())
     };
     let host = async {
@@ -165,6 +167,153 @@ async fn sender_bursts_keep_order_and_cannot_cross_reassignment_or_session_resta
 }
 
 #[tokio::test]
+async fn ncp_miss_recovers_original_inputs_through_a_router_and_reuses_the_session_assignment()
+-> Result<()> {
+    for cancelled in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let (peer, slave) = SerialStream::pair()?;
+        let path = slave.name().context("PTY name")?;
+        drop(slave);
+        let (mut port, owner) = start(&path, dir.path())?;
+        let ieee = 0x1122334455667788;
+        let ncp = async {
+            let mut p = Peer::connect(peer).await?;
+            p.report(0).await?;
+            let lookup = p.request().await?;
+            p.reply(&lookup, 0x61, &[0x94]).await?;
+            let probe = p.request().await?;
+            assert_eq!(&probe[1..5], [0, 1, 0x34, 0]);
+            assert_eq!(
+                &probe[5..21],
+                [0, 0x34, 0x12, 0, 0, 1, 0, 0, 0, 0x40, 1, 0, 0, 0, 0xff, 5]
+            );
+            assert_eq!(&probe[22..], [0x34, 0x12, 0, 0]);
+            p.reply(&probe, 0x34, &[0, 0]).await?;
+            p.report(1).await?;
+            if cancelled {
+                // An accepted rejoin invalidates saved input even at the same
+                // short; the later address answer cannot resurrect that input.
+                p.membership(ieee, NODE, 0, 3).await?;
+            }
+            let mut body = vec![probe[21], 0];
+            body.extend(ieee.to_le_bytes());
+            body.extend(NODE.to_le_bytes());
+            let mut response = vec![0, 0x90, 1, 0x45, 0];
+            let mut aps = [0u8; 19];
+            aps[3..5].copy_from_slice(&0x8001u16.to_le_bytes());
+            aps[14..16].copy_from_slice(&(NODE + 1).to_le_bytes());
+            aps[18] = body.len() as u8;
+            response.extend(aps);
+            response.extend(body);
+            p.data(&response).await?;
+            p.report(2).await?;
+            if cancelled {
+                p.reverse(ieee).await?;
+            }
+            anyhow::Ok(())
+        };
+        let host = async {
+            let mut radio = Ezsp::connect(&mut port, Duration::from_secs(2)).await?;
+            let directory = Directory::for_peers([ieee]);
+            let expected: &[u8] = if cancelled { &[2] } else { &[0, 1, 2] };
+            let mut previous = None;
+            for n in expected {
+                let Activity::Report(r) = device_reports::next_or(
+                    &mut radio,
+                    &directory,
+                    |_, _| true,
+                    std::future::pending::<()>(),
+                )
+                .await?
+                else {
+                    unreachable!()
+                };
+                assert_eq!(r.ieee, ieee);
+                assert_eq!(r.body, [*n]);
+                assert!(previous.is_none_or(|at| at < r.received));
+                previous = Some(r.received);
+            }
+            anyhow::Ok(())
+        };
+        timeout(Duration::from_secs(8), async {
+            tokio::try_join!(ncp, host)
+        })
+        .await??;
+        owner.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_concurrent_verified_lookup_releases_older_input_before_the_next_frame() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (peer, slave) = SerialStream::pair()?;
+    let path = slave.name().context("PTY name")?;
+    drop(slave);
+    let (mut port, owner) = start(&path, dir.path())?;
+    let (ready, wait) = tokio::sync::oneshot::channel();
+    let ieee = 0x1122334455667788u64;
+    let ncp = async {
+        let mut p = Peer::connect(peer).await?;
+        p.report(0).await?;
+        let lookup = p.request().await?;
+        p.reply(&lookup, 0x61, &[0x94]).await?;
+        let probe = p.request().await?;
+        p.reply(&probe, 0x34, &[0, 0]).await?;
+        ready.send(()).unwrap();
+        let forward = p.request().await?;
+        p.reply(&forward, 0x60, &NODE.to_le_bytes()).await?;
+        p.reverse(ieee).await?;
+        // The queued IEEE discovery has not answered. A later verified cache
+        // hit must not overtake the first input or leave it waiting for that reply.
+        p.report(1).await?;
+        anyhow::Ok(())
+    };
+    let host = async {
+        let mut radio = Ezsp::connect(&mut port, Duration::from_secs(2)).await?;
+        let mut directory = Directory::for_peers([ieee]);
+        let Activity::Wake(ready) =
+            device_reports::next_or(&mut radio, &directory, |_, _| true, wait).await?
+        else {
+            anyhow::bail!("unidentified input escaped before discovery")
+        };
+        ready?;
+        directory
+            .resolve(
+                &mut radio,
+                ieee,
+                &mut 0,
+                std::time::Instant::now() + Duration::from_secs(2),
+                &mut |_| Ok(()),
+            )
+            .await?;
+        let mut received = None;
+        for expected in [0, 1] {
+            let Activity::Report(report) = device_reports::next_or(
+                &mut radio,
+                &directory,
+                |_, _| true,
+                std::future::pending::<()>(),
+            )
+            .await?
+            else {
+                unreachable!()
+            };
+            assert_eq!(report.body, [expected]);
+            assert_eq!(report.ieee, ieee);
+            assert!(received.is_none_or(|old| old < report.received));
+            received = Some(report.received);
+        }
+        anyhow::Ok(())
+    };
+    timeout(Duration::from_secs(8), async {
+        tokio::try_join!(ncp, host)
+    })
+    .await??;
+    owner.shutdown().await
+}
+
+#[tokio::test]
 async fn passive_reports_retire_on_real_membership_changes_even_when_the_device_goes_quiet()
 -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -182,7 +331,6 @@ async fn passive_reports_retire_on_real_membership_changes_even_when_the_device_
         p.membership(99, NODE + 1, 2, 3).await?;
         p.membership(ieee, NODE, 1, 2).await?;
         p.report(1).await?;
-        p.reverse(ieee).await?;
         // A secured rejoin retires the old incarnation even at the same address.
         p.membership(ieee, NODE, 0, 3).await?;
         p.report(2).await?;

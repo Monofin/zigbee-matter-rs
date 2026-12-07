@@ -11,16 +11,17 @@ CASES = [
     (93, 144, "power_on_behavior", "Power-on behaviour", ["off", "on", "previous"], 14, 2),
     (96, 146, "power_on_behavior", "Power-on behaviour", ["off", "on", "previous"], 14, 2),
 ]
-LIGHTS = [(90,143), (93,145), (96,147)]
+CASES += [(short, ep, "backlight_mode", "Indicator light", ["OFF", "ON"], 16, 1)
+          for short, ep in [(90,143), (93,145), (96,147)]]
 
 def install(state):
     path = state / "bench.json"
     config = json.loads(path.read_text())
-    for short, ep, prop, *_ in CASES + [(s,e,"backlight_mode") for s,e in LIGHTS]:
+    for short, ep, prop, *_ in CASES:
         ieee = f"{0x1122334455660000+short:016x}"
         original = next(s for s in config["sources"] if s["ieee"] == ieee)
         config["sources"].append(dict(ieee=ieee, endpoint=1, matter_endpoint=ep,
-            kind="on_off_light" if prop == "backlight_mode" else "mode_select",
+            kind="mode_select",
             interview=original["interview"], tuya=dict(property=prop)))
     path.write_text(json.dumps(config))
 
@@ -29,6 +30,7 @@ async def verify(controllers, node, root, phase):
     from chip.clusters.Attribute import ValueDecodeFailure
     from chip.clusters.Types import NullValue
     from chip.interaction_model import InteractionModelError
+    from configuration_cluster import Configuration, ATTRS, SetField
     M = C.ModeSelect
     ledger = root / "unicast.jsonl"
     def writes():
@@ -82,16 +84,33 @@ async def verify(controllers, node, root, phase):
     for ep in (140,141,142):
         await both(ep,C.BridgedDeviceBasicInformation,C.BridgedDeviceBasicInformation.Attributes.Reachable,True)
     await both(110,C.PowerSource,C.PowerSource.Attributes.BatPercentRemaining,NullValue)
-    for short, ep in LIGHTS:
-        send(short,16,1,0)
-        await both(ep,C.OnOff,C.OnOff.Attributes.OnOff,False)
+    # Both interfaces address one physical indicator. A possibly-applied write
+    # cannot leave a retained setting claiming the old value in the other view.
+    for standard in (True, False):
+        send(90,16,1,1)
+        await both(143,M,M.Attributes.CurrentMode,1)
+        await both(120,Configuration,ATTRS[10],1)
         before = len(writes())
-        await controllers[0].SendCommand(node,ep,C.OnOff.Commands.On())
-        assert len(writes()) == before+1
-        assert bytes.fromhex(writes()[-1]["zcl"])[5:] == record(16,1,1)
-        await both(ep,C.OnOff,C.OnOff.Attributes.OnOff,True)
-        await controllers[1].SendCommand(node,ep,C.OnOff.Commands.Off())
-        await both(ep,C.OnOff,C.OnOff.Attributes.OnOff,False)
+        (root/"tuya-drop-all").touch()
+        try:
+            try:
+                if standard:
+                    await controllers[0].SendCommand(node,143,M.Commands.ChangeToMode(newMode=0))
+                else:
+                    await controllers[1].SendCommand(node,120,SetField(10,0))
+            except (InteractionModelError,TimeoutError):
+                pass
+            else:
+                raise AssertionError("unconfirmed indicator write succeeded")
+            assert len(writes()) == before+1
+            for ctrl in controllers:
+                assert isinstance(await read(ctrl,143,M,M.Attributes.CurrentMode),ValueDecodeFailure)
+                assert await read(ctrl,120,Configuration,ATTRS[10]) == NullValue
+        finally:
+            (root/"tuya-drop-all").unlink(missing_ok=True)
+        send(90,16,1,0)
+        await both(143,M,M.Attributes.CurrentMode,0)
+        await both(120,Configuration,ATTRS[10],0)
     # A cached equal value cannot confirm a new request whose report was lost.
     await controllers[0].SendCommand(node,140,M.Commands.ChangeToMode(newMode=1))
     before = len(writes())
@@ -106,4 +125,4 @@ async def verify(controllers, node, root, phase):
     assert isinstance(await read(controllers[1],140,M,M.Attributes.CurrentMode),ValueDecodeFailure)
     await controllers[1].SendCommand(node,140,M.Commands.ChangeToMode(newMode=0))
     await both(140,M,M.Attributes.CurrentMode,0)
-    print("PASS standard Mode Select choices and backlight controls: both fabrics, bounds, fresh confirmation and lost reply", flush=True)
+    print("PASS standard Mode Select choices and backlight controls: both fabrics, bounds, fresh confirmation, cross-interface uncertainty and lost reply", flush=True)

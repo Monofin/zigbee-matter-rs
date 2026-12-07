@@ -52,7 +52,7 @@ async def verify(controllers, node, root):
 
     def send(ep, wire, value):
         body = bytes.fromhex("18010a000039") + struct.pack("<f", value)
-        (root / "reports").write_text(f"zcl {ep} {wire} {body.hex()}\n")
+        (root / "reports").write_text(f"zcl-to {ep} 1 {4 if wire >= 0x041f else 3} {wire} {body.hex()}\n")
 
     for ctrl in controllers:
         for ep, cluster, _, _ in cases:

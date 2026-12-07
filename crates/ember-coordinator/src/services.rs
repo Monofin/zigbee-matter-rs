@@ -86,6 +86,8 @@ impl Profile {
 pub(crate) struct Services {
     pub ias: Option<crate::ias::Service>,
     protocol: Option<zigbee_services::Server>,
+    ota: crate::ota::Server,
+    ota_peers: BTreeMap<u64, Destination>,
     version_sequence: u8,
     profiles: BTreeMap<(u64, u8), Profile>,
     versions: BTreeMap<(u64, u8), (Destination, String)>,
@@ -121,6 +123,38 @@ impl Services {
             return Ok(false);
         };
         let key = (peer.ieee(), msg.aps.src);
+        if msg.aps.cluster == zigbee_services::ota::CLUSTER {
+            // An offer belongs to the membership that queried for it. A reset,
+            // leave or reassignment requires a new query before resuming blocks.
+            self.ota_peers.retain(|ieee, previous| {
+                if radio.current(previous) {
+                    true
+                } else {
+                    self.ota.retire_transfer(*ieee);
+                    false
+                }
+            });
+            if self
+                .ota_peers
+                .get(&key.0)
+                .is_some_and(|old| !old.same_assignment(&peer))
+            {
+                self.ota.retire_transfer(key.0);
+            }
+            let frame = zigbee_zcl::Frame::decode(msg.body)?;
+            let reply = zigbee_services::ota::reply(msg.kind, frame, |request| {
+                self.ota.respond(key.0, key.1, request)
+            })?;
+            if self.ota.is_transferring(key.0) {
+                self.ota_peers.insert(key.0, peer.clone());
+            } else {
+                self.ota_peers.remove(&key.0);
+            }
+            if let Some(reply) = reply {
+                radio.protocol_reply(&peer, &msg, &reply).await?;
+            }
+            return Ok(true);
+        }
         let device = self.profiles.get(&key).map(|p| p.device);
         let dispatch = self.protocol.as_mut().expect("enabled").handle(
             msg.kind,
@@ -142,6 +176,41 @@ impl Services {
     }
 }
 impl Ezsp<'_> {
+    pub(crate) fn service_input(&self, msg: &Incoming<'_>) -> bool {
+        msg.kind <= 1
+            && msg.aps.profile == 0x104
+            && msg.aps.dst == 1
+            && (1..=240).contains(&msg.aps.src)
+            && self.services.as_ref().is_some_and(|s| {
+                s.protocol.is_some()
+                    && zigbee_services::Server::interested(msg.aps.cluster, msg.body)
+                    || s.ias.as_ref().is_some_and(|ias| ias.interested(msg))
+            })
+    }
+
+    pub(crate) fn owns_service_input(&self, ieee: u64, msg: &Incoming<'_>) -> Result<bool> {
+        if !self.service_input(msg) {
+            return Ok(false);
+        }
+        let services = self.services.as_ref().expect("enabled service");
+        Ok(
+            msg.aps.cluster == zigbee_services::ota::CLUSTER && services.ota.scheduled(ieee)
+                || services.profiles.contains_key(&(ieee, msg.aps.src))
+                || services
+                    .ias
+                    .as_ref()
+                    .map(|s| s.owns(ieee, msg.aps.src))
+                    .transpose()?
+                    .unwrap_or(false),
+        )
+    }
+
+    pub fn install_ota_catalogue(&mut self, server: crate::ota::Server) {
+        let services = self.services.get_or_insert_with(Default::default);
+        services.ota_peers.clear();
+        services.ota = server;
+    }
+
     pub fn configure_services(
         &mut self,
         config: &Config,
@@ -315,8 +384,9 @@ impl Ezsp<'_> {
         ensure!(self.current(peer), crate::ash::DestinationRetired);
         Ok(())
     }
-    /// Only selected protocol requests pay the lookup cost. Both NCP indexes and
-    /// buffered lifecycle evidence are checked before acquiring a reply lease.
+    /// Authenticated source metadata and current session assignments are already
+    /// identity evidence. Neither requires an NCP address-table slot. Unidentified
+    /// requests still verify both NCP indexes before acquiring a reply lease.
     pub(crate) async fn service_peer(
         &mut self,
         msg: &Incoming<'_>,
@@ -325,8 +395,15 @@ impl Ezsp<'_> {
         if !self.sender_lookup_unambiguous(msg.sender, source) {
             return Ok(None);
         }
-        let ieee = if let Some(id) = source {
-            id
+        let ieee = if let Some(id) = source.or_else(|| self.verified_sender(msg.sender)) {
+            if !crate::ash::valid_pair(id, msg.sender)
+                || !self.sender_lookup_unambiguous(msg.sender, Some(id))
+                || !self.adapter_mapping(id, msg.sender)
+            {
+                return Ok(None);
+            }
+            let peer = self.destination(id, msg.sender)?;
+            return Ok(self.current(&peer).then_some(peer));
         } else {
             let reply = crate::coordinator::request(self, 0x61, &msg.sender.to_le_bytes()).await?;
             let [0, bytes @ ..] = reply.as_slice() else {

@@ -43,19 +43,23 @@ Look for the verified coordinator channel and the operational fabric count. Then
 
 Original code is available under **MIT OR Apache-2.0**. See the [upstream notices](THIRD-PARTY.md), [contribution guide](CONTRIBUTING.md) and [current qualification results](docs/TUYA-QUALIFICATION.md).
 
+For Zigbee firmware updates, see the [approved-image catalogue, device approval and cancellation commands](docs/OTA.md).
+
+To add a device to a Zigbee group or change its bindings, see [Zigbee group and binding administration](docs/ZIGBEE-ADMIN.md).
+
 ## Device ports
 
 | Function | Current implementation |
 | --- | --- |
-| Momentary switch | Reviewed TS0041 single, double and hold gestures. The hold code represents a completed gesture and provides no physical release timestamp. |
+| Momentary switch | Reviewed Tuya, SONOFF SNZB-01P and both IKEA SOMRIG buttons: single, double and completed hold gestures. SOMRIG holds are delivered on release; early press edges do not create duplicate completed actions. See [family boundaries](docs/FAMILY-COVERAGE.md). |
 | Environmental measurements | Temperature, humidity, illuminance, pressure and flow have typed report paths, immediate explicit-unknown handling and independent freshness. Multiple environmental functions from the same physical endpoint can share a Matter endpoint. The physical evidence differs by device. |
 | Contact and water-leak detectors | IAS Zone type and status must agree with the configured endpoint. A closed contact and a detected leak each report Boolean State true. Status notifications and attribute reports are supported. Automatic enrollment uses durable zone IDs, typed ownership checks and confirmed device readback. Physical IAS hardware qualification remains outstanding. |
-| Occupancy sensors | The interview reads sensing technology from cluster 0x0406. PIR, ultrasonic, combined PIR/ultrasonic and physical-contact sensors have distinct Matter feature maps. |
+| Occupancy sensors | Standard Occupancy Sensing uses the interviewed technology. Reviewed IAS, IKEA timed-command and Aqara pulse profiles also expose PIR occupancy. Device-reported clears and inferred expiry retain their respective timing. [Motion sources and timers](docs/CONFIGURATION.md#motion-sensors). |
 | Lights and outlets | On, Off and Toggle with Zigbee readback. Interviewed lamps and dimmable sockets add Level Control and physical Lighting services. Colour endpoints expose their evidenced HS, enhanced hue, XY and colour-temperature controls. Device types follow actual capabilities; required startup and coupling behaviour must be evidenced. See [colour controls](docs/colour-controls.md). |
 | Window coverings | Interviewed position-aware products expose lift, tilt, or both axes. Targets use the physical device’s resolution, and acknowledged movement remains distinct from observed arrival. See [combined covers](docs/COMBINED-COVERS.md). |
 | Air measurements | CO, CO₂, NO₂, ozone and formaldehyde use typed concentration measurements. PM2.5 mass requires a reviewed device and unit. A multi-gas sensor can place several concentrations on one bridged endpoint. |
 | Electrical measurements | Active, reactive and apparent power; RMS voltage/current; frequency; and cumulative imported/exported energy. A/B/C phases retain distinct identities. Each quantity requires instrument calibration, with correlated sample and scaling reads. See [typed metering](docs/TYPED-METERING.md). |
-| Battery | Evidenced user-replaceable CR2/CR123A sources and reviewed percentage-only sources compose on the device endpoint. Voltage, half-percent charge and reported charge warnings preserve independent unknown/freshness semantics. Unreported battery details remain unspecified. See [battery requirements](docs/BATTERY.md) and [Tuya limits](docs/TUYA-DATAPOINTS.md). |
+| Battery | Evidenced user-replaceable AA/AAA/C/D/CR2/CR123A sources and reviewed percentage-only sources compose on the device endpoint. Voltage, half-percent charge and reported charge warnings preserve independent unknown/freshness semantics. Unreported battery details remain unspecified. See [battery requirements](docs/BATTERY.md) and [Tuya limits](docs/TUYA-DATAPOINTS.md). |
 | Fans | All five standard mode sequences, including Auto, use confirmed physical modes. A requested manual percentage is retained within the selected physical speed range. Auto does not invent actual speed. Direction, rocking and wind require device-specific evidence. |
 | Thermostats | Evidenced heating, cooling and automatic changeover, occupied/unoccupied setpoints, limits, calibration, relay state and demand. Coupled changes preserve the deadband and confirm each physical write. Schedules and proprietary TRV controls require further profiles. See [standard climate](docs/STANDARD-CLIMATE.md). |
 | Identify | An interviewed server and configured physical indication enable timed identification, reads, writes and subscriptions. Discovered TriggerEffect support enables the standard effects; the physical device owns their completion. |
@@ -76,6 +80,8 @@ For the occurrence export, place the checksum-matched `z2m.jsonl` and `deconz.js
 The function ledger records the source signature, proposed Matter cluster and member IDs, access evidence and unresolved details. The definition ledger links those signatures to selectors, endpoint roles and exact-identity leads from other sources. Its strongest-evidence category applies to the best-supported function only. The mapper checks the source revisions and row identities. To verify the bundled target-name index against the Rust stack’s own CSA input, pass `--matter-idl` with its locked `controller-clusters-V1.6.0.0.matter` file.
 
 Detector sources use a completed interview file in the private manifest. Set `kind` to `"contact"`, `"water_leak"` or an object such as `{"occupancy":"ultrasonic"}`. A missing type observation or conflicting type blocks that mapping. After expiry the endpoint reports unreachable. A fresh clear or occupied report restores it. For fixtures, `qualification/detector_fixtures.py PRIVATE_SIM_STATE` adds six synthetic endpoints to the serial simulator’s manifest. The two-controller qualification checks the new endpoints when present.
+
+Explicit new-device interviews reconcile [Zigbee reporting and bindings](docs/REPORTING-ADMISSION.md). Ordinary startup preserves existing bindings.
 
 ### Configuring the new functions
 
@@ -157,6 +163,8 @@ Use `compose.yaml` with the following environment. Set the manifest's serial pat
 
 Check the manifest offline with `docker run --rm --network none --read-only --user "$MATTER_UID:$MATTER_GID" -v "$MATTER_STATE:/state:ro" "$MATTER_IMAGE" --check-config /state`. This validates settings without accessing the radio or writing fabric state. Validate the deployment with `docker compose -f compose.yaml config --quiet`. Use `up -d` only when the instance has exclusive ownership of its commissioned radio. The runtime uses host networking for IPv6 and mDNS. Back up the private instance directory with the process stopped and preserve its permissions. Concurrent copies of a commissioned instance would advertise the same identity.
 
+Provide household names using the manifest’s `endpoint_labels` map. Both fabrics can read the names and a controller with Manage access can rename an endpoint. The stable endpoint identity survives a rename. Use the [offline inventory commands](docs/INVENTORY.md) to preview, add or retire reviewed functions.
+
 ## Qualifying a migration
 
 The two-fabric serial suite exercises typed sensors, lights, covers and meters. It sends reads, writes and commands from independent Matter controllers, injects Zigbee reports over a pseudo-terminal, and repeats after restarting the same bridge. On Linux, set `BRIDGE_IMAGE` to the built image, `CONTROLLER_VENV` to a native Project CHIP Python environment and `PAA_DIR` to its development attestation trust directory. Run `qualification/runtime_trial.sh`. The script creates a private instance and internal IPv6 network and releases the containers, network and serial fixture on exit. Diagnostics stay in its private trial directory. The TS0041 and BF 263 also have physical bench evidence. Match the qualification method to the specific function before migration. Start with one known sensor on an isolated mesh. Check reads and change subscriptions from both controllers, re-read after a restart and observe a real report after a period of silence. A restarted bridge exposes an unknown measurement until the next valid physical report.
@@ -199,7 +207,7 @@ qualification limits and the remaining migration blockers.
 
 The configured bridge supports up to five Matter fabrics, 32 groups per fabric
 and 128 endpoints per group, with five group key sets per fabric. Scene storage
-has 128 shared slots. Scene recall uses confirmed Zigbee state; an accepted fade
+provides 128 slots per endpoint, shared across that endpoint’s fabrics. Scene recall uses confirmed Zigbee state; an accepted fade
 is not reported as a valid scene until its target and completion are observed.
 See [lighting services qualification](docs/lighting-services.md) for tested
 behaviour, persistence bounds and remaining profile limits.
