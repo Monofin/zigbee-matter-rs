@@ -392,11 +392,14 @@ impl color::ClusterAsyncHandler for Color<'_> {
         ctx: impl ReadContext,
     ) -> Result<u16, Error> {
         let limits = self.limits(ctx.attr().endpoint_id)?;
-        self.view
-            .read::<u16>(ctx)?
-            .into_option()
+        // A lamp without a physical coupling floor couples from its minimum.
+        Ok(self
+            .view
+            .read::<u16>(ctx)
+            .ok()
+            .and_then(|v| v.into_option())
             .filter(|v| (limits.min_mireds..=limits.max_mireds).contains(v))
-            .ok_or(ErrorCode::InvalidState.into())
+            .unwrap_or(limits.min_mireds))
     }
     async fn options(&self, ctx: impl ReadContext) -> Result<color::OptionsBitmap, Error> {
         Ok(color::OptionsBitmap::from_bits_retain(

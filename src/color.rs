@@ -74,12 +74,10 @@ pub fn classify_features(report: &InterviewReport, ep: &Endpoint<'_>) -> Option<
         (|| {
             let min_mireds = word(0x400b, 0x21)?;
             let max_mireds = word(0x400c, 0x21)?;
-            let coupled_min = word(0x400d, 0x21)?;
-            if min_mireds == 0
-                || min_mireds > max_mireds
-                || max_mireds > 0xfeff
-                || !(min_mireds..=max_mireds).contains(&coupled_min)
-            {
+            // CoupleColorTempToLevelMinMireds is often absent or zero on Tuya,
+            // GLEDOPTO and IKEA lamps; the Matter side then serves the physical
+            // minimum, which is always a valid coupling floor.
+            if min_mireds == 0 || min_mireds > max_mireds || max_mireds > 0xfeff {
                 return None;
             }
             Some(ColorLimits {
@@ -945,7 +943,7 @@ mod tests {
         );
     }
     #[test]
-    fn temperature_requires_real_coupling_limit_but_other_colour_modes_survive() {
+    fn temperature_does_not_need_a_physical_coupling_floor() {
         let ep = Endpoint {
             id: 1,
             profile: 0x104,
@@ -961,15 +959,17 @@ mod tests {
                 reading(1, 0x4010, 0x21, 65535),
             ],
         };
+        // Tuya, GLEDOPTO and IKEA lamps often omit CoupleColorTempToLevelMinMireds.
         let partial = classify_features(&report, &ep).unwrap();
-        assert!(partial.hue_saturation && partial.xy && partial.temperature.is_none());
-        report.entries.push(reading(2, 0x400d, 0x21, 180));
+        assert!(partial.hue_saturation && partial.xy && partial.temperature.is_some());
+        report.entries.push(reading(1, 0x400d, 0x21, 0));
         assert!(
             classify_features(&report, &ep)
                 .unwrap()
                 .temperature
-                .is_none()
+                .is_some()
         );
+        report.entries.pop();
         report.entries.push(reading(1, 0x400d, 0x21, 180));
         let full = classify_features(&report, &ep).unwrap();
         assert!(full.temperature.is_some());
@@ -1062,7 +1062,6 @@ mod tests {
             reading(1, 0x400a, 0x19, 0x11),
             reading(1, 0x400b, 0x21, 530),
             reading(1, 0x400c, 0x19, 500),
-            reading(1, 0x400d, 0x21, 100),
         ] {
             report.entries.push(contradictory);
             assert_eq!(classify(&report, &ep), None);
