@@ -61,6 +61,13 @@ struct Settings {
     endpoint_labels: std::collections::BTreeMap<u16, String>,
     #[serde(default)]
     bridge_name: Option<String>,
+    /// RAM-backed directory (for example under `/run`) for the frequent state
+    /// cache copy. Without it the cache reaches storage only at each flush.
+    #[serde(default)]
+    volatile_dir: Option<PathBuf>,
+    /// Minutes between synced writes of the state cache to the state directory.
+    #[serde(default = "default_flush_minutes")]
+    state_flush_minutes: u32,
     port: String,
     baud: u32,
     hardware_flow: bool,
@@ -78,6 +85,10 @@ struct Settings {
     passcode: u32,
     discriminator: u16,
     freshness_seconds: u32,
+}
+
+fn default_flush_minutes() -> u32 {
+    cache::DEFAULT_FLUSH_MINUTES
 }
 
 struct Validated {
@@ -150,6 +161,16 @@ fn validate(dir: &std::path::Path, bytes: &[u8], interview_only: bool) -> Result
         (1..=86400).contains(&config.freshness_seconds),
         "invalid freshness interval"
     );
+    ensure!(
+        (1..=1440).contains(&config.state_flush_minutes),
+        "state_flush_minutes requires 1 to 1440"
+    );
+    if let Some(volatile) = &config.volatile_dir {
+        ensure!(
+            volatile.is_absolute() && volatile.is_dir(),
+            "volatile_dir requires an existing absolute directory"
+        );
+    }
     ensure!(
         (1..=99999998).contains(&config.passcode)
             && config.discriminator < 4096
@@ -437,12 +458,26 @@ async fn main() -> Result<()> {
             peer_endpoints.entry(u64::from_str_radix(&source.ieee, 16)?).or_default().insert(source.matter_endpoint);
         }
         let endpoint_peers: std::collections::BTreeMap<_,_> = peer_endpoints.iter().flat_map(|(&ieee, eps)| eps.iter().map(move |&ep| (ep,ieee))).collect();
-        let clock = cache::Clock::current()?;
-        let mut cached = 0;
-        tx.send_modify(|s| cached = cache::restore(&dir, s, &endpoint_peers, clock));
-        if cached > 0 {
-            eprintln!("Restored {cached} last-known values from {}", cache::FILE);
+        let cache_places = cache::Places {
+            durable: dir.join(cache::FILE),
+            volatile: config.volatile_dir.as_ref().map(|d| d.join(format!("state-cache-{}.json", config.instance_id))),
+        };
+        if let Some(volatile) = &config.volatile_dir {
+            match cache::ram_backed(volatile) {
+                Ok(true) => (),
+                Ok(false) => eprintln!("volatile_dir {} is not RAM-backed; state cache copies will reach storage every {} s", volatile.display(), cache::CHECKPOINT.as_secs()),
+                Err(e) => eprintln!("Cannot check volatile_dir: {e:#}"),
+            }
         }
+        let clock = cache::Clock::current()?;
+        let mut cached = (0, None);
+        let candidates: Vec<_> = std::iter::once(cache_places.durable.clone()).chain(cache_places.volatile.clone()).collect();
+        tx.send_modify(|s| cached = cache::restore_newest(&candidates, s, &endpoint_peers, clock));
+        if let (n @ 1.., Some(from)) = &cached.clone() {
+            eprintln!("Restored {n} last-known values from {}", from.display());
+        }
+        let state_writer = cache::Writer::spawn(cache_places, endpoint_peers.clone())?;
+        let flush_every = Duration::from_secs(u64::from(config.state_flush_minutes) * 60);
         let mut directory = device_reports::Directory::for_peers(peer_endpoints.keys().copied());
         let mut lifecycle_wake = directory.subscribe_invalidations();
         let lifecycle = std::cell::RefCell::new(directory.subscribe_invalidations());
@@ -995,17 +1030,21 @@ async fn main() -> Result<()> {
             gesture_rx,
             request_tx,
         );
+        // Only a copy of the values is taken here; the writer thread does the I/O.
         let checkpoint = async {
-            let mut saved = tx.borrow().revision();
+            let start = tx.borrow().revision();
+            let (mut copied, mut flushed, mut last_flush) = (start, start, Instant::now());
             loop {
                 tokio::time::sleep(cache::CHECKPOINT).await;
-                let snapshot = tx.borrow().clone();
-                if snapshot.revision() == saved {
+                let revision = tx.borrow().revision();
+                let flush = revision != flushed && last_flush.elapsed() >= flush_every;
+                if !flush && (revision == copied || !state_writer.has_volatile()) {
                     continue;
                 }
-                match cache::Clock::current().and_then(|c| cache::save(&dir, &snapshot, &endpoint_peers, c)) {
-                    Ok(()) => saved = snapshot.revision(),
-                    Err(e) => eprintln!("State cache checkpoint failed: {e:#}"),
+                state_writer.offer(tx.borrow().clone(), flush);
+                copied = revision;
+                if flush {
+                    (flushed, last_flush) = (revision, Instant::now());
                 }
             }
         };
@@ -1019,10 +1058,7 @@ async fn main() -> Result<()> {
             _=term.recv()=>Ok(()),
             result=tokio::signal::ctrl_c()=>Ok(result?),
         };
-        let snapshot = tx.borrow().clone();
-        if let Err(e) = cache::Clock::current().and_then(|c| cache::save(&dir, &snapshot, &endpoint_peers, c)) {
-            eprintln!("Saving {} on stop failed: {e:#}", cache::FILE);
-        }
+        state_writer.finish(tx.borrow().clone());
         result
     }
     .await;

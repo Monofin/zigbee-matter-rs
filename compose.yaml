@@ -18,3 +18,10 @@ services:
     security_opt: [no-new-privileges:true]
     stop_grace_period: 20s
     restart: unless-stopped
+    # Cap container logs so a small board's SD card or eMMC is not written
+    # continuously. The local driver compresses and rotates them.
+    logging:
+      driver: local
+      options:
+        max-size: "1m"
+        max-file: "3"
