@@ -42,6 +42,7 @@ impl Physical {
             timers: !self.timers,
             startup: !self.startup,
             startup_level: dimmable && !self.startup_level,
+            startup_temperature: false,
         }
     }
 }
@@ -685,7 +686,8 @@ mod tests {
             crate::emulation::Parts {
                 timers: true,
                 startup: true,
-                startup_level: true
+                startup_level: true,
+                startup_temperature: false
             }
         );
         assert_eq!(physical_attributes(p.missing(true)), [(0, 0x10)]);
