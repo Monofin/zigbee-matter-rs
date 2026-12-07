@@ -211,8 +211,13 @@ pub fn describe(database: &Path, light_index: &Path, interview: &Path) -> Result
         }
         let motion = crate::motion::Decoder::resolve(&report, &ep, device, maker, model)?;
         if let Some(ref decoder) = motion {
-            functions.push(json!({"source_endpoint":ep.id,"function":matter_frontend::Kind::Occupancy(matter_frontend::Technology::Pir),
-                "cluster":decoder.cluster(),"evidence":"reviewed_motion_profile_and_interview"}));
+            let evidence = if decoder.vibration() {
+                "reviewed_vibration_profile: Matter has no vibration sensor, so occupancy clears after motion_hold_seconds (default 90)"
+            } else {
+                "reviewed_motion_profile_and_interview"
+            };
+            functions.push(json!({"source_endpoint":ep.id,"function":matter_frontend::Kind::Occupancy(decoder.technology()),
+                "cluster":decoder.cluster(),"evidence":evidence}));
         }
         for cluster in [0x0406, zigbee_devices::ias::CLUSTER] {
             if cluster == 0x0406 && motion.is_some() {

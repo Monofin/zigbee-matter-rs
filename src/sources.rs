@@ -328,18 +328,18 @@ impl Routes {
                                     || s.kind.meter().is_some() && s.tuya.is_none(),
                                 "phase selection requires a standard meter"
                             );
-                            let profile =
-                                if s.kind == Kind::Occupancy(matter_frontend::Technology::Pir) {
-                                    crate::motion::Decoder::resolve(
-                                        &report,
-                                        &ep,
-                                        device_type,
-                                        maker,
-                                        model,
-                                    )?
-                                } else {
-                                    None
-                                };
+                            let profile = if let Kind::Occupancy(technology) = s.kind {
+                                crate::motion::Decoder::resolve(
+                                    &report,
+                                    &ep,
+                                    device_type,
+                                    maker,
+                                    model,
+                                )?
+                                .filter(|decoder| decoder.technology() == technology)
+                            } else {
+                                None
+                            };
                             if let Some(profile) = profile {
                                 motion_cluster = Some(profile.cluster());
                                 motion.add(

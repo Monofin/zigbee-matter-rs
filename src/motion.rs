@@ -28,9 +28,18 @@ impl Decoder {
         maker: &str,
         model: &str,
     ) -> Result<Option<Self>> {
-        let input = Inputs::builtin()?
-            .resolve(maker, model, ep, device_type)
-            .filter(|p| p.publishes("occupancy"));
+        let mut profile = Inputs::builtin()?.resolve(maker, model, ep, device_type);
+        // Matter has no vibration sensor. A reviewed IAS vibration profile is
+        // presented as physical-contact occupancy that clears after its timeout.
+        if let Some(input) =
+            profile.take_if(|p| p.publishes("vibration") && p.handles(ias::CLUSTER))
+        {
+            return Ok(Some(Self::Profile {
+                input,
+                cluster: ias::CLUSTER,
+            }));
+        }
+        let input = profile.filter(|p| p.publishes("occupancy"));
         // These TS0202_1 fingerprints select ias_occupancy_alarm_1_with_timeout
         // in zigbee-herdsman-converters. Other TS0202 variants report restores.
         let pulse = model == "TS0202"
@@ -63,6 +72,18 @@ impl Decoder {
         }))
     }
 
+    pub fn vibration(&self) -> bool {
+        matches!(self, Self::Profile { input, .. } if input.publishes("vibration"))
+    }
+
+    pub fn technology(&self) -> matter_frontend::Technology {
+        if self.vibration() {
+            matter_frontend::Technology::PhysicalContact
+        } else {
+            matter_frontend::Technology::Pir
+        }
+    }
+
     pub fn cluster(&self) -> u16 {
         match self {
             Self::Ias { .. } => ias::CLUSTER,
@@ -82,12 +103,17 @@ pub struct Peer {
 }
 
 impl Peer {
-    pub fn new(endpoint: u16, decoder: Decoder, hold_seconds: Option<u16>) -> Result<Self> {
+    pub fn new(endpoint: u16, mut decoder: Decoder, hold_seconds: Option<u16>) -> Result<Self> {
         anyhow::ensure!(
-            hold_seconds.is_none() || matches!(&decoder, Decoder::Ias { pulse: true }),
+            hold_seconds.is_none()
+                || matches!(&decoder, Decoder::Ias { pulse: true })
+                || decoder.vibration(),
             "motion_hold_seconds requires a reviewed pulse-only IAS profile"
         );
         anyhow::ensure!(hold_seconds != Some(0), "motion hold must be positive");
+        if let (Some(seconds), Decoder::Profile { input, .. }) = (hold_seconds, &mut decoder) {
+            input.set_vibration_timeout(seconds.into());
+        }
         Ok(Self {
             endpoint,
             decoder,
@@ -118,7 +144,7 @@ impl Peer {
                 self.last_frame = Some(at);
                 let value = effects
                     .iter()
-                    .find(|(name, _)| *name == "occupancy")?
+                    .find(|(name, _)| matches!(*name, "occupancy" | "vibration"))?
                     .1
                     .as_bool()?;
                 (value, input.deadline())
@@ -255,6 +281,45 @@ mod tests {
             body: status(bits),
         }
     }
+    #[test]
+    fn reviewed_vibration_is_physical_contact_occupancy_that_times_out() -> Result<()> {
+        let report = InterviewReport {
+            finished: true,
+            entries: Vec::new(),
+        };
+        let ep = Endpoint {
+            id: 1,
+            profile: 0x0104,
+            servers: &[0, 1, ias::CLUSTER],
+            clients: &[],
+        };
+        let decoder =
+            Decoder::resolve(&report, &ep, 0x0402, "_TZ3000_lqpt3mvr", "TS0210")?.unwrap();
+        assert!(decoder.vibration());
+        assert_eq!(
+            decoder.technology(),
+            matter_frontend::Technology::PhysicalContact
+        );
+        assert_eq!(decoder.cluster(), ias::CLUSTER);
+        let mut motion = Motion::default();
+        motion.add((1, 1), Peer::new(8, decoder, Some(10))?)?;
+        let start = Instant::now();
+        assert_eq!(motion.report(&packet(start, 1)), Some((8, true)));
+        let path = (8, 0x406, 0);
+        let mut samples = Samples::new();
+        samples.insert(
+            path,
+            Sample {
+                received: start,
+                value: Some(1),
+            },
+        );
+        assert!(!motion.expire(&mut samples, start + Duration::from_secs(9)));
+        assert!(motion.expire(&mut samples, start + Duration::from_secs(10)));
+        assert_eq!(samples[&path].value, Some(0));
+        Ok(())
+    }
+
     #[test]
     fn reviewed_standard_motion_needs_no_interviewed_sensor_type() -> Result<()> {
         let report = InterviewReport {
