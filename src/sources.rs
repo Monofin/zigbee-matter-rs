@@ -114,6 +114,7 @@ impl Routes {
                 "\"button\" selects a key of a button source"
             );
             let mut motion_cluster = None;
+            let mut lux_cluster = None;
             let mut button_cluster = None;
             let mut profile = 0x0104;
             let cluster = if s.tuya.is_some()
@@ -140,7 +141,9 @@ impl Routes {
                         | Kind::Contact
                         | Kind::WaterLeak
                         | Kind::Occupancy(_)
-                ) {
+                )
+                || (s.kind == Kind::Illuminance && s.interview.is_some())
+            {
                 let name = s
                     .interview
                     .as_ref()
@@ -562,6 +565,29 @@ impl Routes {
                             }
                             power.insert(s.matter_endpoint, (ieee, s.endpoint));
                         }
+                        // A standard server keeps the standard path. Without one,
+                        // only a reviewed motion profile that reports light level
+                        // elsewhere (Aqara P1 in its Lumi cluster, VALLHORN on an
+                        // endpoint whose descriptor omits the server) qualifies.
+                        Kind::Illuminance if !servers.contains(&0x0400) => {
+                            let input = zigbee_devices::input::Inputs::builtin()?
+                                .resolve(maker, model, &ep, device_type)
+                                .filter(|input| input.publishes("illuminance"))
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!("missing interviewed measurement server")
+                                })?;
+                            let cluster = [0x0400, 0xfcc0]
+                                .into_iter()
+                                .find(|&cluster| input.handles(cluster))
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!("reviewed profile reports no light level")
+                                })?;
+                            lux_cluster = Some(cluster);
+                            motion.add_lux(
+                                (ieee, s.endpoint),
+                                crate::motion::Lux::new(s.matter_endpoint, input, cluster),
+                            )?;
+                        }
                         _ => ensure!(
                             servers.contains(&u16::try_from(s.kind.cluster())?),
                             "missing interviewed measurement server"
@@ -581,6 +607,7 @@ impl Routes {
                         Kind::Air(substance) => substance.cluster() as u16,
                         Kind::Contact | Kind::WaterLeak => zigbee_devices::ias::CLUSTER,
                         Kind::Occupancy(_) => motion_cluster.unwrap_or(0x0406),
+                        Kind::Illuminance => lux_cluster.unwrap_or(0x0400),
                         Kind::PositionAwareCover(_) => 0x0102,
                         Kind::Button => button_cluster.expect("validated button"),
                         Kind::OnOffLight
@@ -686,7 +713,9 @@ impl Routes {
                 );
             }
             // The keys of one remote share its command clusters.
-            if s.tuya.is_none() && s.button.is_none() {
+            // Profile light level is decoded by the motion module, not by
+            // attribute routes, and the bridge never reads or binds it.
+            if s.tuya.is_none() && s.button.is_none() && lux_cluster.is_none() {
                 ensure!(
                     routes
                         .insert((ieee, s.endpoint, cluster), s.matter_endpoint)
