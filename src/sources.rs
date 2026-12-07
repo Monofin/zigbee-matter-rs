@@ -80,6 +80,10 @@ impl Routes {
                     && (2..=0xfffe).contains(&s.matter_endpoint),
                 "invalid source or endpoint"
             );
+            features
+                .serials
+                .entry(s.matter_endpoint)
+                .or_insert_with(|| format!("{ieee:016x}-{:02x}", s.endpoint));
             ensure!(
                 !matches!(
                     s.kind,
@@ -195,7 +199,8 @@ impl Routes {
                         matches!(&entry.observation,
                         Observation::CommandsReceived {endpoint,cluster:3,commands}
                         if *endpoint==s.endpoint && commands.contains(&0x40))
-                    }) {
+                    }) || crate::lighting::silent_discovery(&report, s.endpoint)
+                    {
                         features.identification_effects.insert(s.matter_endpoint);
                     }
                     wanted.insert((s.endpoint, 3));
@@ -484,6 +489,12 @@ impl Routes {
                                     "dimmable outlet requires Level Control"
                                 );
                                 ensure!(
+                                    zigbee_devices::outlet::Outlets::builtin()?
+                                        .resolve(maker, model, &ep, device_type)
+                                        .is_none(),
+                                    "this product's reviewed profile is a plain outlet: it advertises Level Control but does not dim"
+                                );
+                                ensure!(
                                     routes
                                         .insert((ieee, s.endpoint, 8), s.matter_endpoint)
                                         .is_none(),
@@ -640,6 +651,17 @@ impl Routes {
                 .all(|id| !routes.values().any(|other| other == id)),
             "cannot mix standard and Tuya observations on one Matter endpoint"
         );
+        // Several Matter endpoints can come from one Zigbee endpoint, such as one switch per
+        // remote key. Those also carry their Matter endpoint so each bridged identity is unique.
+        let mut uses = BTreeMap::<String, usize>::new();
+        for serial in features.serials.values() {
+            *uses.entry(serial.clone()).or_default() += 1;
+        }
+        for (ep, serial) in features.serials.iter_mut() {
+            if uses[serial.as_str()] > 1 {
+                serial.push_str(&format!("-{ep:x}"));
+            }
+        }
         Ok(Self {
             motion,
             tuya,

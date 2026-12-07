@@ -416,6 +416,7 @@ pub fn endpoints<'a>(
 struct Basic<'a> {
     labels: std::cell::RefCell<crate::labels::Labels<'a>>,
     names: &'a BTreeMap<u16, (String, String)>,
+    serials: &'a BTreeMap<u16, String>,
     view: Rc<View>,
     instance: &'a str,
     kinds: &'a BTreeMap<u16, Kind>,
@@ -425,7 +426,7 @@ struct Basic<'a> {
 impl basic::ClusterHandler for Basic<'_> {
     const CLUSTER: Cluster<'static> = basic::FULL_CLUSTER
         .with_features(0)
-        .with_attrs(with!(required;basic::AttributeId::UniqueID|basic::AttributeId::Reachable|basic::AttributeId::NodeLabel|basic::AttributeId::VendorName|basic::AttributeId::ProductName))
+        .with_attrs(with!(required;basic::AttributeId::UniqueID|basic::AttributeId::Reachable|basic::AttributeId::NodeLabel|basic::AttributeId::VendorName|basic::AttributeId::ProductName|basic::AttributeId::SerialNumber))
         .with_cmds(with!());
     fn dataver(&self) -> u32 {
         self.view.basic_version.get()
@@ -474,6 +475,17 @@ impl basic::ClusterHandler for Basic<'_> {
             .get(&ctx.attr().endpoint_id)
             .map_or("", |n| n.1.as_str());
         Ok(out.set(name)?)
+    }
+    fn serial_number<P: TLVBuilderParent>(
+        &self,
+        ctx: impl ReadContext,
+        out: Utf8StrBuilder<P>,
+    ) -> Result<P, Error> {
+        Ok(out.set(
+            self.serials
+                .get(&ctx.attr().endpoint_id)
+                .map_or("", String::as_str),
+        )?)
     }
     fn unique_id<P: TLVBuilderParent>(
         &self,
@@ -650,6 +662,7 @@ pub fn handlers<'a>(
     identify_types: &'a BTreeMap<u16, Presentation>,
     labels: crate::labels::Labels<'a>,
     names: &'a BTreeMap<u16, (String, String)>,
+    serials: &'a BTreeMap<u16, String>,
     meters: &'a crate::meter::Calibrations,
     voltages: &'a BTreeMap<u16, crate::Accuracy>,
     power_modes: &'a BTreeMap<u16, crate::PowerMode>,
@@ -735,6 +748,7 @@ pub fn handlers<'a>(
                 Async(basic::HandlerAdaptor(Basic {
                     labels: std::cell::RefCell::new(labels),
                     names,
+                    serials,
                     view: view.clone(),
                     input:input.clone(),
                     kinds,

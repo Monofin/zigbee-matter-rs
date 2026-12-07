@@ -1203,11 +1203,17 @@ where
                 arr.end()
             }
             ArrayAttributeRead::ReadNone(arr) => arr.end(),
-            ArrayAttributeRead::ReadOne(_idx, _entry) => {
-                // Indexed single-row reads aren't useful here (we only
-                // emit one row); reject as not found.
-                Err(ErrorCode::AttributeNotFound.into())
-            }
+            // A report too large for one message sends the list item by item. The single row
+            // is index 0; ConstraintError marks the end of the list for the chunking reader.
+            ArrayAttributeRead::ReadOne(0, entry) if has_state => entry
+                .scene_count(scene_count)?
+                .current_scene(cur_scene)?
+                .current_group(cur_group)?
+                .scene_valid(Some(valid))?
+                .remaining_capacity(remaining)?
+                .fabric_index(Some(accessor_fab_idx.get()))?
+                .end(),
+            ArrayAttributeRead::ReadOne(_, _) => Err(ErrorCode::ConstraintError.into()),
         }
     }
 
