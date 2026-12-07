@@ -47,6 +47,15 @@ async def verify(controllers, node, root, phase):
         assert configured <= set(parts), sorted(configured - set(parts))[:10]
         labels = await ctrl.ReadAttribute(node, [basic.Attributes.NodeLabel])
         assert configured <= set(labels), sorted(configured - set(labels))[:10]
+        serials = await ctrl.ReadAttribute(node, [basic.Attributes.SerialNumber])
+        by_ep = {}
+        for s in config["sources"]:
+            by_ep.setdefault(s["matter_endpoint"], f'{s["ieee"]}-{s["endpoint"]:02x}')
+        shared = [v for v in by_ep.values() if list(by_ep.values()).count(v) > 1]
+        by_ep = {ep: f"{v}-{ep:x}" if v in shared else v for ep, v in by_ep.items()}
+        wrong = [ep for ep in configured if serials[ep][basic][basic.Attributes.SerialNumber] != by_ep[ep]]
+        assert not wrong, [(ep, serials[ep][basic][basic.Attributes.SerialNumber], by_ep[ep]) for ep in wrong[:5]]
+        print(f"INFO controller {n}: SerialNumber is IEEE-endpoint on all {len(configured)} endpoints", flush=True)
         print(f"INFO controller {n}: {len(parts)} endpoints in PartsList, names read in {time.monotonic() - started:.1f}s", flush=True)
     if phase == "scale-only":
         started = time.monotonic()
