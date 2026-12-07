@@ -26,6 +26,9 @@ pub struct Source {
     pub interview: Option<String>,
     #[serde(default)]
     pub identify: Option<matter_frontend::Presentation>,
+    /// The physical key of a reviewed multi-key remote, such as "on" or "left".
+    #[serde(default)]
+    pub button: Option<String>,
 }
 pub struct Routes {
     pub motion: crate::motion::Motion,
@@ -39,7 +42,7 @@ pub struct Routes {
     pub covers: BTreeMap<u16, crate::covers::CoverPeer>,
     pub level_quirks: BTreeMap<u16, zigbee_devices::lighting::LightingQuirk>,
     pub power: BTreeMap<u16, (u64, u8)>,
-    buttons: BTreeMap<(u64, u8), (u16, Button)>,
+    buttons: BTreeMap<(u64, u8), Vec<(u16, Button)>>,
     pub kinds: BTreeMap<u16, Kind>,
     routes: BTreeMap<(u64, u8, u16), u16>,
     wanted: BTreeSet<(u8, u16)>,
@@ -90,6 +93,10 @@ impl Routes {
             ensure!(
                 s.phase == crate::meter::Phase::A || s.kind.meter().is_some() && s.tuya.is_none(),
                 "phase selection requires a standard meter"
+            );
+            ensure!(
+                s.button.is_none() || s.kind == Kind::Button,
+                "\"button\" selects a key of a button source"
             );
             let mut motion_cluster = None;
             let mut button_cluster = None;
@@ -377,16 +384,33 @@ impl Routes {
                             wanted.insert((s.endpoint, 0x0100));
                         }
                         Kind::Button => {
-                            let btn = Button::resolve(maker, model, &ep, device_type)?.ok_or_else(
-                                || anyhow::anyhow!("button fingerprint does not match"),
-                            )?;
+                            let btn = Button::resolve_key(
+                                maker,
+                                model,
+                                &ep,
+                                device_type,
+                                s.button.as_deref(),
+                            )?
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "button fingerprint does not match{}",
+                                    match ember_coordinator::buttons::keys(maker, model) {
+                                        keys if keys.is_empty() => String::new(),
+                                        keys => format!("; choose \"button\" from {keys:?}"),
+                                    }
+                                )
+                            })?;
                             button_cluster = Some(btn.cluster());
+                            for cluster in btn.clusters() {
+                                wanted.insert((s.endpoint, cluster));
+                            }
+                            let keys: &mut Vec<(u16, Button)> =
+                                buttons.entry((ieee, s.endpoint)).or_default();
                             ensure!(
-                                buttons
-                                    .insert((ieee, s.endpoint), (s.matter_endpoint, btn))
-                                    .is_none(),
+                                keys.is_empty() || s.button.is_some(),
                                 "duplicate button source"
                             );
+                            keys.push((s.matter_endpoint, btn));
                         }
                         Kind::OnOffLight
                         | Kind::ColorTemperatureLight(_)
@@ -599,7 +623,8 @@ impl Routes {
                     "duplicate Matter endpoint"
                 );
             }
-            if s.tuya.is_none() {
+            // The keys of one remote share its command clusters.
+            if s.tuya.is_none() && s.button.is_none() {
                 ensure!(
                     routes
                         .insert((ieee, s.endpoint, cluster), s.matter_endpoint)
@@ -661,19 +686,26 @@ impl Routes {
         &self,
         report: &ember_coordinator::device_reports::Report,
     ) -> Option<(u16, matter_frontend::Gesture)> {
-        let (id, button) = self.buttons.get(&(report.ieee, report.endpoint))?;
         use matter_frontend::Gesture;
         use zigbee_devices::tuya::ButtonAction;
-        let action = button.action(
-            report.profile,
-            report.cluster,
-            report.endpoint,
-            report.destination,
-            Frame::decode(&report.body).ok()?,
-            report.received,
-        )?;
+        // Every key sees the frame, so a press of one key ends a hold of another.
+        let mut gesture = None;
+        for (id, button) in self.buttons.get(&(report.ieee, report.endpoint))? {
+            let action = button.action(
+                report.profile,
+                report.cluster,
+                report.endpoint,
+                report.destination,
+                Frame::decode(&report.body).ok()?,
+                report.received,
+            );
+            if gesture.is_none() {
+                gesture = action.map(|action| (*id, action));
+            }
+        }
+        let (id, action) = gesture?;
         Some((
-            *id,
+            id,
             match action {
                 ButtonAction::Single => Gesture::Single,
                 ButtonAction::Double => Gesture::Double,
@@ -942,6 +974,7 @@ mod tests {
     fn source(kind: Kind, ieee: &str) -> Source {
         Source {
             motion_hold_seconds: None,
+            button: None,
             phase: crate::meter::Phase::A,
             tuya: None,
             ieee: ieee.into(),
@@ -952,6 +985,60 @@ mod tests {
             identify: None,
             battery: None,
         }
+    }
+
+    #[test]
+    fn each_key_of_a_reviewed_remote_is_its_own_switch() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let text = |s: &str| {
+            let mut b = vec![s.len() as u8];
+            b.extend(s.bytes());
+            b
+        };
+        let rows = [
+            serde_json::json!({"unix_ms":0,"event":"target","ieee":"1122334455660009","short":9,"identity_source":"announcement"}),
+            serde_json::json!({"unix_ms":0,"event":"active_endpoints","sequence":1,"endpoints":[1]}),
+            serde_json::json!({"unix_ms":0,"event":"simple_descriptor","sequence":2,"endpoint":1,
+                "descriptor":{"profile":260,"device":0x0820,"version":1,"servers":[0,1],"clients":[6,8]}}),
+            serde_json::json!({"unix_ms":0,"event":"attribute","sequence":3,"endpoint":1,"cluster":0,"attribute":4,
+                "result":"value","data_type":66,"bytes":text("IKEA of Sweden")}),
+            serde_json::json!({"unix_ms":0,"event":"attribute","sequence":3,"endpoint":1,"cluster":0,"attribute":5,
+                "result":"value","data_type":66,"bytes":text("TRADFRI on/off switch")}),
+            serde_json::json!({"unix_ms":0,"event":"finished"}),
+        ];
+        let lines: String = rows.iter().map(|r| format!("{r}\n")).collect();
+        std::fs::write(dir.join("remote.jsonl"), lines)?;
+        let key = |name: Option<&str>, matter_endpoint| Source {
+            button: name.map(Into::into),
+            matter_endpoint,
+            interview: Some("remote.jsonl".into()),
+            ..source(Kind::Button, "1122334455660009")
+        };
+        let routes = Routes::new(&[key(Some("on"), 2), key(Some("off"), 3)], dir)?;
+        let report = |cluster, body: Vec<u8>| ember_coordinator::device_reports::Report {
+            received: std::time::Instant::now(),
+            ieee: 0x1122334455660009,
+            profile: 0x104,
+            destination: 1,
+            endpoint: 1,
+            cluster,
+            body,
+        };
+        assert!(routes.interested(1, 6) && routes.interested(1, 8));
+        let off = routes.gesture(&report(6, vec![0x01, 1, 0]));
+        assert!(matches!(off, Some((3, matter_frontend::Gesture::Single))));
+        let on = routes.gesture(&report(6, vec![0x01, 2, 1]));
+        assert!(matches!(on, Some((2, matter_frontend::Gesture::Single))));
+        assert!(
+            Routes::new(&[key(None, 2)], dir).is_err(),
+            "a key is required"
+        );
+        assert!(Routes::new(&[key(Some("left"), 2)], dir).is_err());
+        let mut light = source(Kind::Temperature, "1122334455660001");
+        light.button = Some("on".into());
+        assert!(Routes::new(&[light], dir).is_err());
+        Ok(())
     }
 
     #[test]

@@ -105,6 +105,7 @@ fn validate(dir: &std::path::Path, bytes: &[u8], interview_only: bool) -> Result
     match (config.sensor_ieee.take(), config.endpoint) {
         (Some(ieee), Some(endpoint)) => sources.push(Source {
             motion_hold_seconds: None,
+            button: None,
             phase: crate::meter::Phase::A,
             tuya: None,
             ieee,

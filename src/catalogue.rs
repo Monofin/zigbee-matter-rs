@@ -60,7 +60,28 @@ pub fn describe(database: &Path, light_index: &Path, interview: &Path) -> Result
         {
             functions.push(json!({"source_endpoint":ep.id,"function":"tuya_datapoints","evidence":"reviewed_tuya_fingerprint","fields":crate::tuya::coverage(tuya)}));
         }
-        if let Some((maker, model)) = identity
+        let keys: Vec<_> = match identity {
+            Some((maker, model)) => ember_coordinator::buttons::keys(maker, model)
+                .into_iter()
+                .filter(|key| {
+                    ember_coordinator::buttons::Button::resolve_key(
+                        maker,
+                        model,
+                        &ep,
+                        device,
+                        Some(key),
+                    )
+                    .is_ok_and(|b| b.is_some())
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        if !keys.is_empty() {
+            // One Matter switch per physical key, each a source with "button".
+            for key in keys {
+                functions.push(json!({"source_endpoint":ep.id,"function":"momentary_button","button":key,"gestures":["single","hold"],"evidence":"reviewed_remote_key"}));
+            }
+        } else if let Some((maker, model)) = identity
             && ember_coordinator::buttons::Button::resolve(maker, model, &ep, device)?.is_some()
         {
             functions.push(json!({"source_endpoint":ep.id,"function":"momentary_button","gestures":["single","double","hold"],"evidence":"reviewed_button_fingerprint"}));

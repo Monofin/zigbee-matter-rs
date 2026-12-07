@@ -54,7 +54,9 @@ impl Decoder {
             return Ok(Some(Self::Ias { pulse }));
         }
         Ok(input.and_then(|input| {
-            [6, 0xfcc0]
+            // A reviewed standard-motion profile (such as IKEA VALLHORN) names
+            // the occupancy server, so the interview need not carry its type.
+            [6, 0xfcc0, 0x0406]
                 .into_iter()
                 .find(|&cluster| input.handles(cluster))
                 .map(|cluster| Self::Profile { input, cluster })
@@ -253,6 +255,34 @@ mod tests {
             body: status(bits),
         }
     }
+    #[test]
+    fn reviewed_standard_motion_needs_no_interviewed_sensor_type() -> Result<()> {
+        let report = InterviewReport {
+            finished: true,
+            entries: Vec::new(),
+        };
+        let ep = Endpoint {
+            id: 2,
+            profile: 0x0104,
+            servers: &[0, 3, 0x0406],
+            clients: &[3],
+        };
+        let maker = "IKEA of Sweden";
+        let model = "VALLHORN Wireless Motion Sensor";
+        let decoder = Decoder::resolve(&report, &ep, 0x0107, maker, model)?.unwrap();
+        assert_eq!(decoder.cluster(), 0x0406);
+        assert!(Decoder::resolve(&report, &ep, 0x0107, maker, "other")?.is_none());
+        let mut peer = Peer::new(8, decoder, None)?;
+        let now = Instant::now();
+        let occupancy = |bits: u8| vec![0x18, 1, 0x0a, 0, 0, 0x18, bits];
+        assert_eq!(peer.report(&occupancy(1), now), Some(true));
+        assert_eq!(
+            peer.report(&occupancy(0), now + Duration::from_secs(1)),
+            Some(false)
+        );
+        Ok(())
+    }
+
     #[test]
     fn pulse_expiry_retains_radio_age_and_reset_cancels_pending_work() -> Result<()> {
         let mut sources = Motion::default();
