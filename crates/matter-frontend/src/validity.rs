@@ -9,6 +9,28 @@ use std::{
 
 pub(crate) fn retained(path: AttributePath, input: &Samples, kinds: &BTreeMap<u16, Kind>) -> bool {
     let (endpoint, cluster, attribute) = path;
+    if input.is_quiet(endpoint)
+        && kinds.get(&endpoint).is_some_and(|kind| {
+            matches!(
+                kind,
+                Kind::Occupancy(_)
+                    | Kind::Contact
+                    | Kind::WaterLeak
+                    | Kind::Temperature
+                    | Kind::Humidity
+                    | Kind::Illuminance
+                    | Kind::Pressure
+                    | Kind::Flow
+                    | Kind::SoilMoisture(_)
+                    | Kind::Air(_)
+                    | Kind::Button
+            )
+        })
+    {
+        // A sleepy sensor reports on change: its last state stays true until
+        // it says otherwise or leaves the network.
+        return true;
+    }
     match kinds.get(&endpoint) {
         Some(kind) if cluster == 0x300 => {
             // Configuration does not need periodic reports. Preserve its actual
@@ -323,5 +345,54 @@ mod tests {
             ),
             None
         );
+    }
+    #[test]
+    fn a_sleepy_sensor_stays_reachable_through_silence_until_it_leaves() {
+        let at = Instant::now();
+        let freshness = Duration::from_secs(5);
+        let overnight = at + Duration::from_secs(12 * 3600);
+        let kinds = [
+            (10, Kind::Occupancy(crate::Technology::Pir)),
+            (11, Kind::Illuminance),
+        ]
+        .into();
+        let mut input = Samples::new();
+        input.set_quiet([10, 11]);
+        for path in [(10, 0x406, 0), (11, 0x400, 0)] {
+            input.insert(
+                path,
+                Sample {
+                    value: Some(1),
+                    received: at,
+                },
+            );
+        }
+        input.mark_active(10, at);
+        assert_eq!(input.activity_deadline(at, freshness), None);
+        for ep in [10, 11] {
+            assert!(input.reachable(ep, overnight, freshness));
+        }
+        for path in [(10, 0x406, 0), (11, 0x400, 0)] {
+            assert_eq!(value(path, &input, &kinds, overnight, freshness), Some(1));
+            assert_eq!(
+                deadline(path, &input[&path], &input, &kinds, at, freshness),
+                None
+            );
+        }
+        // Only a membership event (leave or retirement) makes it unreachable.
+        let left = overnight + Duration::from_secs(1);
+        input.invalidate_endpoint(10, left);
+        assert!(!input.reachable(10, left, freshness));
+        assert_eq!(value((10, 0x406, 0), &input, &kinds, left, freshness), None);
+        // It comes back with its next report after rejoining.
+        let back = left + Duration::from_secs(60);
+        input.insert(
+            (10, 0x406, 0),
+            Sample {
+                value: Some(0),
+                received: back,
+            },
+        );
+        assert!(input.reachable(10, back + Duration::from_secs(86400), freshness));
     }
 }
