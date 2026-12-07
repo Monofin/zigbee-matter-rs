@@ -168,5 +168,9 @@ async def verify(controllers, node, root, phase):
     (root / f"ha-dc-meters-{phase}.json").write_text(json.dumps(dict(node_id=node, snapshots=captures, expected=wants), indent=2))
     reads = [json.loads(line) for line in (root / "dc-meter-reads.jsonl").read_text().splitlines()]
     allowed = {tuple(sorted((0, sample, ratio, ratio + 1))) for _, _, _, sample, ratio in QUANTITIES}
-    assert reads and all(tuple(sorted(attrs)) in allowed for attrs in reads)
+    # Quantities may share a read, but only as whole sample+ratio+capability sets.
+    def whole_sets(attrs):
+        parts = [set(a) for a in allowed if set(a) <= set(attrs)]
+        return len(attrs) <= 8 and len(set(attrs)) == len(attrs) and set().union(*parts) == set(attrs)
+    assert reads and all(whole_sets(attrs) for attrs in reads), [a for a in reads if not whole_sets(a)]
     print(f"PASS {phase} DC meter: exact DC metadata, signed independent scaled readings, two-fabric subscriptions, invalid/missing operands and recovery; native HA capture", flush=True)

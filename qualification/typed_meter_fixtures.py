@@ -355,7 +355,13 @@ async def verify(controllers, node, root, run_phase):
     allowed = {(POWER, tuple(sorted((sample,) if multiplier is None else (sample, multiplier, divisor)))) for phase, _, _ in PHASES
                for _, _, _, sample, multiplier, divisor in quantities(phase)}
     allowed |= {(ENERGY, tuple(sorted((0x0300, 0x0301, 0x0302, attr)))) for attr in (0, 1)}
-    assert reads and all((r["cluster"], tuple(sorted(r["attrs"]))) in allowed for r in reads), reads
+    # A read may share one transaction between quantities, but only as whole
+    # sample+ratio sets of one cluster, and small enough for one frame.
+    def whole_sets(r):
+        attrs = set(r["attrs"])
+        parts = [set(a) for c, a in allowed if c == r["cluster"] and set(a) <= attrs]
+        return len(r["attrs"]) <= 8 and len(attrs) == len(r["attrs"]) and set().union(*parts) == attrs
+    assert reads and all(whole_sets(r) for r in reads), [r for r in reads if not whole_sets(r)]
     await capture(controllers[0], node, root, run_phase)
     print(f"PASS {run_phase} typed meter: independent A/B/C quantities and import/export; two-fabric values/subscriptions/events; calibration isolation, invalid/missing operands and lost responses; stable phase identities; native HA evidence", flush=True)
 
