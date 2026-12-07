@@ -668,6 +668,12 @@ async fn main() -> Result<()> {
                     s.mark_active(ep, report.received);
                 });
             }
+            if let Some((ep, value)) = routes.motion.lux(report) {
+                tx.send_modify(|s| {
+                    latest.borrow_mut().merge(s, ep, Observation::known(0x0400, 0, value, report.received));
+                    s.mark_active(ep, report.received);
+                });
+            }
             let observed =
                 routes.observe(report.ieee, report.endpoint, report.cluster, &report.body);
             if !observed.is_empty() {

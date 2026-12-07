@@ -167,9 +167,57 @@ impl Peer {
     }
 }
 
+/// Light level that a reviewed motion profile reports outside a standard
+/// Illuminance Measurement server, such as the Aqara P1 in its Lumi cluster.
+/// It has its own profile state, so it never disturbs the occupancy decoder.
+pub struct Lux {
+    endpoint: u16,
+    input: Input,
+    cluster: u16,
+    last_frame: Option<Instant>,
+}
+
+impl Lux {
+    pub fn new(endpoint: u16, input: Input, cluster: u16) -> Self {
+        Self {
+            endpoint,
+            input,
+            cluster,
+            last_frame: None,
+        }
+    }
+
+    fn report(&mut self, body: &[u8], at: Instant) -> Option<i32> {
+        if self.last_frame.is_some_and(|last| last >= at) {
+            return None;
+        }
+        let frame = Frame::decode(body).ok()?;
+        let effects = self.input.handle(self.cluster, frame, at).ok()?;
+        let lux = effects
+            .iter()
+            .find(|(name, _)| *name == "illuminance")?
+            .1
+            .as_f64()?;
+        self.last_frame = Some(at);
+        matter_illuminance(lux)
+    }
+}
+
+/// Matter MeasuredValue is 10000 x log10(lux) + 1; 0 means too dark to measure.
+fn matter_illuminance(lux: f64) -> Option<i32> {
+    if !lux.is_finite() || lux < 0.0 {
+        return None;
+    }
+    if lux == 0.0 {
+        return Some(0);
+    }
+    Some((10000.0 * lux.log10() + 1.0).round().clamp(1.0, 65534.0) as i32)
+}
+
 #[derive(Default)]
 pub struct Motion {
     peers: RefCell<BTreeMap<(u64, u8), Peer>>,
+    lux: RefCell<BTreeMap<(u64, u8), Lux>>,
     changed: Notify,
 }
 
@@ -181,6 +229,27 @@ impl Motion {
         );
         self.peers.get_mut().insert(device, peer);
         Ok(())
+    }
+
+    pub fn add_lux(&mut self, device: (u64, u8), lux: Lux) -> Result<()> {
+        anyhow::ensure!(
+            !self.lux.get_mut().contains_key(&device),
+            "duplicate light level source"
+        );
+        self.lux.get_mut().insert(device, lux);
+        Ok(())
+    }
+
+    pub fn lux(&self, report: &ember_coordinator::device_reports::Report) -> Option<(u16, i32)> {
+        if report.profile != 0x0104 || !matches!(report.destination, 1 | 0xff) {
+            return None;
+        }
+        let mut peers = self.lux.borrow_mut();
+        let peer = peers.get_mut(&(report.ieee, report.endpoint))?;
+        if peer.cluster != report.cluster {
+            return None;
+        }
+        Some((peer.endpoint, peer.report(&report.body, report.received)?))
     }
 
     pub fn report(
@@ -210,6 +279,10 @@ impl Motion {
             .range_mut((ieee, 0)..=(ieee, u8::MAX))
         {
             peer.reset(at);
+        }
+        for (_, lux) in self.lux.borrow_mut().range_mut((ieee, 0)..=(ieee, u8::MAX)) {
+            lux.last_frame = None;
+            lux.input.reset();
         }
         self.changed.notify_one();
     }
@@ -281,6 +354,77 @@ mod tests {
             body: status(bits),
         }
     }
+    fn lux_report(endpoint: u8, cluster: u16, body: Vec<u8>, at: Instant) -> Report {
+        Report {
+            received: at,
+            ieee: 7,
+            profile: 0x104,
+            destination: 1,
+            endpoint,
+            cluster,
+            body,
+        }
+    }
+
+    #[test]
+    fn profile_light_level_becomes_matter_illuminance() -> Result<()> {
+        let inputs = Inputs::builtin()?;
+        let lumi = inputs
+            .resolve(
+                "LUMI",
+                "lumi.motion.ac02",
+                &Endpoint {
+                    id: 1,
+                    profile: 0x0104,
+                    servers: &[0, 1, 3, 0xfcc0],
+                    clients: &[],
+                },
+                263,
+            )
+            .unwrap();
+        let vallhorn = inputs
+            .resolve(
+                "IKEA of Sweden",
+                "VALLHORN Wireless Motion Sensor",
+                &Endpoint {
+                    id: 3,
+                    profile: 0x0104,
+                    servers: &[0, 3, 0x0406],
+                    clients: &[],
+                },
+                263,
+            )
+            .unwrap();
+        let mut motion = Motion::default();
+        motion.add_lux((7, 1), Lux::new(61, lumi, 0xfcc0))?;
+        motion.add_lux((7, 3), Lux::new(62, vallhorn, 0x0400))?;
+        let start = Instant::now();
+        // Aqara P1 motion report carrying 120 lx (65536 + 120).
+        let p1 = vec![0x1c, 0x5f, 0x11, 1, 0x0a, 0x12, 0x01, 0x23, 0x78, 0, 1, 0];
+        assert_eq!(
+            motion.lux(&lux_report(1, 0xfcc0, p1.clone(), start)),
+            Some((61, 20793))
+        );
+        // A replayed or older frame changes nothing.
+        assert_eq!(motion.lux(&lux_report(1, 0xfcc0, p1, start)), None);
+        // VALLHORN reports a standard MeasuredValue of 10 lx on endpoint 3.
+        let measured = vec![0x18, 1, 0x0a, 0, 0, 0x21, 0x11, 0x27];
+        assert_eq!(
+            motion.lux(&lux_report(3, 0x0400, measured.clone(), start)),
+            Some((62, 10001))
+        );
+        // Other clusters and endpoints are not light level.
+        assert_eq!(
+            motion.lux(&lux_report(3, 0x0406, measured.clone(), start)),
+            None
+        );
+        assert_eq!(motion.lux(&lux_report(2, 0x0400, measured, start)), None);
+        assert_eq!(matter_illuminance(0.0), Some(0));
+        assert_eq!(matter_illuminance(-1.0), None);
+        assert_eq!(matter_illuminance(1e12), Some(65534));
+        Ok(())
+    }
+
     #[test]
     fn reviewed_vibration_is_physical_contact_occupancy_that_times_out() -> Result<()> {
         let report = InterviewReport {
