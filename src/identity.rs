@@ -236,6 +236,7 @@ mod tests {
         Source {
             motion_hold_seconds: None,
             button: None,
+            emulate_lighting: false,
             phase: crate::meter::Phase::A,
             tuya: None,
             ieee: ieee.into(),

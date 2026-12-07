@@ -29,11 +29,20 @@ pub struct Source {
     /// The physical key of a reviewed multi-key remote, such as "on" or "left".
     #[serde(default)]
     pub button: Option<String>,
+    /// Let the bridge own the Matter Lighting services (timers, global scene,
+    /// power-on settings, Identify effects) that this lamp's interview did not
+    /// establish. See CONFIGURATION.md.
+    #[serde(default)]
+    pub emulate_lighting: bool,
 }
 pub struct Routes {
     pub motion: crate::motion::Motion,
     pub tuya: crate::tuya::Routes,
     pub lighting: BTreeMap<u16, (u64, u8)>,
+    /// Lighting parts the bridge owns, for endpoints in `lighting`.
+    pub emulated: BTreeMap<u16, crate::emulation::Parts>,
+    /// Endpoints whose Identify TriggerEffect the bridge plays as timed Identify.
+    pub emulated_effects: BTreeSet<u16>,
     pub thermostats: BTreeMap<u16, ((u64, u8), matter_frontend::ThermostatCapabilities)>,
     pub fans: BTreeMap<u16, ((u64, u8), matter_frontend::FanSequence)>,
     pub meters: BTreeMap<(u16, u32, u32), crate::meter::Probe>,
@@ -53,6 +62,8 @@ impl Routes {
         let mut motion = crate::motion::Motion::default();
         let mut tuya = crate::tuya::Routes::default();
         let mut lighting = BTreeMap::new();
+        let mut emulated = BTreeMap::new();
+        let mut emulated_effects = BTreeSet::new();
         let mut thermostats = BTreeMap::new();
         let mut fans = BTreeMap::new();
         let mut features = matter_frontend::EndpointFeatures::default();
@@ -202,6 +213,11 @@ impl Routes {
                     }) || crate::lighting::silent_discovery(&report, s.endpoint)
                     {
                         features.identification_effects.insert(s.matter_endpoint);
+                    } else if s.emulate_lighting
+                        && method == matter_frontend::Presentation::LightOutput
+                    {
+                        features.identification_effects.insert(s.matter_endpoint);
+                        emulated_effects.insert(s.matter_endpoint);
                     }
                     wanted.insert((s.endpoint, 3));
                 }
@@ -464,9 +480,19 @@ impl Routes {
                                     level_quirks.insert(s.matter_endpoint, quirk);
                                 }
                             }
-                            if crate::lighting::classify(&report, &ep) {
+                            let physical = crate::lighting::physical(&report, &ep);
+                            if physical.all() {
                                 lighting.insert(s.matter_endpoint, (ieee, s.endpoint));
                                 features.lighting.insert(s.matter_endpoint);
+                            } else if s.emulate_lighting {
+                                ensure!(
+                                    physical.base,
+                                    "emulated Lighting needs an interviewed typed OnOff value"
+                                );
+                                lighting.insert(s.matter_endpoint, (ieee, s.endpoint));
+                                features.lighting.insert(s.matter_endpoint);
+                                emulated
+                                    .insert(s.matter_endpoint, physical.missing(s.kind.dimmable()));
                             }
                             power.insert(s.matter_endpoint, (ieee, s.endpoint));
                         }
@@ -662,10 +688,23 @@ impl Routes {
                 serial.push_str(&format!("-{ep:x}"));
             }
         }
+        ensure!(
+            sources.iter().all(|s| !s.emulate_lighting
+                || matches!(
+                    s.kind,
+                    Kind::OnOffLight
+                        | Kind::DimmableLight
+                        | Kind::ColorTemperatureLight(_)
+                        | Kind::ExtendedColorLight(_)
+                )),
+            "\"emulate_lighting\" applies to lights"
+        );
         Ok(Self {
             motion,
             tuya,
             lighting,
+            emulated,
+            emulated_effects,
             thermostats,
             fans,
             meters,
@@ -746,7 +785,11 @@ impl Routes {
             && let Some(&id) = self.routes.get(&(ieee, ep, cl))
             && self.lighting.contains_key(&id)
         {
-            return crate::lighting::reports(id, body);
+            return crate::lighting::reports(
+                id,
+                self.emulated.get(&id).copied().unwrap_or_default(),
+                body,
+            );
         }
         if cl == 1
             && let Some(&id) = self.routes.get(&(ieee, ep, cl))
@@ -997,6 +1040,7 @@ mod tests {
         Source {
             motion_hold_seconds: None,
             button: None,
+            emulate_lighting: false,
             phase: crate::meter::Phase::A,
             tuya: None,
             ieee: ieee.into(),
