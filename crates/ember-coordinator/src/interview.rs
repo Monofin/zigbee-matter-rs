@@ -19,11 +19,11 @@ use commissioning::Commissioning;
 
 const HA: u16 = 0x0104;
 const WINDOW: u8 = 180;
-mod endpoints;
+pub(crate) mod endpoints;
 mod ias;
 #[cfg(test)]
 mod lock_security_test;
-pub(crate) use endpoints::{client_endpoint, supports_cluster, valid_endpoint};
+pub(crate) use endpoints::{accepts_cluster, client_endpoint, supports_cluster};
 
 pub async fn register(link: &mut Ezsp<'_>) -> Result<()> {
     register_listener(link).await
@@ -121,7 +121,7 @@ pub async fn clear_transient_keys(link: &mut Ezsp<'_>) -> Result<()> {
     Ok(())
 }
 
-pub(crate) use crate::received_frame::{APS_ENCRYPTION, Aps, Incoming, incoming, word};
+pub(crate) use crate::received_frame::{APS_ENCRYPTION, Aps, incoming, word};
 
 pub(crate) async fn next(link: &mut Ezsp<'_>, until: Instant) -> Result<Option<Callback>> {
     if Instant::now() >= until {
@@ -823,11 +823,15 @@ impl Target<'_> {
         match Payload::decode(frame)? {
             Payload::ReadAttributesResponse(records) => {
                 for id in ids {
-                    let record = records.iter().find(|r| r.id == *id).filter(|_| {
-                        cluster != zigbee_devices::equipment::DOOR_LOCK
-                            || *id != zigbee_devices::equipment::SECURITY_LEVEL
-                            || records.len() == 1
-                    });
+                    let mut matching = records.iter().filter(|r| r.id == *id);
+                    let record = matching
+                        .next()
+                        .filter(|_| matching.next().is_none())
+                        .filter(|_| {
+                            cluster != zigbee_devices::equipment::DOOR_LOCK
+                                || *id != zigbee_devices::equipment::SECURITY_LEVEL
+                                || records.len() == 1
+                        });
                     let result = match record.map(|r| &r.result) {
                         Some(Status::Success(v)) => AttributeResult::Value {
                             data_type: v.data_type().id(),
@@ -1232,6 +1236,35 @@ pub async fn run(link: &mut Ezsp<'_>) -> Result<()> {
 /// again before replacing any device description or publishing discovery.
 pub struct InterviewReceipt(pub(crate) Destination);
 
+/// Configure only this new admission, using evidence from this exact interview.
+/// The same Wire keeps servicing key completion and guards every submission with
+/// the Destination generation. Finished is written only after final receipt validation.
+async fn interview_admitted(
+    link: &mut impl InterviewIo,
+    node: u16,
+    ieee: [u8; 8],
+    coordinator: u64,
+    record: &mut Recorder<'_>,
+) -> Result<()> {
+    let mut evidence = reporting::Evidence::default();
+    interview(
+        link,
+        node,
+        ieee,
+        IdentitySource::Announcement,
+        &mut |observation| {
+            evidence.observe(&observation);
+            if matches!(observation, Observation::Finished) {
+                Ok(())
+            } else {
+                record(observation)
+            }
+        },
+    )
+    .await?;
+    reporting::admitted(link, node, ieee, coordinator, &mut evidence, record).await
+}
+
 pub async fn run_observed(
     link: &mut Ezsp<'_>,
     record: impl FnMut(Observation) -> Result<()>,
@@ -1275,19 +1308,27 @@ pub async fn interview_for_admission(
                 "Device announced at {node:#06x}, IEEE {:016x}",
                 u64::from_le_bytes(ieee)
             );
-            interview(
-                &mut Wire {
-                    link,
-                    keys: &mut keys,
-                    target: WireTarget::Device(&destination),
-                },
-                node,
-                ieee,
-                IdentitySource::Announcement,
-                &mut record,
-            )
-            .await
-            .map(|()| InterviewReceipt(destination))
+            let attempt = async {
+                let own = request(link, 0x26, &[]).await?;
+                let coordinator = u64::from_le_bytes(
+                    own.try_into()
+                        .map_err(|_| anyhow::anyhow!("invalid coordinator IEEE reply"))?,
+                );
+                interview_admitted(
+                    &mut Wire {
+                        link,
+                        keys: &mut keys,
+                        target: WireTarget::Device(&destination),
+                    },
+                    node,
+                    ieee,
+                    coordinator,
+                    &mut record,
+                )
+                .await
+            }
+            .await;
+            attempt.map(|()| InterviewReceipt(destination))
         }
         Err(error) => Err(error),
     };
@@ -1303,6 +1344,7 @@ pub async fn interview_for_admission(
         link.current(&receipt.0),
         "interview assignment retired during key cleanup"
     );
+    record(Observation::Finished)?;
     Ok(receipt)
 }
 

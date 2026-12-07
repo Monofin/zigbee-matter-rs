@@ -23,8 +23,22 @@ pub(crate) enum MutationState {
 pub(crate) struct Mutation {
     state: MutationState,
     admitted_at: Option<Instant>,
+    membership: Option<MembershipWindow>,
     permit: Option<matter_frontend::CommandPermit>,
     admission: Option<Box<dyn FnOnce(Instant)>>,
+}
+pub(crate) struct MembershipWindow {
+    pub ieee: u64,
+    pub submitted: Instant,
+    pub changes: tokio::sync::watch::Receiver<std::collections::BTreeMap<u64, Instant>>,
+}
+impl MembershipWindow {
+    fn current(&self) -> bool {
+        self.changes
+            .borrow()
+            .get(&self.ieee)
+            .is_none_or(|&at| at < self.submitted)
+    }
 }
 impl Mutation {
     pub fn new(permit: Option<matter_frontend::CommandPermit>) -> Self {
@@ -33,7 +47,16 @@ impl Mutation {
             admitted_at: None,
             permit,
             admission: None,
+            membership: None,
         }
+    }
+    pub fn bind(&mut self, window: MembershipWindow) {
+        self.membership = Some(window);
+    }
+    pub fn current(&self) -> bool {
+        self.membership
+            .as_ref()
+            .is_none_or(MembershipWindow::current)
     }
     pub fn state(&self) -> MutationState {
         self.state
@@ -48,7 +71,7 @@ impl Mutation {
         self.state = MutationState::MayHaveApplied;
     }
     pub(crate) fn admit(&mut self) -> Result<()> {
-        if self.permit.as_ref().is_some_and(|p| !p.current()) {
+        if !self.current() || self.permit.as_ref().is_some_and(|p| !p.current()) {
             return Err(matter_frontend::CommandError::Busy.into());
         }
         self.admitted_at.get_or_insert_with(Instant::now);
@@ -307,5 +330,39 @@ mod tests {
         let _newer = commands.reserve(2);
         assert!(mutation.admit().is_err());
         assert!(mutation.state() == MutationState::MayHaveApplied);
+    }
+}
+
+#[cfg(test)]
+mod membership_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    #[test]
+    fn queued_and_partially_applied_intents_respect_the_original_membership() {
+        let start = Instant::now();
+        let (changes, rx) = tokio::sync::watch::channel(BTreeMap::new());
+        let mut command = Mutation::new(None);
+        command.bind(MembershipWindow {
+            ieee: 42,
+            submitted: start,
+            changes: rx,
+        });
+        changes.send_modify(|m| {
+            m.insert(17, start);
+        });
+        assert!(command.admit().is_ok());
+        changes.send_modify(|m| {
+            m.insert(42, start);
+        });
+        assert!(command.admit().is_err());
+        assert!(command.state() == MutationState::MayHaveApplied);
+        let mut queued = Mutation::new(None);
+        queued.bind(MembershipWindow {
+            ieee: 42,
+            submitted: start,
+            changes: changes.subscribe(),
+        });
+        assert!(queued.admit().is_err());
+        assert!(queued.state() == MutationState::NotSent);
     }
 }

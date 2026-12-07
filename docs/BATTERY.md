@@ -5,11 +5,11 @@ Power Source is composed on the existing device endpoint. It neither creates a s
 An optional source setting, `"battery": "user_replaceable_primary"`, is an installation assertion that the battery is a user-replaceable primary cell. Cell size alone cannot establish an accessible holder. Only use this setting after checking the device. The interview must additionally establish, on that same Zigbee endpoint:
 
 - Basic PowerSource `3` (battery), not mains with a backup source;
-- Power Configuration server and typed BatterySize `7` (CR2) or `8` (CR123A), and a valid BatteryQuantity;
+- Power Configuration server and typed BatterySize `3` (AA), `4` (AAA), `5` (C), `6` (D), `7` (CR2) or `8` (CR123A), and a valid BatteryQuantity;
 - a typed BatteryAlarmState and BatteryAlarmMask with the minimum-threshold alarm enabled;
 - at least one typed BatteryVoltage or BatteryPercentageRemaining attribute.
 
-AA/AAA, rechargeable cells, backup batteries, and multi-source devices are not classified by this implementation. A size does not establish chemistry or replacement policy. These exclusions are deliberate; a generic capability cannot manufacture the mandatory battery attributes.
+The installation assertion establishes primary-cell replacement policy; the reported size establishes the designation. AA/AAA/C/D size alone does not establish chemistry, so no chemistry attribute is invented. Built-in/other/unknown sizes, rechargeable cells, backup batteries and multi-source devices require additional evidence and are not classified by this implementation.
 
 ## Wire semantics
 
@@ -34,7 +34,7 @@ The pinned Matter Power Source IDL defines battery percentage in half-percent un
 - [zigpy Power Configuration definitions](https://github.com/zigpy/zigpy/blob/dev/zigpy/zcl/clusters/general.py)
 - pinned `rs-matter` Power Source IDL and generated handler contract in Cargo.lock.
 
-The deterministic qualification fixture uses synthetic, typed CR2 evidence and real Matter reads/subscriptions through two controller fabrics. It is a protocol qualification, not a physical battery discharge test. A hardware battery device has not been tested in this change.
+The deterministic qualification fixture uses synthetic, typed AA/AAA/C/D and CR2/CR123A evidence and real Matter reads/subscriptions through two controller fabrics. It is a protocol qualification, not a physical battery discharge test. A hardware battery device has not been tested in this change.
 
 ## IAS enrollment
 

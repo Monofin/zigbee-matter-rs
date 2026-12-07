@@ -20,7 +20,7 @@ while len(manager.activeCaList) < 2:
     authority.NewFabricAdmin(vendorId=0xfff1, fabricId=len(manager.activeCaList))
 controllers = [
     ca.adminList[0].NewController(nodeId=112233, paaTrustStorePath=str(root / "paa"))
-    for ca in manager.activeCaList
+    for ca in manager.activeCaList[:2]
 ]
 config = json.loads((root / "state" / "bench.json").read_text())
 node = 77
@@ -210,6 +210,25 @@ async def detectors():
 
 
 async def run():
+    if sys.argv[1].startswith("storage-"):
+        from storage_mutations import verify
+        return await verify(controllers, node, sys.argv[1].removeprefix("storage-"))
+    if sys.argv[1] in {"fault-commission", "fault-recovered"}:
+        from fabric_faults import verify
+        return await verify(controllers[:2], manager, node, root, sys.argv[1])
+    if sys.argv[1].startswith("meter-"):
+        from typed_meter_fixtures import verify as verify_ac
+        from dc_meter_fixtures import verify as verify_dc
+        phase = sys.argv[1].removeprefix("meter-")
+        await verify_ac(controllers, node, root, phase)
+        await verify_dc(controllers, node, root, phase)
+        return
+    if sys.argv[1] == "colour-only":
+        from color_fixtures import verify
+        return await verify(controllers,node,root,"commission")
+    if sys.argv[1] == "load-only":
+        from load_fixtures import verify
+        return await verify(controllers, node, root, sys.argv[1])
     if sys.argv[1] == "physical-level":
         from physical_level import verify
         await verify(controllers,node,int(sys.argv[2]))
@@ -217,20 +236,32 @@ async def run():
     if sys.argv[1] == "lamp":
         await lamp(int(sys.argv[2]))
         return
-    if sys.argv[1] == "commission":
+    if sys.argv[1] in {"commission", "commission-only"}:
         await controllers[0].CommissionIP("::1", config["passcode"], node)
         window = await controllers[0].OpenCommissioningWindow(node, 300, 1000, 1536, 1)
         await controllers[1].CommissionIP("::1", window.setupPinCode, node)
+        if sys.argv[1] == "commission-only":
+            await both(None)
+            print("PASS commissioned two independent fabrics", flush=True)
+            return
+    from label_fixtures import verify as verify_labels
+    await verify_labels(controllers, node, sys.argv[1])
     from tuya_startup_fixtures import verify as verify_startup, finish as finish_startup
     await verify_startup(controllers,node,root,sys.argv[1])
     from color_fixtures import verify as verify_colour
     await verify_colour(controllers,node,root,sys.argv[1])
+    from ordinary_hue_scenes import verify as verify_ordinary_hue
+    await verify_ordinary_hue(controllers,node,root,sys.argv[1])
+    from scene_capacity import verify as verify_scene_capacity
+    await verify_scene_capacity(controllers,node,sys.argv[1])
     from color_reporting import verify as verify_colour_reporting
     await verify_colour_reporting(controllers,node,root,sys.argv[1])
     from combined_cover_fixtures import verify as verify_combined
     await verify_combined(controllers,node,root,sys.argv[1])
     from typed_meter_fixtures import verify as verify_typed_meters
     await verify_typed_meters(controllers,node,root,sys.argv[1])
+    from dc_meter_fixtures import verify as verify_dc_meters
+    await verify_dc_meters(controllers,node,root,sys.argv[1])
     from climate_fixtures import verify as verify_climate
     await verify_climate(controllers,node,root,sys.argv[1])
     await both(None)
@@ -307,6 +338,11 @@ async def run():
         await verify_gangs(controllers, node, root)
         from runtime_surface import verify as verify_surface
         await verify_surface(controllers, node, root, sys.argv[1])
+    if 520 in eps:
+        from motion_fixtures import verify as verify_motion
+        await verify_motion(controllers, node, root, sys.argv[1])
+    from load_fixtures import verify as verify_load
+    await verify_load(controllers,node,root,sys.argv[1])
     from membership_fixtures import verify as verify_membership
     await verify_membership(controllers,node,root,sys.argv[1])
     from capture_ha_inputs import capture

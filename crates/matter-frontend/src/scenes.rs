@@ -4,7 +4,7 @@ use crate::{
     ColorCommand, Kind, LevelAction, LevelCommand,
     model::View,
     power::{Operation, PowerCommand, dispatch_revision_scoped},
-    scenes_core::{AttributeValuePairPush, SceneClusters, SceneProgress},
+    scenes_core::{AttributeValuePairPush, SceneClusters, SceneData, SceneProgress},
 };
 use rs_matter::{
     dm::clusters::decl::scenes_management::{
@@ -63,7 +63,7 @@ impl LightingScenes<'_> {
         cluster: u32,
         avp: AttributeValuePairStruct<'_>,
         transition_ms: u32,
-    ) -> Result<Operation, Error> {
+    ) -> Result<Option<Operation>, Error> {
         let fields = [
             avp.value_unsigned_8()?.is_some(),
             avp.value_signed_8()?.is_some(),
@@ -84,10 +84,9 @@ impl LightingScenes<'_> {
                 _ => return Err(ErrorCode::ConstraintError.into()),
             },
             (8, 0) => {
-                let level = avp.value_unsigned_8()?.ok_or(ErrorCode::ConstraintError)?;
-                if level == u8::MAX {
-                    return Err(ErrorCode::ConstraintError.into());
-                }
+                let Some(level) = scene_level(avp.value_unsigned_8()?)? else {
+                    return Ok(None);
+                };
                 Operation::Level(LevelCommand::Action {
                     action: LevelAction::To {
                         level,
@@ -97,6 +96,12 @@ impl LightingScenes<'_> {
                     mask: 1,
                     overrides: 1,
                 })
+            }
+            (8, 4) => {
+                // No bridged lighting kind implements the FQ feature. The
+                // standard scene field still exists, but cannot drive output.
+                avp.value_unsigned_16()?.ok_or(ErrorCode::ConstraintError)?;
+                return Ok(None);
             }
             (0x300, 7) => {
                 let mireds = avp.value_unsigned_16()?.ok_or(ErrorCode::ConstraintError)?;
@@ -119,13 +124,14 @@ impl LightingScenes<'_> {
             }
             _ => return Err(ErrorCode::ConstraintError.into()),
         };
-        Ok(operation)
+        Ok(Some(operation))
     }
     fn color_plan(
         &self,
         ep: u16,
         avps: &TLVArray<'_, AttributeValuePairStruct<'_>>,
         transition_ms: u32,
+        data: &[u8],
     ) -> Result<(ColorCommand, BTreeMap<u32, i64>), Error> {
         let kind = *self.kinds.get(&ep).ok_or(ErrorCode::InvalidState)?;
         let mut fields = BTreeMap::new();
@@ -155,27 +161,50 @@ impl LightingScenes<'_> {
                 return Err(ErrorCode::ConstraintError.into());
             }
         }
-        color_plan(kind, fields, transition_ms)
+        color_plan(kind, fields, transition_ms, ordinary_hue(data)?)
     }
     fn targets(
         &self,
         ep: u16,
         cluster: u32,
         avps: &TLVArray<'_, AttributeValuePairStruct<'_>>,
+        data: &[u8],
     ) -> Result<BTreeMap<u32, i64>, Error> {
         if cluster == 0x300 {
-            return Ok(self.color_plan(ep, avps, 0)?.1);
+            return Ok(self.color_plan(ep, avps, 0, data)?.1);
         }
-        avps.iter()
-            .map(|avp| {
-                let avp = avp?;
-                Ok((avp.attribute_id()?, expected(&avp)?))
-            })
-            .collect()
+        let mut targets = BTreeMap::new();
+        for avp in avps.iter() {
+            let avp = avp?;
+            let attr = avp.attribute_id()?;
+            if cluster == 8 && attr == 4 {
+                continue;
+            }
+            if cluster == 8 && attr == 0 && scene_level(avp.value_unsigned_8()?)?.is_none() {
+                continue;
+            }
+            targets.insert(attr, expected(&avp)?);
+        }
+        Ok(targets)
     }
 }
 
 impl SceneClusters for LightingScenes<'_> {
+    fn capture_data(&self, ep: EndptId) -> Result<SceneData, Error> {
+        let mut data = SceneData::new();
+        if self.supports(ep, 0x300)
+            && self.kinds[&ep].color().is_some_and(|f| f.hue_saturation)
+            && self.sample(ep, 0x300, 0x4001)? == 0
+        {
+            let hue = u8::try_from(self.sample(ep, 0x300, 0)?)
+                .ok()
+                .filter(|h| *h < 255)
+                .ok_or(ErrorCode::InvalidState)?;
+            data.extend_from_slice(&[1, hue])
+                .map_err(|_| ErrorCode::NoSpace)?;
+        }
+        Ok(data)
+    }
     fn reserve(&self, ep: EndptId) -> Result<Option<crate::CommandPermit>, Error> {
         Ok(Some(self.requests.reserve_scene(ep)?))
     }
@@ -190,7 +219,8 @@ impl SceneClusters for LightingScenes<'_> {
 
     fn check_scenable(&self, cluster_id: ClusterId, attribute_id: AttrId) -> Option<bool> {
         match cluster_id {
-            6 | 8 => Some(attribute_id == 0),
+            6 => Some(attribute_id == 0),
+            8 => Some(matches!(attribute_id, 0 | 4)),
             0x300 => Some(SCENE_COLOR_ATTRIBUTES.contains(&attribute_id)),
             _ => None,
         }
@@ -228,14 +258,16 @@ impl SceneClusters for LightingScenes<'_> {
             }
             let efs = ExtensionFieldSetStructBuilder::new(parent, &TLVTag::Anonymous)?
                 .cluster_id(cluster)?;
-            parent = efs
-                .attribute_value_list()?
-                .push_u8(
-                    attr,
-                    u8::try_from(value).map_err(|_| ErrorCode::InvalidState)?,
-                )?
-                .end()?
-                .end()?;
+            let mut avps = efs.attribute_value_list()?.push_u8(
+                attr,
+                u8::try_from(value).map_err(|_| ErrorCode::InvalidState)?,
+            )?;
+            if cluster == 8 {
+                // Level 1.6.6.1 includes CurrentFrequency even without FQ.
+                // Zero is its undefined value, never a physical measurement.
+                avps = avps.push_u16(4, 0)?;
+            }
+            parent = avps.end()?.end()?;
         }
         Ok(parent)
     }
@@ -246,12 +278,13 @@ impl SceneClusters for LightingScenes<'_> {
         cluster: ClusterId,
         avps: &TLVArray<'_, AttributeValuePairStruct<'_>>,
         transition_ms: u32,
+        data: &[u8],
     ) -> Result<(), Error> {
         if !self.supports(ep, cluster) {
             return Ok(());
         }
         if cluster == 0x300 {
-            self.color_plan(ep, avps, transition_ms)?;
+            self.color_plan(ep, avps, transition_ms, data)?;
             return Ok(());
         }
         let mut attributes = std::collections::BTreeSet::new();
@@ -270,9 +303,14 @@ impl SceneClusters for LightingScenes<'_> {
         ep: EndptId,
         cluster: ClusterId,
         avps: &TLVArray<'_, AttributeValuePairStruct<'_>>,
+        data: &[u8],
     ) -> Result<bool, Error> {
         if !self.supports(ep, cluster) {
             return Ok(false);
+        }
+        let targets = self.targets(ep, cluster, avps, data)?;
+        if targets.is_empty() {
+            return Ok(true);
         }
         if let Some(attr) = match cluster {
             8 => Some(1),
@@ -283,7 +321,7 @@ impl SceneClusters for LightingScenes<'_> {
                 return Ok(false);
             }
         }
-        for (attr, expected) in self.targets(ep, cluster, avps)? {
+        for (attr, expected) in targets {
             if self.view.values.borrow().get(&(ep, cluster, attr)).copied() != Some(expected) {
                 return Ok(false);
             }
@@ -296,9 +334,14 @@ impl SceneClusters for LightingScenes<'_> {
         ep: EndptId,
         cluster: ClusterId,
         avps: &TLVArray<'_, AttributeValuePairStruct<'_>>,
+        data: &[u8],
     ) -> Result<SceneProgress, Error> {
         if !self.supports(ep, cluster) {
             return Ok(SceneProgress::Invalidated);
+        }
+        let targets = self.targets(ep, cluster, avps, data)?;
+        if targets.is_empty() {
+            return Ok(SceneProgress::Complete);
         }
         let values = self.view.values.borrow();
         let remaining = match cluster {
@@ -311,7 +354,7 @@ impl SceneClusters for LightingScenes<'_> {
             },
             _ => 0,
         };
-        for (attr, expected) in self.targets(ep, cluster, avps)? {
+        for (attr, expected) in targets {
             let Some(actual) = values.get(&(ep, cluster, attr)) else {
                 return Ok(SceneProgress::Invalidated);
             };
@@ -333,9 +376,10 @@ impl SceneClusters for LightingScenes<'_> {
         cluster: ClusterId,
         avps: &TLVArray<'_, AttributeValuePairStruct<'_>>,
         transition_ms: u32,
+        data: &[u8],
     ) -> Result<bool, Error> {
         let permit = self.requests.reserve_scene(ep)?;
-        self.apply_scoped(ctx, ep, cluster, avps, transition_ms, Some(&permit))
+        self.apply_scoped(ctx, ep, cluster, avps, transition_ms, Some(&permit), data)
             .await
     }
     async fn apply_scoped<C: HandlerContext>(
@@ -346,13 +390,14 @@ impl SceneClusters for LightingScenes<'_> {
         avps: &TLVArray<'_, AttributeValuePairStruct<'_>>,
         transition_ms: u32,
         permit: Option<&crate::CommandPermit>,
+        data: &[u8],
     ) -> Result<bool, Error> {
         if !self.supports(ep, cluster) {
             return Ok(false);
         }
         let permit = permit.ok_or(ErrorCode::InvalidState)?;
         if cluster == 0x300 {
-            let (command, targets) = self.color_plan(ep, avps, transition_ms)?;
+            let (command, targets) = self.color_plan(ep, avps, transition_ms, data)?;
             let receipt = dispatch_revision_scoped(
                 &self.requests,
                 ep,
@@ -370,7 +415,9 @@ impl SceneClusters for LightingScenes<'_> {
             let avp = avp?;
             let path = (ep, cluster, avp.attribute_id()?);
             let expected = expected(&avp)?;
-            let operation = self.operation(ep, cluster, avp, transition_ms)?;
+            let Some(operation) = self.operation(ep, cluster, avp, transition_ms)? else {
+                continue;
+            };
             let receipt = dispatch_revision_scoped(
                 &self.requests,
                 ep,
@@ -452,7 +499,17 @@ fn capture_color(
             return Err(ErrorCode::InvalidState.into());
         }
     }
-    color_plan(kind, fields.clone(), 0)?;
+    let hue = if mode == 0 && features.hue_saturation {
+        Some(
+            u8::try_from(sample(0)?)
+                .ok()
+                .filter(|h| *h < 255)
+                .ok_or(ErrorCode::InvalidState)?,
+        )
+    } else {
+        None
+    };
+    color_plan(kind, fields.clone(), 0, hue)?;
     Ok(fields)
 }
 
@@ -460,6 +517,7 @@ fn color_plan(
     kind: Kind,
     fields: BTreeMap<u32, i64>,
     transition_ms: u32,
+    ordinary_hue: Option<u8>,
 ) -> Result<(ColorCommand, BTreeMap<u32, i64>), Error> {
     let features = color_features(kind)?;
     if fields.len() != SCENE_COLOR_ATTRIBUTES.len()
@@ -474,7 +532,26 @@ fn color_plan(
     // of supported, non-nullable scene values are saturated by Matter rules.
     let time = transition(transition_ms)?;
     let mode = get(0x4001).clamp(0, 3);
+    if ordinary_hue.is_some() && (mode != 0 || !features.hue_saturation) {
+        return Err(ErrorCode::ConstraintError.into());
+    }
     let (command, mut targets) = match mode {
+        0 if features.hue_saturation => {
+            let hue = ordinary_hue
+                .filter(|h| *h < 255)
+                .ok_or(ErrorCode::ConstraintError)?;
+            let saturation = get(1).clamp(0, 254);
+            (
+                ColorCommand::HueSaturation {
+                    hue,
+                    saturation: saturation as u8,
+                    time,
+                    mask: 1,
+                    overrides: 1,
+                },
+                BTreeMap::from([(0, i64::from(hue)), (1, saturation)]),
+            )
+        }
         3 if features.enhanced_hue => {
             let hue = get(0x4000);
             let saturation = get(1).clamp(0, 254);
@@ -519,8 +596,7 @@ fn color_plan(
                 BTreeMap::from([(7, mireds)]),
             )
         }
-        // Ordinary CurrentHue is not scenable in ColorControl revision9.
-        // Never claim a hue was restored from an unsupported enhanced field.
+        // Unknown or unsupported modes cannot restore a physical colour.
         _ => return Err(ErrorCode::ConstraintError.into()),
     };
     // CT-only endpoints have a fixed mode; no physical mode read is required.
@@ -530,12 +606,31 @@ fn color_plan(
     Ok((command, targets))
 }
 
+/// Versioned implementation state for StoreScene's ordinary-hue capture.
+/// Released Color Control has no CurrentHue EFS field. Preserve the physical
+/// hue privately instead of inventing a conversion to the native enhanced gamut.
+fn ordinary_hue(data: &[u8]) -> Result<Option<u8>, Error> {
+    match data {
+        [] => Ok(None),
+        [1, hue @ 0..=254] => Ok(Some(*hue)),
+        _ => Err(ErrorCode::ConstraintError.into()),
+    }
+}
+
 fn transition(milliseconds: u32) -> Result<u16, Error> {
     // Zigbee transition fields use deciseconds; 0xffff is reserved.
     u16::try_from(milliseconds.div_ceil(100))
         .ok()
         .filter(|value| *value < u16::MAX)
         .ok_or(ErrorCode::ConstraintError.into())
+}
+
+fn scene_level(value: Option<u8>) -> Result<Option<u8>, Error> {
+    // Scenes 1.4.7.3.2 interprets out-of-range nullable values as null.
+    // Level 1.6.6.1 requires null scene targets to be ignored, not clamped
+    // or sent to the lamp. LT CurrentLevel has the range 1..=254.
+    let value = value.ok_or(ErrorCode::ConstraintError)?;
+    Ok((1..=254).contains(&value).then_some(value))
 }
 
 fn expected(avp: &AttributeValuePairStruct<'_>) -> Result<i64, Error> {
@@ -580,6 +675,18 @@ fn confirm_receipt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nullable_level_scene_values_are_ignored_without_inventing_a_target() {
+        assert_eq!(scene_level(Some(0)).unwrap(), None);
+        assert_eq!(scene_level(Some(255)).unwrap(), None);
+        for level in 1..=254 {
+            assert_eq!(scene_level(Some(level)).unwrap(), Some(level));
+        }
+        assert!(
+            scene_level(None).is_err(),
+            "wrong AVP type remains malformed"
+        );
+    }
     fn full_color() -> Kind {
         Kind::ExtendedColorLight(crate::ColorFeatures {
             hue_saturation: true,
@@ -609,7 +716,7 @@ mod tests {
     #[test]
     fn colour_scene_uses_standard_fields_and_only_replays_the_active_colour() {
         let kind = full_color();
-        let (command, targets) = color_plan(kind, color_fields(3), 250).unwrap();
+        let (command, targets) = color_plan(kind, color_fields(3), 250, None).unwrap();
         assert!(matches!(
             command,
             ColorCommand::EnhancedHueSaturation {
@@ -620,7 +727,7 @@ mod tests {
             }
         ));
         assert_eq!(targets, [(0x4000, 11264), (1, 88), (0x4001, 3)].into());
-        let (command, targets) = color_plan(kind, color_fields(1), 0).unwrap();
+        let (command, targets) = color_plan(kind, color_fields(1), 0, None).unwrap();
         assert!(matches!(
             command,
             ColorCommand::XyTo {
@@ -633,20 +740,68 @@ mod tests {
         let mut fields = color_fields(1);
         fields.insert(3, 65535);
         assert!(matches!(
-            color_plan(kind, fields, 0).unwrap().0,
+            color_plan(kind, fields, 0, None).unwrap().0,
             ColorCommand::XyTo { x: 65279, .. }
         ));
         let mut missing = color_fields(1);
         missing.remove(&0x4004);
-        assert!(color_plan(kind, missing, 0).is_err());
+        assert!(color_plan(kind, missing, 0, None).is_err());
         let mut future = color_fields(1);
         future.insert(0, 44);
-        assert!(color_plan(kind, future, 0).is_err());
+        assert!(color_plan(kind, future, 0, None).is_err());
         assert!(
-            color_plan(kind, color_fields(0), 0).is_err(),
+            color_plan(kind, color_fields(0), 0, None).is_err(),
             "ordinary hue is not a rev9 scene field"
         );
     }
+    #[test]
+    fn ordinary_hue_scene_uses_exact_capture_without_enhanced_conversion() {
+        for enhanced in [false, true] {
+            let mut features = full_color().color().unwrap();
+            features.enhanced_hue = enhanced;
+            let kind = Kind::ExtendedColorLight(features);
+            let fields = capture_color(kind, |attr| {
+                Ok(match attr {
+                    0 => 213,
+                    0x4001 => 0,
+                    0x4000 => 1024, // Deliberately unrelated native gamut index.
+                    1 => 88,
+                    3 | 4 => 20000,
+                    7 => 250,
+                    _ => panic!("unexpected scene sample {attr:#x}"),
+                })
+            })
+            .unwrap();
+            assert!(!fields.contains_key(&0));
+            let (command, targets) = color_plan(kind, fields.clone(), 100, Some(213)).unwrap();
+            assert!(matches!(
+                command,
+                ColorCommand::HueSaturation {
+                    hue: 213,
+                    saturation: 88,
+                    time: 1,
+                    ..
+                }
+            ));
+            assert_eq!(targets, [(0, 213), (1, 88), (0x4001, 0)].into());
+            assert!(color_plan(kind, fields, 0, None).is_err());
+        }
+        assert_eq!(ordinary_hue(&[1, 213]).unwrap(), Some(213));
+        for malformed in [&[1, 255][..], &[2, 42], &[1], &[1, 42, 0]] {
+            assert!(ordinary_hue(malformed).is_err());
+        }
+        assert!(
+            capture_color(full_color(), |attr| Ok(match attr {
+                0 => -1,
+                0x4001 => 0,
+                7 => 250,
+                _ => 10,
+            }))
+            .is_err()
+        );
+        assert!(color_plan(full_color(), color_fields(1), 0, Some(42)).is_err());
+    }
+
     #[test]
     fn temperature_only_scene_has_all_nine_fields_without_a_physical_mode_read() {
         let features = crate::ColorFeatures {
@@ -669,7 +824,10 @@ mod tests {
         assert_eq!(fields[&0x4000], 65535);
         assert_eq!(fields[&1], 255);
         assert_eq!(fields[&0x4001], 2);
-        assert_eq!(color_plan(kind, fields, 0).unwrap().1, [(7, 250)].into());
+        assert_eq!(
+            color_plan(kind, fields, 0, None).unwrap().1,
+            [(7, 250)].into()
+        );
         assert!(capture_color(kind, |_| Err(ErrorCode::InvalidState.into())).is_err());
     }
     #[test]

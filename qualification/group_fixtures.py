@@ -40,26 +40,7 @@ async def verify(controllers, node, phase, root):
         assert response.status == 0 and response.groupName == f"fabric-{index}", response
         membership = await ctrl.SendCommand(node, ep, groups.Commands.GetGroupMembership([]))
         assert membership.groupList == [group], membership
-    # Fail before any file replacement. A rejected mutation must restore both
-    # membership and the previously committed group name in memory.
-    from chip.interaction_model import InteractionModelError
-    fabric_dir = root / "state" / "fabrics"
-    fabric_dir.chmod(0o500)
-    try:
-        for command in (groups.Commands.AddGroup(group, "must-not-stick"),
-                        groups.Commands.RemoveGroup(group),
-                        groups.Commands.RemoveAllGroups()):
-            try:
-                await controllers[0].SendCommand(node, ep, command)
-            except InteractionModelError:
-                pass
-            else:
-                raise AssertionError("group mutation reported success after persistence failure")
-            unchanged = await controllers[0].SendCommand(node, ep, groups.Commands.ViewGroup(group))
-            assert unchanged.status == 0 and unchanged.groupName == "fabric-0", unchanged
-    finally:
-        fabric_dir.chmod(0o700)
-    print("PASS Groups persistence failures return errors and restore prior in-memory membership", flush=True)
+    # Mutating a read-only store is exercised in the process-exit/restart phases.
     if phase == "restore":
         response = await controllers[0].SendCommand(node, ep, groups.Commands.RemoveGroup(group))
         assert response.status == 0, response

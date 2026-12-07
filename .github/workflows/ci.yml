@@ -22,11 +22,11 @@ jobs:
       - run: rustup default stable
       - run: cargo build --locked --release --bins
       - run: cargo test --locked --workspace --all-targets
-      - name: Vendored group capacity and persistence
+      - name: Vendored strict fabric persistence and group capacity
         run: >-
           cargo test --locked --manifest-path vendor/rs-matter-node-core/Cargo.toml
-          --features groups,max-group-endpoints-per-fabric-128,max-groups-per-fabric-32,max-group-keys-per-fabric-5
-          bridge_profile -- --nocapture
+          --features strict-fabric-storage,groups,max-group-endpoints-per-fabric-128,max-groups-per-fabric-32,max-group-keys-per-fabric-5
+          --lib -- --nocapture
   dependencies:
     name: Dependency policy
     runs-on: ubuntu-24.04
@@ -44,7 +44,7 @@ jobs:
           manifest-path: vendor/rs-matter-node-core/Cargo.toml
           arguments: >-
             --config deny.toml --locked
-            --features groups,max-group-endpoints-per-fabric-128,max-groups-per-fabric-32,max-group-keys-per-fabric-5
+            --features strict-fabric-storage,groups,max-group-endpoints-per-fabric-128,max-groups-per-fabric-32,max-group-keys-per-fabric-5
 
   packaging:
     name: Standalone image

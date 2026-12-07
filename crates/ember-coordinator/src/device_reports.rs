@@ -13,6 +13,7 @@ use std::{
     time::Instant,
 };
 use tokio::sync::watch;
+mod reverse;
 
 pub struct Report {
     pub received: std::time::Instant,
@@ -22,6 +23,21 @@ pub struct Report {
     pub endpoint: u8,
     pub cluster: u16,
     pub body: Vec<u8>,
+}
+
+impl Report {
+    /// Endpoint 1 preserves legacy bindings. New complementary endpoints are
+    /// accepted only for the cluster and direction they actually advertise.
+    pub fn local_destination(&self) -> bool {
+        self.destination == 0xff || local_cluster(self.destination, self.cluster, &self.body)
+    }
+}
+
+fn local_cluster(endpoint: u8, cluster: u16, body: &[u8]) -> bool {
+    endpoint == 1
+        || zigbee_zcl::Frame::decode(body).ok().is_some_and(|frame| {
+            crate::interview::accepts_cluster(endpoint, cluster, frame.header.direction)
+        })
 }
 
 pub enum Activity<T> {
@@ -38,6 +54,7 @@ pub struct Directory {
     invalidations: watch::Sender<BTreeMap<u64, Instant>>,
     peers: Arc<Mutex<BTreeSet<u64>>>,
     fixed_inventory: bool,
+    reverse: RefCell<reverse::Reverse>,
 }
 impl Default for Directory {
     fn default() -> Self {
@@ -47,11 +64,12 @@ impl Default for Directory {
             invalidations: watch::channel(BTreeMap::new()).0,
             peers: Arc::default(),
             fixed_inventory: false,
+            reverse: RefCell::default(),
         }
     }
 }
 
-async fn decode(
+pub(crate) async fn decode(
     radio: &mut Ezsp<'_>,
     cb: crate::ash::Callback,
     source: Option<u64>,
@@ -62,32 +80,72 @@ async fn decode(
     // (and by any buffered later barrier). Notify consumers before another
     // application report is permitted to update those devices.
     directory.retire_invalid(radio, cb.received);
+    directory.reverse.borrow_mut().prune(radio, Instant::now());
     if cb.id != 0x45 {
+        radio
+            .dispatch_services(&cb, source)
+            .await
+            .map_err(|e| anyhow::anyhow!("protocol service: {e:?}"))?;
         crate::coordinator::observe(cb)?;
         return Ok(None);
     }
     let Ok(msg) = incoming(&cb.payload) else {
         return Ok(None);
     };
-    if !matches!(msg.aps.profile, 0x0104 | 0xc05e) || !interested(msg.aps.src, msg.aps.cluster) {
+    if msg.aps.profile == 0 {
+        radio
+            .dispatch_services(&cb, source)
+            .await
+            .map_err(|e| anyhow::anyhow!("protocol service: {e:?}"))?;
+        directory
+            .reverse
+            .borrow_mut()
+            .response(radio, &cb, source, directory)?;
+        return directory.recovered(radio, &interested).await;
+    }
+    if !application_input(&msg)
+        || !(interested(msg.aps.src, msg.aps.cluster) || radio.service_input(&msg))
+    {
         return Ok(None);
     }
+    let guard = radio.sender_guard();
     let cached = || {
         directory
             .members
             .borrow()
             .values()
+            .chain(directory.observed.borrow().values())
             .find(|m| m.0.short() == msg.sender && m.current(radio))
             .map(|m| m.0.ieee())
     };
-    let ieee = if let Some(id) = source.or_else(cached) {
+    let ieee = if let Some(id) = source
+        .or_else(cached)
+        .or_else(|| radio.verified_sender(msg.sender))
+    {
         id
     } else {
+        if directory.reverse.borrow_mut().waiting(radio, msg.sender) {
+            directory
+                .reverse
+                .borrow_mut()
+                .hold(radio, msg.sender, cb.clone(), guard);
+            return Ok(None);
+        }
         if !radio.sender_lookup_unambiguous(msg.sender, None) {
             return Ok(None);
         }
         let raw = request(radio, 0x61, &msg.sender.to_le_bytes()).await?;
         let [0, bytes @ ..] = raw.as_slice() else {
+            let args = directory
+                .reverse
+                .borrow_mut()
+                .hold(radio, msg.sender, cb.clone(), guard);
+            if let Some(args) = args {
+                let result = radio.probe_ieee(msg.sender, &args).await?;
+                if !matches!(result.as_slice(), [0, _]) {
+                    directory.reverse.borrow_mut().rejected(msg.sender);
+                }
+            }
             return Ok(None);
         };
         let id = u64::from_le_bytes(bytes.try_into()?);
@@ -97,8 +155,9 @@ async fn decode(
             return Ok(None);
         }
         if radio.has_buffered_callbacks() {
-            // Verify both NCP indexes for a buffered attribution. No application
-            // mutation or durable address-cache entry is created by this lookup.
+            // Verify both NCP indexes before accepting buffered input. Only
+            // session-local verified assignments are cached, never short IDs
+            // restored from a persistent device inventory.
             let forward = request(radio, 0x60, &id.to_le_bytes()).await?;
             if forward.as_slice() != msg.sender.to_le_bytes()
                 || !radio.sender_lookup_unambiguous(msg.sender, Some(id))
@@ -108,7 +167,33 @@ async fn decode(
         }
         id
     };
-    if !crate::ash::valid_pair(ieee, msg.sender)
+    let recovered = directory
+        .reverse
+        .borrow_mut()
+        .direct(radio, &cb, ieee, directory)?;
+    if recovered {
+        return directory.recovered(radio, &interested).await;
+    }
+    directory.deliver(radio, cb, ieee, &interested).await
+}
+
+fn application_input(msg: &crate::received_frame::Incoming<'_>) -> bool {
+    matches!(msg.aps.profile, 0x0104 | 0xc05e)
+        && (1..=240).contains(&msg.aps.src)
+        && matches!(msg.kind, 0 | 1 | 2 | 4)
+        && (local_cluster(msg.aps.dst, msg.aps.cluster, msg.body)
+            || msg.aps.dst == 0xff && matches!(msg.kind, 2 | 4))
+}
+
+fn attributed(
+    radio: &Ezsp<'_>,
+    directory: &Directory,
+    cb: crate::ash::Callback,
+    ieee: u64,
+) -> Result<Option<Report>> {
+    let msg = incoming(&cb.payload)?;
+    if !application_input(&msg)
+        || !crate::ash::valid_pair(ieee, msg.sender)
         || !radio.adapter_mapping_at(ieee, msg.sender, cb.received)
     {
         return Ok(None);
@@ -142,8 +227,11 @@ pub async fn next_or<T>(
     radio.observe_membership_retirements(directory.invalidations.clone(), directory.peers.clone());
     tokio::pin!(wake);
     loop {
+        if let Some(report) = directory.recovered(radio, &interested).await? {
+            return Ok(Activity::Report(report));
+        }
         let (activity, source) = radio
-            .callback_or_with_sender(wake.as_mut())
+            .input_or(wake.as_mut())
             .await
             .map_err(|e| anyhow::anyhow!("radio callback: {e:?}"))?;
         match activity {
@@ -157,7 +245,8 @@ pub async fn next_or<T>(
     }
 }
 
-/// Accept a single-device network-address response from the device itself.
+/// Accept a correlated single-device response, including a router answering
+/// about a sleeping neighbor. The subject is the body, not the APS sender.
 fn confirmed_node(
     msg: &crate::received_frame::Incoming<'_>,
     source: Option<u64>,
@@ -165,20 +254,83 @@ fn confirmed_node(
     seq: u8,
 ) -> Option<u16> {
     if (msg.aps.profile, msg.aps.src, msg.aps.dst, msg.aps.cluster) != (0, 0, 0, 0x8000)
-        || source.is_some_and(|id| id != ieee)
+        || !matches!(msg.kind, 0 | 1)
     {
         return None;
     }
     let [token, 0, rest @ ..] = msg.body else {
         return None;
     };
+    if rest.len() != 10 {
+        return None;
+    }
     let id = u64::from_le_bytes(rest.get(..8)?.try_into().ok()?);
     let node = u16::from_le_bytes(rest.get(8..10)?.try_into().ok()?);
-    (*token == seq && ieee == id && msg.sender == node && crate::ash::valid_pair(id, node))
-        .then_some(node)
+    (*token == seq
+        && ieee == id
+        && crate::ash::valid_pair(id, node)
+        && (1..0xfff8).contains(&msg.sender)
+        && source.is_none_or(|sender| {
+            crate::ash::valid_pair(sender, msg.sender) && (msg.sender == node) == (sender == ieee)
+        }))
+    .then_some(node)
 }
 
 impl Directory {
+    fn eligible(&self, radio: &Ezsp<'_>, ieee: u64, cb: &crate::ash::Callback) -> Result<bool> {
+        Ok(self.accepts(ieee)
+            || incoming(&cb.payload)
+                .ok()
+                .map(|msg| radio.owns_service_input(ieee, &msg))
+                .transpose()?
+                .unwrap_or(false))
+    }
+
+    async fn deliver(
+        &self,
+        radio: &mut Ezsp<'_>,
+        cb: crate::ash::Callback,
+        ieee: u64,
+        interested: &impl Fn(u8, u16) -> bool,
+    ) -> Result<Option<Report>> {
+        let msg = incoming(&cb.payload)?;
+        if !self.eligible(radio, ieee, &cb)?
+            || !crate::ash::valid_pair(ieee, msg.sender)
+            || !radio.adapter_mapping_at(ieee, msg.sender, cb.received)
+        {
+            return Ok(None);
+        }
+        let member = radio.destination(ieee, msg.sender)?;
+        if !radio.current(&member) {
+            return Ok(None);
+        }
+        let observed = interested(msg.aps.src, msg.aps.cluster);
+        if radio
+            .dispatch_services(&cb, Some(ieee))
+            .await
+            .map_err(|e| anyhow::anyhow!("protocol service: {e:?}"))?
+            || !radio.current(&member)
+            || !observed
+        {
+            return Ok(None);
+        }
+        attributed(radio, self, cb, ieee)
+    }
+
+    async fn recovered(
+        &self,
+        radio: &mut Ezsp<'_>,
+        interested: &impl Fn(u8, u16) -> bool,
+    ) -> Result<Option<Report>> {
+        loop {
+            let Some((frame, ieee)) = self.reverse.borrow_mut().take(radio) else {
+                return Ok(None);
+            };
+            if let Some(report) = self.deliver(radio, frame, ieee, interested).await? {
+                return Ok(Some(report));
+            }
+        }
+    }
     /// Use the application's immutable inventory to bound passive bookkeeping
     /// and retirement history. Unconfigured peers can still invalidate an old
     /// owner's address, but cannot grow this directory's state themselves.
@@ -277,6 +429,15 @@ impl Directory {
         {
             return Ok(m.clone());
         }
+        if let Some(m) = self
+            .observed
+            .borrow()
+            .get(&ieee)
+            .filter(|m| m.current(radio))
+        {
+            return Ok(m.clone());
+        }
+        let guard = radio.sender_guard();
         let short = u16::from_le_bytes(
             request(radio, 0x60, &ieee.to_le_bytes())
                 .await?
@@ -288,6 +449,7 @@ impl Directory {
             let raw = request(radio, 0x61, &short.to_le_bytes()).await?;
             if raw.split_first() == Some((&0, ieee.to_le_bytes().as_slice()))
                 && radio.current(&target)
+                && radio.sender_guard_current(&guard)
             {
                 let m = Member(target, std::time::Instant::now());
                 self.retire_invalid(radio, std::time::Instant::now());
@@ -297,8 +459,8 @@ impl Directory {
             }
         }
         anyhow::ensure!(
-            std::time::Instant::now() < until,
-            "address resolution expired"
+            std::time::Instant::now() < until && radio.sender_guard_current(&guard),
+            "address resolution expired or membership changed"
         );
         *sequence = sequence.wrapping_add(1);
         let seq = *sequence;
@@ -317,12 +479,16 @@ impl Directory {
                 "address discovery expired"
             );
             let (activity, source) = radio
-                .callback_or_with_sender(tokio::time::sleep_until(until.into()))
+                .input_or(tokio::time::sleep_until(until.into()))
                 .await
                 .map_err(|e| anyhow::anyhow!("radio callback: {e:?}"))?;
             let Next::Callback(cb) = activity else {
                 anyhow::bail!("address discovery expired")
             };
+            anyhow::ensure!(
+                radio.sender_guard_current(&guard),
+                "membership changed during address discovery"
+            );
             if cb.id == 0x45
                 && let Ok(msg) = incoming(&cb.payload)
                 && let Some(node) = confirmed_node(&msg, source, ieee, seq)
@@ -347,6 +513,9 @@ impl Directory {
 #[derive(Clone)]
 pub struct Member(crate::ash::Destination, Instant);
 impl Member {
+    pub(crate) fn destination(&self) -> &crate::ash::Destination {
+        &self.0
+    }
     pub fn current(&self, radio: &Ezsp<'_>) -> bool {
         radio.current(&self.0)
     }
@@ -399,6 +568,56 @@ impl Member {
 mod tests {
     use super::*;
     use crate::received_frame::{Aps, Incoming};
+
+    #[test]
+    fn external_group_input_is_valid_but_loopback_and_wrong_endpoints_are_not() {
+        let mut message = Incoming {
+            kind: 0,
+            aps_encrypted: false,
+            aps: Aps {
+                profile: 0x104,
+                cluster: 6,
+                src: 1,
+                dst: 1,
+            },
+            sender: 42,
+            last_hop_lqi: 70,
+            body: &[],
+        };
+        for kind in [0, 1, 2, 4] {
+            message.kind = kind;
+            assert!(application_input(&message));
+            message.aps.dst = 0xff;
+            assert_eq!(application_input(&message), matches!(kind, 2 | 4));
+            message.aps.dst = 1;
+        }
+        for kind in [3, 5, 6, 255] {
+            message.kind = kind;
+            assert!(!application_input(&message));
+        }
+        message.kind = 0;
+        message.aps.dst = 2;
+        assert!(!application_input(&message));
+        message.aps.dst = 1;
+        message.aps.src = 0;
+        assert!(!application_input(&message));
+    }
+
+    #[test]
+    fn local_complementary_endpoints_accept_reports_and_commands_not_crossed_roles() {
+        for (endpoint, cluster, body) in [
+            (3, 0x40d, &[0x18, 1, 0x0a, 0, 0, 0x39, 0, 0, 0, 0][..]),
+            (4, 0x42a, &[0x18, 1, 0x0a, 0, 0, 0x39, 0, 0, 0, 0][..]),
+            (5, 0xfc80, &[0x15, 0x7c, 0x11, 1, 3, 0][..]),
+        ] {
+            assert!(local_cluster(endpoint, cluster, body));
+            assert!(!local_cluster(2, cluster, body));
+            let mut reversed = body.to_vec();
+            reversed[0] ^= 8;
+            assert!(!local_cluster(endpoint, cluster, &reversed));
+            assert!(!local_cluster(endpoint, cluster, &[]));
+        }
+    }
 
     #[test]
     fn fixed_inventory_bounds_retirement_history_without_eviction() {
@@ -468,7 +687,7 @@ mod tests {
                 id,
                 5
             ),
-            None
+            Some(42)
         );
         assert_eq!(
             confirmed_node(

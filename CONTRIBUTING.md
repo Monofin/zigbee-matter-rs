@@ -5,9 +5,12 @@ Run the following from the repository root on Linux.
 ```sh
 cargo fmt --all -- --check
 cargo test --locked --workspace --all-targets
+cargo test --locked --manifest-path vendor/rs-matter-node-core/Cargo.toml \
+  --features strict-fabric-storage,groups,max-group-endpoints-per-fabric-128,max-groups-per-fabric-32,max-group-keys-per-fabric-5 \
+  --lib
 cargo deny --workspace --locked --all-features check
 cargo deny --manifest-path vendor/rs-matter-node-core/Cargo.toml --config deny.toml \
-  --locked --features groups,max-group-endpoints-per-fabric-128,max-groups-per-fabric-32,max-group-keys-per-fabric-5 check
+  --locked --features strict-fabric-storage,groups,max-group-endpoints-per-fabric-128,max-groups-per-fabric-32,max-group-keys-per-fabric-5 check
 docker build -t zigbee-matter:check .
 docker run --rm --network none zigbee-matter:check --version
 ```

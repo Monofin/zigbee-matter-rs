@@ -23,9 +23,15 @@ class TypedMeterPeer(unittest.TestCase):
         expected = meter.expected(self.values)
         self.assertEqual({key: value for key, value in expected.items() if key[0] == 0x90},
                          {(0x90, 8): -1851000, (0x90, 9): 517500, (0x90, 10): 3333000,
-                          (0x90, 11): 230100, (0x90, 12): 1234, (0x90, 14): 49990})
+                          (0x90, 11): 230100, (0x90, 12): 1234, (0x90, 14): 49990, (0x90, 17): -9000})
         self.assertGreater(expected[0x91, 2], expected[0x91, 1])
         self.assertEqual(meter.encode(0x29, -1234), bytes.fromhex("292efb"))
+
+    def test_power_factor_has_no_unrelated_scale(self):
+        result = self.read([0x0510])
+        self.assertEqual(result[0][24:], bytes.fromhex("18070110050028a6"))
+        self.assertEqual(meter.expected(self.values, "b")[0x90, 17], 8500)
+        self.assertEqual(meter.expected(self.values, "c")[0x90, 17], -7000)
 
     def test_read_contains_the_requested_ratio_and_sample(self):
         result = self.read([0x604, 0x605, 0x50b])
@@ -40,7 +46,7 @@ class TypedMeterPeer(unittest.TestCase):
         self.assertEqual(meter.expected(self.values, "c")[0x90, 11], 228000)
         for phase in ("b", "c"):
             self.assertEqual(set(meter.expected(self.values, phase)),
-                             {(0x90, 8), (0x90, 9), (0x90, 10), (0x90, 11), (0x90, 12)})
+                             {(0x90, 8), (0x90, 9), (0x90, 10), (0x90, 11), (0x90, 12), (0x90, 17)})
 
     def test_missing_duplicate_and_lost_responses_are_independent_faults(self):
         attrs = [0x604, 0x605, 0x50b]

@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use ember_coordinator::{catalogue_evidence::evidence, interview_log::InterviewReport};
 use serde_json::{Value, json};
 use std::{fs::File, path::Path};
-use zigbee_devices::{Endpoint, StandardLights, light_index::LightIndex, tuya::Button};
+use zigbee_devices::{Endpoint, StandardLights, light_index::LightIndex};
 
 pub fn describe(database: &Path, light_index: &Path, interview: &Path) -> Result<Value> {
     let report = InterviewReport::open(interview)?;
@@ -59,11 +59,10 @@ pub fn describe(database: &Path, light_index: &Path, interview: &Path) -> Result
         {
             functions.push(json!({"source_endpoint":ep.id,"function":"tuya_datapoints","evidence":"reviewed_tuya_fingerprint","fields":crate::tuya::coverage(tuya)}));
         }
-        if identity
-            .and_then(|(maker, model)| Button::resolve(maker, model, &ep))
-            .is_some()
+        if let Some((maker, model)) = identity
+            && ember_coordinator::buttons::Button::resolve(maker, model, &ep, device)?.is_some()
         {
-            functions.push(json!({"source_endpoint":ep.id,"function":"momentary_button","gestures":["single","double","hold"],"evidence":"reviewed_tuya_fingerprint"}));
+            functions.push(json!({"source_endpoint":ep.id,"function":"momentary_button","gestures":["single","double","hold"],"evidence":"reviewed_button_fingerprint"}));
         } else if let Some(access) = descriptor
             .model
             .as_deref()
@@ -141,7 +140,15 @@ pub fn describe(database: &Path, light_index: &Path, interview: &Path) -> Result
             };
             functions.push(json!({"source_endpoint":ep.id,"function":matter_frontend::Kind::Air(substance),"evidence":evidence}));
         }
+        let motion = crate::motion::Decoder::resolve(&report, &ep, device, maker, model)?;
+        if let Some(ref decoder) = motion {
+            functions.push(json!({"source_endpoint":ep.id,"function":matter_frontend::Kind::Occupancy(matter_frontend::Technology::Pir),
+                "cluster":decoder.cluster(),"evidence":"reviewed_motion_profile_and_interview"}));
+        }
         for cluster in [0x0406, zigbee_devices::ias::CLUSTER] {
+            if cluster == 0x0406 && motion.is_some() {
+                continue;
+            }
             if let Some(kind) = crate::detectors::classify(&report, &ep, cluster)? {
                 functions.push(json!({"source_endpoint":ep.id,"function":kind,"evidence":"interviewed_detector_type"}));
             }

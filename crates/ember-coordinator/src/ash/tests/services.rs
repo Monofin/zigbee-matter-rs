@@ -130,10 +130,8 @@ async fn tuya_services_follow_verified_identity_and_retire_version_on_rejoin() -
             peer.incoming_on(NODE, 0xef00, 0, 1, 0, &[0x19, 0, 0x11, 2, 0, 0x98])
                 .await?;
             peer.reply(&query, 0x34, &[0, 1]).await?;
-            peer.resolve(DEVICE, NODE).await?;
             peer.incoming_on(NODE, 0xef00, 0, 1, 0, &[0x19, 71, 0x25, 0x12, 0x34])
                 .await?;
-            peer.resolve(DEVICE, NODE).await?;
             let reply = peer.request().await?;
             assert_eq!(&reply[21..], &[0x11, 71, 0x25, 0x12, 0x34, 0]);
             peer.reply(&reply, 0x34, &[0, 1]).await?;
@@ -233,19 +231,16 @@ async fn consumed_protocol_request_still_retires_the_previous_physical_peer() ->
             Ok::<_, anyhow::Error>(())
         };
         let ncp = async {
-            let mut peer = Peer::connect(peer).await?;
-            peer.incoming_on(NODE, 0x0402, 0, 1, 0, &[0x18, 1, 10])
+            let mut peer = Peer::connect_version(peer, 19).await?;
+            peer.incoming_authenticated(NODE, DEVICE, 0x0402, &[0x18, 1, 10])
                 .await?;
-            let lookup = peer.request().await?;
-            let mut identity = vec![0];
-            identity.extend(DEVICE.to_le_bytes());
-            peer.reply(&lookup, 0x61, &identity).await?;
-            peer.incoming_on(NODE, 10, 0, 1, 0, &[0x10, 0xa7, 0, 0, 0])
+            // New authenticated identity at this short is membership evidence;
+            // an obsolete NCP cache entry must neither suppress nor misattribute it.
+            peer.incoming_authenticated(NODE, DEVICE + 1, 10, &[0x10, 0xa7, 0, 0, 0])
                 .await?;
-            peer.resolve(DEVICE + 1, NODE).await?;
             let reply = peer.request().await?;
-            assert_eq!(&reply[21..24], &[0x18, 0xa7, 1]);
-            peer.reply(&reply, 0x34, &[0, 1]).await?;
+            assert_eq!(&reply[22..25], &[0x18, 0xa7, 1]);
+            peer.reply(&reply, 0x34, &[0, 0, 0, 0, 1]).await?;
             finish.await?;
             Ok::<_, anyhow::Error>(())
         };

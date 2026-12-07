@@ -63,6 +63,24 @@ async def verify(controllers,node,root,phase):
             await both(ep,attrs.TargetPositionLiftPercent100ths,target)
             report(short,3,100-target//100)
             await both(ep,attrs.CurrentPositionLiftPercent100ths,target)
+        # A successful move can leave the old position before reporting any
+        # target. A subsequent target must not infer direction from that origin.
+        report(short,3,20)
+        await both(ep,attrs.CurrentPositionLiftPercent100ths,8000)
+        await controllers[0].SendCommand(node,ep,cluster.Commands.UpOrOpen())
+        report(short,2,50)
+        await both(ep,attrs.TargetPositionLiftPercent100ths,5000)
+        for ctrl in controllers:
+            assert isinstance(await read(ctrl,ep,attrs.OperationalStatus),ValueDecodeFailure)
+        # Malformed known DPs reject the whole batch, including its valid prefix.
+        report(short,3,30)
+        await both(ep,attrs.CurrentPositionLiftPercent100ths,7000)
+        malformed=bytes([0x19,0x66,2,0,1])+record(3,2,80)+record(2,4,20)
+        following=bytes([0x19,0x67,2,0,1])+record(2,2,60)
+        (root/'reports').write_text(f'zcl {short} 61184 {malformed.hex()}\nzcl {short} 61184 {following.hex()}\n')
+        await both(ep,attrs.TargetPositionLiftPercent100ths,4000)
+        await both(ep,attrs.CurrentPositionLiftPercent100ths,7000)
+        await both(ep,attrs.OperationalStatus,5)
         report(short,3,60)
         await both(ep,attrs.CurrentPositionLiftPercent100ths,4000)
         (root/'tuya-cover-target-only').touch()
@@ -156,4 +174,4 @@ async def verify(controllers,node,root,phase):
     report(94,3,80)
     await both(160,attrs.CurrentPositionLiftPercent100ths,2000)
     await both(160,attrs.OperationalStatus,0)
-    print(f'PASS {phase} Tuya covers: standard lift commands and reports on two fabrics; target/arrival separation; cross-interface control and lost-ACK evidence; manufacturer enums; one mutation; no timed stop; expiry and recovery',flush=True)
+    print(f'PASS {phase} Tuya covers: standard lift commands and reports on two fabrics; target/arrival separation; consumed motion origins; atomic malformed batches; cross-interface control and lost-ACK evidence; manufacturer enums; one mutation; no timed stop; expiry and recovery',flush=True)

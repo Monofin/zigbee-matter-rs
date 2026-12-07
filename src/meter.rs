@@ -5,7 +5,7 @@ use ember_coordinator::{
     ash::Ezsp,
     device_reports::{Directory, Report},
 };
-use matter_frontend::{Accuracy, ElectricalQuantity, Kind};
+use matter_frontend::{Accuracy, ElectricalQuantity, Kind, PowerMode};
 use std::{collections::BTreeMap, time::Instant};
 use zigbee_devices::{
     Endpoint,
@@ -45,30 +45,51 @@ pub struct Probe {
     pub limits: Accuracy,
     pub output: (u32, u32),
     attrs: &'static [u16],
+    dc: bool,
 }
 
 impl Probe {
     pub fn new(kind: Kind, ieee: u64, ep: &Endpoint<'_>, phase: Phase) -> Option<Self> {
         let (output, limits) = kind.meter()?;
         let declared = Meter::standard(ep)?;
+        let dc = matches!(kind, Kind::ElectricalMeasurement(m) if m.power_mode == PowerMode::Dc);
         let (cluster, attrs): (u16, &'static [u16]) = match kind {
             Kind::AcActivePower(_) => (ELECTRICAL_MEASUREMENT, &[0x604, 0x605, 0x50b]),
             Kind::ElectricalMeasurement(m) => (
                 ELECTRICAL_MEASUREMENT,
-                match m.quantity {
-                    ElectricalQuantity::ActivePower => &[0x604, 0x605, 0x50b],
-                    ElectricalQuantity::ReactivePower => &[0x604, 0x605, 0x50e],
-                    ElectricalQuantity::ApparentPower => &[0x604, 0x605, 0x50f],
-                    ElectricalQuantity::RmsVoltage => &[0x600, 0x601, 0x505],
-                    ElectricalQuantity::RmsCurrent => &[0x602, 0x603, 0x508],
-                    ElectricalQuantity::Frequency => &[0x400, 0x401, 0x300],
+                if dc {
+                    if phase != Phase::A {
+                        return None;
+                    }
+                    match m.quantity {
+                        ElectricalQuantity::Voltage => &[0, 0x200, 0x201, 0x100],
+                        ElectricalQuantity::ActiveCurrent => &[0, 0x202, 0x203, 0x103],
+                        ElectricalQuantity::ActivePower => &[0, 0x204, 0x205, 0x106],
+                        _ => return None,
+                    }
+                } else {
+                    match m.quantity {
+                        // A declared AC Voltage/ActiveCurrent needs a source with
+                        // established semantics; do not relabel RMSCurrent or
+                        // RMSVoltage merely because the output units match.
+                        ElectricalQuantity::Voltage | ElectricalQuantity::ActiveCurrent => {
+                            return None;
+                        }
+                        ElectricalQuantity::ActivePower => &[0x604, 0x605, 0x50b],
+                        ElectricalQuantity::ReactivePower => &[0x604, 0x605, 0x50e],
+                        ElectricalQuantity::ApparentPower => &[0x604, 0x605, 0x50f],
+                        ElectricalQuantity::RmsVoltage => &[0x600, 0x601, 0x505],
+                        ElectricalQuantity::RmsCurrent => &[0x602, 0x603, 0x508],
+                        ElectricalQuantity::Frequency => &[0x400, 0x401, 0x300],
+                        ElectricalQuantity::PowerFactor => &[0x510],
+                    }
                 },
             ),
             Kind::CumulativeImportedEnergy(_) => (METERING, &[0x300, 0x301, 0x302, 0]),
             Kind::CumulativeExportedEnergy(_) => (METERING, &[0x300, 0x301, 0x302, 1]),
             _ => return None,
         };
-        let attrs = match phase {
+        let attrs: &'static [u16] = match phase {
             Phase::A => attrs,
             phase => match (output, phase) {
                 ((0x90, 8), Phase::B) => &[0x604, 0x605, 0x90b],
@@ -76,11 +97,13 @@ impl Probe {
                 ((0x90, 10), Phase::B) => &[0x604, 0x605, 0x90f],
                 ((0x90, 11), Phase::B) => &[0x600, 0x601, 0x905],
                 ((0x90, 12), Phase::B) => &[0x602, 0x603, 0x908],
+                ((0x90, 17), Phase::B) => &[0x910],
                 ((0x90, 8), Phase::C) => &[0x604, 0x605, 0xa0b],
                 ((0x90, 9), Phase::C) => &[0x604, 0x605, 0xa0e],
                 ((0x90, 10), Phase::C) => &[0x604, 0x605, 0xa0f],
                 ((0x90, 11), Phase::C) => &[0x600, 0x601, 0xa05],
                 ((0x90, 12), Phase::C) => &[0x602, 0x603, 0xa08],
+                ((0x90, 17), Phase::C) => &[0xa10],
                 _ => return None,
             },
         };
@@ -91,6 +114,7 @@ impl Probe {
         };
         (valid_server
             && limits.valid()
+            && (output != (0x90, 17) || limits.minimum >= -10_000 && limits.maximum <= 10_000)
             && (output != (0x90, 14) || limits.minimum >= 0 && limits.maximum <= 1_000_000))
             .then_some(Self {
                 peer: (ieee, ep.id),
@@ -98,6 +122,7 @@ impl Probe {
                 limits,
                 output,
                 attrs,
+                dc,
             })
     }
     fn attrs(self) -> &'static [u16] {
@@ -186,7 +211,15 @@ impl Probe {
                     .fold(0i128, |v, (i, b)| v | (i128::from(*b) << (8 * i))),
             )
         };
-        let (raw, multiplier, divisor, factor) = if self.cluster == METERING {
+        let (raw, multiplier, divisor, factor) = if self.output == (0x90, 17) {
+            // Zigbee's signed percent is already a ratio, not a power reading.
+            // AC power multipliers/divisors do not apply to it.
+            let raw = i8::from_le_bytes(bytes(self.attrs[0], 0x28)?.try_into().ok()?);
+            if !(-100..=100).contains(&raw) {
+                return None;
+            }
+            (i128::from(raw), 1, 1, 100)
+        } else if self.cluster == METERING {
             if bytes(0x300, 0x30)? != [0] {
                 return None;
             }
@@ -197,8 +230,12 @@ impl Probe {
                 1_000_000,
             )
         } else {
-            let attr = self.attrs[2];
-            let raw = if matches!(self.output, (0x90, 8 | 9)) {
+            let offset = usize::from(self.dc);
+            if self.dc && unsigned(0, 0x1b, 4)? & 0x40 == 0 {
+                return None;
+            }
+            let attr = self.attrs[offset + 2];
+            let raw = if self.dc || matches!(self.output, (0x90, 8 | 9)) {
                 let v = i16::from_le_bytes(bytes(attr, 0x29)?.try_into().ok()?);
                 if v == i16::MIN {
                     return None;
@@ -213,8 +250,8 @@ impl Probe {
             };
             (
                 raw,
-                unsigned(self.attrs[0], 0x21, 2)?,
-                unsigned(self.attrs[1], 0x21, 2)?,
+                unsigned(self.attrs[offset], 0x21, 2)?,
+                unsigned(self.attrs[offset + 1], 0x21, 2)?,
                 1000,
             )
         };
@@ -239,12 +276,26 @@ mod tests {
 
     fn power(quantity: ElectricalQuantity, phase: Phase) -> Probe {
         let frequency = quantity == ElectricalQuantity::Frequency;
+        let factor = quantity == ElectricalQuantity::PowerFactor;
         Probe::new(
             Kind::ElectricalMeasurement(ElectricalMeasurement {
                 quantity,
+                power_mode: PowerMode::Ac,
                 accuracy: Accuracy {
-                    minimum: if frequency { 0 } else { -5_000_000_000 },
-                    maximum: if frequency { 1_000_000 } else { 5_000_000_000 },
+                    minimum: if frequency {
+                        0
+                    } else if factor {
+                        -10_000
+                    } else {
+                        -5_000_000_000
+                    },
+                    maximum: if frequency {
+                        1_000_000
+                    } else if factor {
+                        10_000
+                    } else {
+                        5_000_000_000
+                    },
                     fixed_max: 10,
                 },
             }),
@@ -323,6 +374,130 @@ mod tests {
                     "unrelated scale accepted"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn dc_quantities_require_dc_capability_and_their_own_signed_scaled_sample() {
+        let legacy: ElectricalMeasurement = serde_json::from_str(
+            r#"{"quantity":"active_power","accuracy":{"minimum":-1,"maximum":1,"fixed_max":0}}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.power_mode, PowerMode::Ac);
+        let ep = Endpoint {
+            id: 1,
+            profile: 0x104,
+            servers: &[ELECTRICAL_MEASUREMENT],
+            clients: &[],
+        };
+        for (quantity, ratio, sample) in [
+            (ElectricalQuantity::Voltage, 0x200, 0x100),
+            (ElectricalQuantity::ActiveCurrent, 0x202, 0x103),
+            (ElectricalQuantity::ActivePower, 0x204, 0x106),
+        ] {
+            let m = ElectricalMeasurement {
+                quantity,
+                power_mode: PowerMode::Dc,
+                accuracy: Accuracy {
+                    minimum: -1_000_000,
+                    maximum: 1_000_000,
+                    fixed_max: 1,
+                },
+            };
+            let probe = Probe::new(Kind::ElectricalMeasurement(m), 1, &ep, Phase::A).unwrap();
+            assert!(Probe::new(Kind::ElectricalMeasurement(m), 1, &ep, Phase::B).is_none());
+            let mut fields = electrical(sample, 0x29, (-45i16) as u16, 3, 2, ratio);
+            fields.push((0, 0x1b, 0x40u32.to_le_bytes().to_vec()));
+            assert_eq!(probe.decode(&response(&fields)), Some(-67_500));
+            fields[3].2 = 0x08u32.to_le_bytes().to_vec();
+            assert_eq!(
+                probe.decode(&response(&fields)),
+                None,
+                "AC capability cannot establish DC"
+            );
+            fields[3].2 = 0x40u32.to_le_bytes().to_vec();
+            fields[2].1 = 0x21;
+            assert_eq!(
+                probe.decode(&response(&fields)),
+                None,
+                "unsigned DC sample accepted"
+            );
+            fields[2].1 = 0x29;
+            fields[2].2 = i16::MIN.to_le_bytes().to_vec();
+            assert_eq!(
+                probe.decode(&response(&fields)),
+                None,
+                "invalid DC sample accepted"
+            );
+            fields[2].2 = 45i16.to_le_bytes().to_vec();
+            fields[0].0 += 0x400;
+            assert_eq!(
+                probe.decode(&response(&fields)),
+                None,
+                "AC scale substituted for DC"
+            );
+        }
+        for quantity in [
+            ElectricalQuantity::RmsVoltage,
+            ElectricalQuantity::RmsCurrent,
+            ElectricalQuantity::Frequency,
+            ElectricalQuantity::PowerFactor,
+        ] {
+            let m = ElectricalMeasurement {
+                quantity,
+                power_mode: PowerMode::Dc,
+                accuracy: Accuracy {
+                    minimum: -10_000,
+                    maximum: 10_000,
+                    fixed_max: 1,
+                },
+            };
+            assert!(Probe::new(Kind::ElectricalMeasurement(m), 1, &ep, Phase::A).is_none());
+        }
+    }
+
+    #[test]
+    fn power_factor_keeps_sign_and_phase_without_borrowing_power_scales() {
+        for (phase, attribute) in [(Phase::A, 0x510), (Phase::B, 0x910), (Phase::C, 0xa10)] {
+            let probe = power(ElectricalQuantity::PowerFactor, phase);
+            for raw in [-100i8, -33, 0, 45, 100] {
+                assert_eq!(
+                    probe.decode(&response(&[(attribute, 0x28, vec![raw as u8])])),
+                    Some(i64::from(raw) * 100)
+                );
+            }
+            for raw in [-128i8, -101, 101, 127] {
+                assert_eq!(
+                    probe.decode(&response(&[(attribute, 0x28, vec![raw as u8])])),
+                    None
+                );
+            }
+            assert_eq!(
+                probe.decode(&response(&[(attribute, 0x20, vec![100])])),
+                None
+            );
+            assert_eq!(
+                probe.decode(&response(&[
+                    (attribute, 0x28, vec![100]),
+                    (0x604, 0x21, vec![1, 0])
+                ])),
+                None
+            );
+            let mut invalid = Kind::ElectricalMeasurement(ElectricalMeasurement {
+                quantity: ElectricalQuantity::PowerFactor,
+                accuracy: probe.limits,
+                power_mode: PowerMode::Ac,
+            });
+            if let Kind::ElectricalMeasurement(ref mut m) = invalid {
+                m.accuracy.maximum = 10001;
+            }
+            let ep = Endpoint {
+                id: 1,
+                profile: 0x104,
+                servers: &[ELECTRICAL_MEASUREMENT],
+                clients: &[],
+            };
+            assert!(Probe::new(invalid, 1, &ep, phase).is_none());
         }
     }
 
@@ -439,6 +614,7 @@ mod tests {
         let kind = Kind::ElectricalMeasurement(ElectricalMeasurement {
             quantity: ElectricalQuantity::Frequency,
             accuracy: probe.limits,
+            power_mode: PowerMode::Ac,
         });
         let ep = Endpoint {
             id: 1,

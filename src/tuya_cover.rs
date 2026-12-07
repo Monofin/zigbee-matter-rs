@@ -74,7 +74,11 @@ pub struct Reports {
     /// it cannot establish direction after an intervening unobserved movement.
     arrival: Option<u16>,
     moving: Option<(u16, i64)>,
+    /// Radio arrival order is independent of command completion order.
     received: Option<Instant>,
+    /// Reports queued before a possibly-applied command cannot restore its old
+    /// stationary origin. Reports received during that command remain evidence.
+    admitted: Option<Instant>,
 }
 
 /// Only DP 3 is an observation of current position. This is also used to keep
@@ -95,7 +99,8 @@ fn positions(frame: Frame<'_>) -> Result<Vec<(u8, u8)>> {
     )?;
     let mut values = Vec::new();
     for dp in records {
-        if matches!(dp.id, 2 | 3) && dp.kind == 2 {
+        if matches!(dp.id, 2 | 3) {
+            ensure!(dp.kind == 2, "invalid cover position datatype");
             let bytes: [u8; 4] = dp.bytes.try_into()?;
             let value = u32::from_be_bytes(bytes);
             ensure!(value <= 100, "invalid cover position");
@@ -115,6 +120,7 @@ impl Reports {
         if device.family() != Family::Cover
             || !device.accepts(frame)
             || self.received.is_some_and(|previous| at <= previous)
+            || self.admitted.is_some_and(|since| at < since)
         {
             return Ok(vec![]);
         }
@@ -178,25 +184,29 @@ impl Reports {
     /// An uncertain mutation may have moved the motor. Retire inference based
     /// on its earlier stationary position. A report received since admission is
     /// stronger evidence than a missing acknowledgement and must survive it.
-    pub fn uncertain(&mut self, since: Instant, at: Instant) -> Vec<Observation> {
+    pub fn uncertain(&mut self, since: Instant, completed: Instant) -> Vec<Observation> {
+        debug_assert!(completed >= since);
+        if self.admitted.is_some_and(|previous| since < previous) {
+            return vec![];
+        }
+        self.admitted = Some(since);
         if self.received.is_some_and(|seen| seen >= since) {
             return vec![];
         }
         self.arrival = None;
         self.moving = None;
-        self.received = Some(at);
         vec![
             Observation {
                 cluster: MATTER,
                 attr: 11,
                 value: None,
-                received: at,
+                received: since,
             },
             Observation {
                 cluster: MATTER,
                 attr: 10,
                 value: None,
-                received: at,
+                received: since,
             },
         ]
     }
@@ -204,19 +214,26 @@ impl Reports {
     /// A command acknowledgement establishes a target, never measured motion.
     /// Stop and reversal invalidate direction inference until a fresh arrival.
     pub fn accepted(&mut self, command: CoverCommand, receipt: Acceptance) -> Vec<Observation> {
-        let at = receipt.received;
+        debug_assert!(receipt.received >= receipt.sent);
+        // Stamp inferred state at admission, not at acknowledgement: a physical
+        // report received during this exchange may be delivered afterwards.
+        let at = receipt.sent;
+        if self.admitted.is_some_and(|previous| at < previous) {
+            return vec![];
+        }
+        self.admitted = Some(at);
         // Physical target/arrival reports received during this transaction are
         // stronger evidence than its later command acknowledgement.
         if self.received.is_some_and(|seen| seen >= receipt.sent) {
             return vec![];
         }
+        self.arrival = None;
+        self.moving = None;
         let target = match command {
             CoverCommand::Open => Some(0),
             CoverCommand::Close => Some(10000),
             CoverCommand::Position(value) => Some(((value + 50) / 100) * 100),
             CoverCommand::Stop | CoverCommand::Mode(_) | CoverCommand::TiltPosition(_) => {
-                self.arrival = None;
-                self.moving = None;
                 return vec![
                     Observation {
                         cluster: MATTER,
@@ -233,7 +250,6 @@ impl Reports {
                 ];
             }
         };
-        self.moving = None;
         vec![
             Observation::known(MATTER, 11, target.unwrap(), at),
             Observation {
@@ -446,6 +462,114 @@ mod tests {
             ),
             vec![(11, Some(7000)), (10, None)]
         );
+    }
+    #[test]
+    fn a_wrong_position_datatype_rejects_the_whole_batch() {
+        let d = device("_TZE200_rddyvrci");
+        let now = Instant::now();
+        let mut state = Reports::default();
+        let mut batch = frame(3, 20);
+        batch.extend_from_slice(&[2, 4, 0, 1, 30]);
+        assert!(
+            state
+                .observe(d, Frame::decode(&batch).unwrap(), now)
+                .is_err()
+        );
+        assert!(arrived(Frame::decode(&batch).unwrap()).is_err());
+        assert_eq!(
+            values(
+                &state
+                    .observe(d, Frame::decode(&frame(2, 30)).unwrap(), now)
+                    .unwrap()
+            ),
+            vec![(11, Some(7000)), (10, None)]
+        );
+    }
+    #[test]
+    fn accepted_movement_consumes_the_old_origin_even_without_a_target_report() {
+        let d = device("_TZE200_cowvfni3");
+        let now = Instant::now();
+        let mut state = Reports::default();
+        state
+            .observe(d, Frame::decode(&frame(3, 20)).unwrap(), now)
+            .unwrap();
+        let receipt = Acceptance {
+            sent: now + Duration::from_secs(1),
+            received: now + Duration::from_secs(3),
+        };
+        state.accepted(CoverCommand::Open, receipt);
+        // The motor may now be beyond this target. Its old arrival cannot say
+        // which direction a later target requires, even if the ACK was received.
+        assert_eq!(
+            values(
+                &state
+                    .observe(
+                        d,
+                        Frame::decode(&frame(2, 50)).unwrap(),
+                        now + Duration::from_secs(4)
+                    )
+                    .unwrap()
+            ),
+            vec![(11, Some(5000)), (10, None)]
+        );
+    }
+    #[test]
+    fn delayed_radio_evidence_wins_over_ack_or_timeout_without_reviving_old_reports() {
+        use crate::observed::Latest;
+        use matter_frontend::Samples;
+        let d = device("_TZE200_cowvfni3");
+        for acknowledged in [false, true] {
+            let now = Instant::now();
+            let since = now + Duration::from_secs(2);
+            let completed = now + Duration::from_secs(4);
+            let mut state = Reports::default();
+            let mut latest = Latest::default();
+            let mut samples = Samples::new();
+            let old = state
+                .observe(d, Frame::decode(&frame(3, 20)).unwrap(), now)
+                .unwrap();
+            for observation in old {
+                latest.merge(&mut samples, 1, observation);
+            }
+            let inferred = if acknowledged {
+                state.accepted(
+                    CoverCommand::Open,
+                    Acceptance {
+                        sent: since,
+                        received: completed,
+                    },
+                )
+            } else {
+                state.uncertain(since, completed)
+            };
+            for observation in inferred {
+                latest.merge(&mut samples, 1, observation);
+            }
+            assert!(
+                state
+                    .observe(
+                        d,
+                        Frame::decode(&frame(3, 30)).unwrap(),
+                        now + Duration::from_secs(1)
+                    )
+                    .unwrap()
+                    .is_empty()
+            );
+            // Delivery after command completion must not turn this real arrival
+            // into an old report: its radio timestamp follows admission.
+            let observed = since + Duration::from_secs(1);
+            let actual = state
+                .observe(d, Frame::decode(&frame(3, 80)).unwrap(), observed)
+                .unwrap();
+            assert_eq!(actual.len(), 4);
+            for observation in actual {
+                latest.merge(&mut samples, 1, observation);
+            }
+            for (attr, expected) in [(8, 20), (14, 2000), (11, 2000), (10, 0)] {
+                assert_eq!(samples[&(1, MATTER, attr)].value, Some(expected));
+                assert_eq!(samples[&(1, MATTER, attr)].received, observed);
+            }
+        }
     }
     #[test]
     fn a_later_ack_does_not_erase_an_arrival_routed_during_the_stop() {

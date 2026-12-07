@@ -2,13 +2,13 @@
 //! within the 64-byte limit (Zigbee specification, apscMaxDescriptorSize).
 use zigbee_zcl::Direction;
 
-pub(super) struct Endpoint {
+pub(crate) struct Endpoint {
     pub id: u8,
     pub servers: &'static [u16],
     pub clients: &'static [u16],
 }
 
-pub(super) const ENDPOINTS: &[Endpoint] = &[
+pub(crate) const ENDPOINTS: &[Endpoint] = &[
     Endpoint {
         id: 1,
         servers: &[3, 5, 6, 8, 0xa, 0x19, 0x102, 0x300],
@@ -42,7 +42,23 @@ pub(super) const ENDPOINTS: &[Endpoint] = &[
             0x42b,
         ],
     },
+    Endpoint {
+        id: 5,
+        // Keep endpoint 1's descriptor and existing bindings unchanged.
+        servers: &[0xfc80],
+        clients: &[],
+    },
 ];
+
+pub(crate) fn accepts_cluster(endpoint: u8, cluster: u16, incoming: Direction) -> bool {
+    ENDPOINTS
+        .iter()
+        .find(|e| e.id == endpoint)
+        .is_some_and(|e| match incoming {
+            Direction::ClientToServer => e.servers.contains(&cluster),
+            Direction::ServerToClient => e.clients.contains(&cluster),
+        })
+}
 
 pub(crate) fn client_endpoint(cluster: u16) -> u8 {
     ENDPOINTS
@@ -56,10 +72,6 @@ pub(crate) fn supports_cluster(cluster: u16, incoming: Direction) -> bool {
         Direction::ClientToServer => e.servers.contains(&cluster),
         Direction::ServerToClient => e.clients.contains(&cluster),
     })
-}
-
-pub(crate) fn valid_endpoint(id: u8) -> bool {
-    ENDPOINTS.iter().any(|e| e.id == id)
 }
 
 #[cfg(test)]

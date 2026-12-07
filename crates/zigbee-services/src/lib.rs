@@ -1,5 +1,6 @@
 //! Transport-independent Zigbee server services. No MQTT, Matter, serial I/O or
 //! background tasks: the session owner supplies identity, time and delivery.
+pub mod ota;
 mod responses;
 mod time;
 pub use jiff::Timestamp;
@@ -53,6 +54,10 @@ impl Server {
         let h = frame.header;
         h.manufacturer.is_none()
             && match cluster {
+                ota::CLUSTER => {
+                    h.direction == Direction::ClientToServer
+                        && h.frame_type == FrameType::ClusterSpecific
+                }
                 0x000a => {
                     h.direction == Direction::ClientToServer
                         && h.frame_type == FrameType::General

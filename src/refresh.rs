@@ -330,6 +330,7 @@ mod tests {
             tx.try_send(matter_frontend::Request {
                 permit: None,
                 endpoint: 4,
+                submitted: Instant::now(),
                 deadline: Instant::now(),
                 operation: Operation::Power(matter_frontend::PowerCommand::On),
                 reply

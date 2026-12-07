@@ -2,6 +2,7 @@
 #![recursion_limit = "256"]
 mod air;
 mod battery;
+mod cache;
 mod catalogue;
 mod color;
 mod controls;
@@ -11,9 +12,13 @@ mod dimming;
 mod fan;
 mod identification;
 mod identity;
+mod inventory;
 mod lighting;
 mod meter;
+mod motion;
 mod observed;
+mod operator;
+mod ota_admin;
 mod refresh;
 mod sources;
 mod thermostat;
@@ -49,10 +54,18 @@ struct Settings {
     #[serde(default)]
     services: ember_coordinator::services::Config,
     #[serde(default)]
+    ota_catalogue: Option<String>,
+    #[serde(default)]
     service_interviews: Vec<String>,
+    #[serde(default)]
+    endpoint_labels: std::collections::BTreeMap<u16, String>,
+    #[serde(default)]
+    bridge_name: Option<String>,
     port: String,
     baud: u32,
     hardware_flow: bool,
+    max_children: Option<u8>,
+    tx_power_dbm: Option<i8>,
     channel: u8,
     pan: u16,
     extended_pan: [u8; 8],
@@ -67,41 +80,20 @@ struct Settings {
     freshness_seconds: u32,
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
-    env_logger::init();
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let (path, check_only, admit, adopt_identity) = match args.as_slice() {
-        [flag, db, lights, report] if flag == "--describe" => {
-            let facts = catalogue::describe(db.as_ref(), lights.as_ref(), report.as_ref())?;
-            println!("{}", serde_json::to_string_pretty(&facts)?);
-            return Ok(());
-        }
-        [flag] if flag == "--version" => {
-            println!("zigbee-matter {}", env!("CARGO_PKG_VERSION"));
-            return Ok(());
-        }
-        [path] => (path, false, false, false),
-        [flag, path] if flag == "--interview" => (path, false, true, false),
-        [flag, path] if flag == "--check-config" => (path, true, false, false),
-        [flag, path] if flag == "--adopt-identity" => (path, false, false, true),
-        _ => anyhow::bail!(
-            "usage: zigbee-matter [--check-config|--interview|--adopt-identity] PRIVATE_STATE_DIR | --version"
-        ),
-    };
-    let dir = PathBuf::from(path).canonicalize()?;
-    ensure!(
-        dir.metadata()?.permissions().mode() & 0o077 == 0,
-        "state directory must be private"
-    );
-    ensure!(
-        dir.join("bench.json").metadata()?.permissions().mode() & 0o077 == 0,
-        "bench manifest must be private"
-    );
-    let config: Settings = serde_json::from_reader(std::fs::File::open(dir.join("bench.json"))?)?;
-    let mut sources = config.sources;
-    match (config.sensor_ieee, config.endpoint) {
+struct Validated {
+    config: Settings,
+    firmware: Option<ember_coordinator::ota::Server>,
+    sources: Vec<Source>,
+    routes: Routes,
+    service_profiles: Vec<ember_coordinator::services::Profile>,
+}
+
+fn validate(dir: &std::path::Path, bytes: &[u8], interview_only: bool) -> Result<Validated> {
+    let mut config: Settings = serde_json::from_slice(bytes)?;
+    let mut sources = std::mem::take(&mut config.sources);
+    match (config.sensor_ieee.take(), config.endpoint) {
         (Some(ieee), Some(endpoint)) => sources.push(Source {
+            motion_hold_seconds: None,
             phase: crate::meter::Phase::A,
             tuya: None,
             ieee,
@@ -115,7 +107,24 @@ async fn main() -> Result<()> {
         (None, None) => (),
         _ => anyhow::bail!("incomplete legacy sensor configuration"),
     }
-    let routes = Routes::new(&sources, &dir)?;
+    let mut routes = Routes::new(&sources, dir)?;
+    ensure!(
+        interview_only || !routes.kinds.is_empty(),
+        "at least one bridged endpoint is required"
+    );
+    if let Some(name) = &config.bridge_name {
+        ensure!(
+            !name.is_empty() && name.len() <= 32,
+            "bridge_name requires 1 to 32 UTF-8 bytes"
+        );
+    }
+    for (ep, label) in &config.endpoint_labels {
+        ensure!(
+            routes.kinds.contains_key(ep) && label.len() <= 32,
+            "endpoint label requires a configured endpoint and at most 32 UTF-8 bytes"
+        );
+    }
+    routes.features.labels = std::mem::take(&mut config.endpoint_labels);
     let _ = ember_coordinator::services::validate(&config.services)?;
     let mut service_profiles = Vec::new();
     let mut names: std::collections::BTreeSet<_> = config.service_interviews.iter().collect();
@@ -166,20 +175,200 @@ async fn main() -> Result<()> {
             && PathBuf::from(&config.port).is_absolute(),
         "invalid radio configuration"
     );
+    let firmware = ota_admin::load(dir, config.ota_catalogue.as_deref())?;
+    Ok(Validated {
+        config,
+        firmware,
+        sources,
+        routes,
+        service_profiles,
+    })
+}
+
+pub(crate) fn validate_manifest(
+    dir: &std::path::Path,
+    bytes: &[u8],
+) -> Result<(String, Vec<Source>)> {
+    // An instance that has only adopted devices so far has no sources yet;
+    // the inventory adds its first ones. `inventory::run` refuses to leave a
+    // manifest without any.
+    let valid = validate(dir, bytes, true)?;
+    identity::reconcile(dir, &valid.config.instance_id, &valid.sources, false, false)?;
+    Ok((valid.config.instance_id, valid.sources))
+}
+
+fn read_manifest(dir: &std::path::Path) -> Result<Vec<u8>> {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir.join("bench.json"))?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.permissions().mode() & 0o077 == 0,
+        "bench manifest must be a private regular file"
+    );
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+const USAGE: &str = "\
+Usage: zigbee-matter STATE_DIR
+       zigbee-matter --interview STATE_DIR
+       zigbee-matter --adopt CANDIDATES STATE_DIR
+       zigbee-matter --check-config STATE_DIR
+       zigbee-matter --check-restore BACKUP_DIR
+       zigbee-matter --adopt-identity STATE_DIR
+       zigbee-matter --import-ias SOURCE_REDB STATE_DIR
+       zigbee-matter --ota-schedule IEEE IMAGE_ID SECONDS STATE_DIR
+       zigbee-matter --ota-cancel IEEE STATE_DIR
+       zigbee-matter --inventory STATE_DIR
+       zigbee-matter --inventory-preview PLAN_JSON STATE_DIR
+       zigbee-matter --inventory-apply PLAN_JSON STATE_DIR
+       zigbee-matter --zigbee-admin PLAN_JSON STATE_DIR
+       zigbee-matter --describe DATABASE LIGHT_INDEX INTERVIEW
+       zigbee-matter --version | --help";
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    env_logger::init();
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if ota_admin::cli(&args)? || inventory::cli(&args, validate_manifest)? {
+        return Ok(());
+    }
+    let admin = match args.as_slice() {
+        [flag, plan, _] if flag == "--zigbee-admin" => Some(operator::load(plan.as_ref())?),
+        _ => None,
+    };
+    let import_ias = match args.as_slice() {
+        [flag, source, _] if flag == "--import-ias" => Some(std::path::Path::new(source)),
+        _ => None,
+    };
+    let adopt = match args.as_slice() {
+        [flag, source, _] if flag == "--adopt" => Some((
+            std::path::Path::new(source),
+            ember_coordinator::adopt::load_candidates(std::path::Path::new(source))?,
+        )),
+        _ => None,
+    };
+    let (path, check_only, admit, adopt_identity) = match args.as_slice() {
+        [_, _, path] if admin.is_some() || adopt.is_some() => (path, false, false, false),
+        [_, _, path] if import_ias.is_some() => (path, false, false, false),
+        [flag, db, lights, report] if flag == "--describe" => {
+            let facts = catalogue::describe(db.as_ref(), lights.as_ref(), report.as_ref())?;
+            println!("{}", serde_json::to_string_pretty(&facts)?);
+            return Ok(());
+        }
+        [flag] if flag == "--help" || flag == "-h" => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        [flag] if flag == "--version" => {
+            println!("zigbee-matter {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        [path] => (path, false, false, false),
+        [flag, path] if flag == "--interview" => (path, false, true, false),
+        [flag, path] if flag == "--check-config" || flag == "--check-restore" => {
+            (path, true, false, false)
+        }
+        [flag, path] if flag == "--adopt-identity" => (path, false, false, true),
+        _ => anyhow::bail!("{USAGE}"),
+    };
+    let dir = PathBuf::from(path).canonicalize()?;
+    ensure!(
+        dir.metadata()?.permissions().mode() & 0o077 == 0,
+        "state directory must be private"
+    );
+    if args.first().is_some_and(|flag| flag == "--check-restore") {
+        return Store::inspect(&dir, || {
+            let Validated {
+                config,
+                sources,
+                routes,
+                ..
+            } = validate(&dir, &read_manifest(&dir)?, false)?;
+            identity::verify_backup(&dir, &config.instance_id, &sources)?;
+            ember_coordinator::ias::verify_backup(&dir, config.extended_pan)?;
+            let count =
+                matter_frontend::verify_restored_state(&dir.join("fabrics"), &routes.kinds)?;
+            println!("Restored instance valid: {count} commissioned fabrics");
+            Ok(())
+        });
+    }
+    // Read the manifest under the same lock used for offline inventory edits.
+    let mut owned = (!check_only).then(|| Store::open(&dir)).transpose()?;
+    let Validated {
+        config,
+        mut firmware,
+        sources,
+        routes,
+        service_profiles,
+    } = validate(
+        &dir,
+        &read_manifest(&dir)?,
+        admit || admin.is_some() || adopt.is_some(),
+    )?;
     if check_only {
         identity::reconcile(&dir, &config.instance_id, &sources, false, false)?;
         println!("Instance configuration valid");
         return Ok(());
     }
-    let mut store = Store::open(&dir)?;
-    if !admit {
+    let mut store = owned
+        .take()
+        .expect("writable operations hold the instance lock");
+    if let Some(source) = import_ias {
+        let count = store
+            .ias()?
+            .import_reservations(source, config.extended_pan)?;
+        println!("Imported {count} IAS zone reservations");
+        return Ok(());
+    }
+    let admin_inventory = admin
+        .as_ref()
+        .map(|plan| operator::inventory(&dir, &sources, &config.service_interviews, plan))
+        .transpose()?;
+    if !admit && admin.is_none() && adopt.is_none() {
         identity::reconcile(&dir, &config.instance_id, &sources, true, adopt_identity)?;
     }
     if adopt_identity {
         println!("Endpoint identities adopted from the verified manifest");
         return Ok(());
     }
+    if let Some(server) = firmware.as_mut() {
+        server.persist_in(&dir)?;
+    }
     let mut interview_log = admit.then(|| store.begin_interview()).transpose()?;
+    let adoption = match adopt {
+        Some((source, candidates)) => {
+            let interviews = store.interviews();
+            let imported = ember_coordinator::adopt::import_records(source, &interviews)?;
+            for ieee in &imported.copied {
+                println!("ADOPTED {ieee:016x}: copied its finished record without using the radio");
+            }
+            for ieee in &imported.present {
+                println!("ADOPT {ieee:016x}: already has a complete interview");
+            }
+            for (file, why) in &imported.unusable {
+                println!("ADOPT: {} needs a radio interview: {why}", file.display());
+            }
+            let done = ember_coordinator::adopt::interviewed(&dir)?;
+            let left: Vec<_> = candidates
+                .into_iter()
+                .filter(|c| !done.contains(&c.ieee))
+                .collect();
+            if left.is_empty() {
+                println!(
+                    "Adoption complete without the radio: {} records copied",
+                    imported.copied.len()
+                );
+                return Ok(());
+            }
+            Some((left, interviews))
+        }
+        None => None,
+    };
     let enrollment = store.ias()?;
     let mut startup = Startup::new(store);
     let flow = if config.hardware_flow {
@@ -200,9 +389,12 @@ async fn main() -> Result<()> {
             extended_pan: config.extended_pan,
         };
         interview::register_listener(&mut radio).await?;
-        coordinator::start(&mut radio, network, StartupMode::Resume).await?;
+        coordinator::start_configured(&mut radio, network, StartupMode::Resume, config.max_children, config.tx_power_dbm).await?;
         radio.enable_ias(enrollment, network).await?;
         radio.configure_services(&config.services, service_profiles)?;
+        if let Some(server) = firmware {
+            radio.install_ota_catalogue(server);
+        }
         eprintln!(
             "Verified EZSP {} coordinator, channel {}; Zigbee joining closed",
             radio.version.protocol, config.channel
@@ -210,6 +402,29 @@ async fn main() -> Result<()> {
         if let Some(log) = interview_log.as_mut() {
             interview::interview_for_admission(&mut radio, |obs| log.record(obs)).await?;
             eprintln!("Interview completed and pairing closed");
+            return Ok(());
+        }
+        if let Some((candidates, interviews)) = adoption {
+            println!("ADOPT: {} candidate devices; Zigbee joining stays closed", candidates.len());
+            let left = ember_coordinator::adopt::run(
+                &mut radio,
+                &interviews,
+                candidates,
+                Duration::from_secs(600),
+            )
+            .await?;
+            if left.is_empty() {
+                eprintln!("Adoption complete");
+            } else {
+                eprintln!(
+                    "Adoption incomplete; run again to finish: {}",
+                    left.iter().map(|i| format!("{i:016x}")).collect::<Vec<_>>().join(", ")
+                );
+            }
+            return Ok(());
+        }
+        if let (Some(plan), Some(inventory)) = (&admin, &admin_inventory) {
+            operator::run(&mut radio, inventory, plan).await?;
             return Ok(());
         }
         let (tx, rx) = watch::channel(Default::default());
@@ -221,10 +436,18 @@ async fn main() -> Result<()> {
         for source in &sources {
             peer_endpoints.entry(u64::from_str_radix(&source.ieee, 16)?).or_default().insert(source.matter_endpoint);
         }
+        let endpoint_peers: std::collections::BTreeMap<_,_> = peer_endpoints.iter().flat_map(|(&ieee, eps)| eps.iter().map(move |&ep| (ep,ieee))).collect();
+        let clock = cache::Clock::current()?;
+        let mut cached = 0;
+        tx.send_modify(|s| cached = cache::restore(&dir, s, &endpoint_peers, clock));
+        if cached > 0 {
+            eprintln!("Restored {cached} last-known values from {}", cache::FILE);
+        }
         let mut directory = device_reports::Directory::for_peers(peer_endpoints.keys().copied());
         let mut lifecycle_wake = directory.subscribe_invalidations();
         let lifecycle = std::cell::RefCell::new(directory.subscribe_invalidations());
         let retired = std::cell::RefCell::new(std::collections::BTreeMap::<u64, Instant>::new());
+        let retired_refresh = std::cell::RefCell::new(std::collections::BTreeSet::<u16>::new());
         let retire = || {
             let changes = {
                 let mut receiver = lifecycle.borrow_mut();
@@ -236,14 +459,17 @@ async fn main() -> Result<()> {
                 let Some(endpoints) = peer_endpoints.get(&ieee) else { continue; };
                 if retired.get(&ieee).is_some_and(|&old| old >= at) { continue; }
                 retired.insert(ieee, at);
+                retired_refresh.borrow_mut().extend(endpoints);
+                pending_meters.borrow_mut().retain(|(ep, _, _)| !endpoints.contains(ep));
                 routes.tuya.reset(ieee);
+                routes.motion.reset(ieee, at);
                 tx.send_modify(|s| latest.borrow_mut().invalidate(s, endpoints.iter().copied(), at));
             }
         };
         let mut handle = |report: &device_reports::Report| -> Result<()> {
             retire();
             if retired.borrow().get(&report.ieee).is_some_and(|&at| report.received < at) { return Ok(()); }
-            if report.destination != 1 {
+            if !routes.accepts(report) {
                 return Ok(());
             }
             for key in routes.meter_report(report) {
@@ -280,6 +506,12 @@ async fn main() -> Result<()> {
                     }
                 });
             }
+            if let Some((ep, occupied)) = routes.motion.report(report) {
+                tx.send_modify(|s| {
+                    latest.borrow_mut().merge(s, ep, Observation::known(0x0406, 0, occupied, report.received));
+                    s.mark_active(ep, report.received);
+                });
+            }
             let observed =
                 routes.observe(report.ieee, report.endpoint, report.cluster, &report.body);
             if !observed.is_empty() {
@@ -308,6 +540,15 @@ async fn main() -> Result<()> {
             let mut pending_reads = std::collections::BTreeSet::new();
             let mut meter_due = std::collections::BTreeMap::new();
             loop {
+                retire();
+                let expired = std::mem::take(&mut *retired_refresh.borrow_mut());
+                if !expired.is_empty() {
+                    transitions.retain(|(ep, _), _| !expired.contains(ep));
+                    pending_reads.retain(|(ep, _)| !expired.contains(ep));
+                    meter_due.retain(|(ep, _, _), _| !expired.contains(ep));
+                    // A read queued for a previous occupant must not follow a reassignment.
+                    startup = startup.filter(|(ep, _)| !expired.contains(ep)).collect::<Vec<_>>().into_iter().peekable();
+                }
                 for (ep, cl, attr) in std::mem::take(&mut *pending_meters.borrow_mut()) {
                     transitions
                         .entry((ep, refresh::Function::Meter(cl,attr)))
@@ -341,6 +582,13 @@ async fn main() -> Result<()> {
                         }
                         use matter_frontend::Operation;
                         let mut mutation = controls::Mutation::new(q.permit.clone());
+                        if let Some(&ieee) = endpoint_peers.get(&q.endpoint) {
+                            mutation.bind(controls::MembershipWindow {ieee, submitted:q.submitted, changes:directory.subscribe_invalidations()});
+                        }
+                        if !mutation.current() {
+                            let _ = q.reply.send(Err(matter_frontend::CommandError::Busy));
+                            continue;
+                        }
                         if let Operation::Color(command) = q.operation
                             && !command.is_configuration()
                         {
@@ -585,6 +833,12 @@ async fn main() -> Result<()> {
                             }
                             _ => Err(anyhow::anyhow!("unbound Matter control")),
                         };
+                        retire();
+                        if !mutation.current() {
+                            // All state for the previous membership, including uncertain writes, has been retired.
+                            let _ = q.reply.send(Err(matter_frontend::CommandError::Busy));
+                            continue;
+                        }
                         // Tuya confirmation already uses its read-all query. Do not follow
                         // failure with a standard-cluster read or another mutation.
                         if !routes.tuya.0.contains_key(&q.endpoint) {
@@ -616,7 +870,6 @@ async fn main() -> Result<()> {
                                 }
                             }
                         }
-                        retire();
                         if mutation.state() == controls::MutationState::MayHaveApplied
                             && let Some(since) = mutation.admitted_at()
                         {
@@ -678,7 +931,10 @@ async fn main() -> Result<()> {
                     device_reports::Activity::Wake(
                         Some(work @ (refresh::Work::Refresh(key) | refresh::Work::Reconcile(key))),
                     ) => {
-                        let until = Instant::now() + Duration::from_secs(2);
+                        retire();
+                        if retired_refresh.borrow().contains(&key.0) { continue; }
+                        let started = Instant::now();
+                        let until = started + Duration::from_secs(2);
                         if let Ok(updates) = refresh::read(
                             key,
                             &routes,
@@ -691,6 +947,9 @@ async fn main() -> Result<()> {
                         .await
                         {
                             retire();
+                            if endpoint_peers.get(&key.0).and_then(|id| retired.borrow().get(id).copied()).is_some_and(|at| at >= started) {
+                                continue;
+                            }
                             let received = Instant::now();
                             if (matches!(work, refresh::Work::Reconcile(_))
                                 || key.1 == refresh::Function::Lighting)
@@ -712,6 +971,13 @@ async fn main() -> Result<()> {
                 }
             }
         };
+        let motion_expiry = async {
+            loop {
+                routes.motion.wait_due().await;
+                retire();
+                tx.send_if_modified(|s| routes.motion.expire(s, Instant::now()));
+            }
+        };
         let fabric_dir = dir.join("fabrics");
         let server = matter_frontend::serve_with_features(
             Instance {
@@ -720,6 +986,7 @@ async fn main() -> Result<()> {
                 discriminator: config.discriminator,
                 matter_port: config.matter_port,
                 freshness: Duration::from_secs(config.freshness_seconds.into()),
+                bridge_name: config.bridge_name.as_deref().unwrap_or("Zigbee Matter Bridge"),
             },
             &fabric_dir,
             &routes.kinds,
@@ -728,14 +995,35 @@ async fn main() -> Result<()> {
             gesture_rx,
             request_tx,
         );
+        let checkpoint = async {
+            let mut saved = tx.borrow().revision();
+            loop {
+                tokio::time::sleep(cache::CHECKPOINT).await;
+                let snapshot = tx.borrow().clone();
+                if snapshot.revision() == saved {
+                    continue;
+                }
+                match cache::Clock::current().and_then(|c| cache::save(&dir, &snapshot, &endpoint_peers, c)) {
+                    Ok(()) => saved = snapshot.revision(),
+                    Err(e) => eprintln!("State cache checkpoint failed: {e:#}"),
+                }
+            }
+        };
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        tokio::select! {
+        let result = tokio::select! {
+            ()=motion_expiry=>unreachable!(),
+            ()=checkpoint=>unreachable!(),
             result=receive=>result,
             result=server=>result,
             result=controller.finished()=>result,
             _=term.recv()=>Ok(()),
             result=tokio::signal::ctrl_c()=>Ok(result?),
+        };
+        let snapshot = tx.borrow().clone();
+        if let Err(e) = cache::Clock::current().and_then(|c| cache::save(&dir, &snapshot, &endpoint_peers, c)) {
+            eprintln!("Saving {} on stop failed: {e:#}", cache::FILE);
         }
+        result
     }
     .await;
     let stopped = controller.shutdown().await;

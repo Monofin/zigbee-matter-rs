@@ -23,23 +23,50 @@ use std::{collections::BTreeMap, rc::Rc};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ElectricalQuantity {
+    Voltage,
+    ActiveCurrent,
     ActivePower,
     ReactivePower,
     ApparentPower,
     RmsVoltage,
     RmsCurrent,
     Frequency,
+    /// Signed hundredths of a percent, -10000 through 10000.
+    PowerFactor,
 }
 impl ElectricalQuantity {
     pub fn attribute(self) -> u32 {
         match self {
+            Self::Voltage => 4,
+            Self::ActiveCurrent => 5,
             Self::ActivePower => 8,
             Self::ReactivePower => 9,
             Self::ApparentPower => 10,
             Self::RmsVoltage => 11,
             Self::RmsCurrent => 12,
             Self::Frequency => 14,
+            Self::PowerFactor => 17,
         }
+    }
+}
+/// The physical supply being measured. AC remains the default for existing
+/// manifests; DC must be explicit and cannot acquire AC-only quantities.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerMode {
+    #[default]
+    Ac,
+    Dc,
+}
+impl PowerMode {
+    pub fn permits(self, quantity: ElectricalQuantity) -> bool {
+        self == Self::Ac
+            || matches!(
+                quantity,
+                ElectricalQuantity::Voltage
+                    | ElectricalQuantity::ActiveCurrent
+                    | ElectricalQuantity::ActivePower
+            )
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -47,6 +74,8 @@ impl ElectricalQuantity {
 pub struct ElectricalMeasurement {
     pub quantity: ElectricalQuantity,
     pub accuracy: Accuracy,
+    #[serde(default)]
+    pub power_mode: PowerMode,
 }
 pub type Calibrations = BTreeMap<u16, BTreeMap<(u32, u32), Accuracy>>;
 
@@ -55,7 +84,8 @@ pub type Calibrations = BTreeMap<u16, BTreeMap<(u32, u32), Accuracy>>;
 pub struct Accuracy {
     pub minimum: i64,
     pub maximum: i64,
-    /// Absolute maximum error in the same units (mW, mVAR, mVA, mWh, mV, mA or mHz) over the whole range.
+    /// Absolute maximum error in the same units (mW, mVAR, mVA, mWh, mV,
+    /// mA, mHz or hundredths of a percent) over the whole range.
     pub fixed_max: u64,
 }
 impl Accuracy {
@@ -97,6 +127,7 @@ pub(crate) struct Electrical<'a> {
     pub meters: &'a Calibrations,
     pub kinds: &'a BTreeMap<u16, Kind>,
     pub voltages: &'a BTreeMap<u16, Accuracy>,
+    pub power_modes: &'a BTreeMap<u16, PowerMode>,
 }
 impl Electrical<'_> {
     fn power_calibrations(
@@ -113,13 +144,15 @@ impl Electrical<'_> {
             (MeasurementTypeEnum::ActivePower, watts),
             (
                 MeasurementTypeEnum::Voltage,
-                self.voltages.get(&endpoint).copied(),
+                lookup(4).or_else(|| self.voltages.get(&endpoint).copied()),
             ),
+            (MeasurementTypeEnum::ActiveCurrent, lookup(5)),
             (MeasurementTypeEnum::ReactivePower, lookup(9)),
             (MeasurementTypeEnum::ApparentPower, lookup(10)),
             (MeasurementTypeEnum::RMSVoltage, lookup(11)),
             (MeasurementTypeEnum::RMSCurrent, lookup(12)),
             (MeasurementTypeEnum::Frequency, lookup(14)),
+            (MeasurementTypeEnum::PowerFactor, lookup(17)),
         ]
         .into_iter()
         .filter_map(|(ty, accuracy)| Some((ty, accuracy?)))
@@ -167,13 +200,26 @@ impl power::ClusterHandler for Electrical<'_> {
     fn dataver_changed(&self) {
         self.view.measurement_version.changed();
     }
-    fn power_mode(&self, _: impl ReadContext) -> Result<power::PowerModeEnum, Error> {
-        Ok(power::PowerModeEnum::AC)
+    fn power_mode(&self, ctx: impl ReadContext) -> Result<power::PowerModeEnum, Error> {
+        Ok(
+            match self
+                .power_modes
+                .get(&ctx.attr().endpoint_id)
+                .copied()
+                .unwrap_or_default()
+            {
+                PowerMode::Ac => power::PowerModeEnum::AC,
+                PowerMode::Dc => power::PowerModeEnum::DC,
+            },
+        )
     }
     fn number_of_measurement_types(&self, ctx: impl ReadContext) -> Result<u8, Error> {
         Ok(self.power_calibrations(ctx.attr().endpoint_id).count() as u8)
     }
     fn voltage(&self, ctx: impl ReadContext) -> Result<Nullable<i64>, Error> {
+        self.view.read(ctx)
+    }
+    fn active_current(&self, ctx: impl ReadContext) -> Result<Nullable<i64>, Error> {
         self.view.read(ctx)
     }
     fn active_power(&self, ctx: impl ReadContext) -> Result<Nullable<i64>, Error> {
@@ -186,6 +232,9 @@ impl power::ClusterHandler for Electrical<'_> {
         self.view.read(ctx)
     }
     fn frequency(&self, ctx: impl ReadContext) -> Result<Nullable<i64>, Error> {
+        self.view.read(ctx)
+    }
+    fn power_factor(&self, ctx: impl ReadContext) -> Result<Nullable<i64>, Error> {
         self.view.read(ctx)
     }
     fn reactive_power(&self, ctx: impl ReadContext) -> Result<Nullable<i64>, Error> {
@@ -355,10 +404,17 @@ pub(crate) fn with_attributes<'a>(
     cluster: u32,
     attrs: &'a [Attribute],
     quantities: &BTreeMap<(u32, u32), Accuracy>,
+    power_mode: PowerMode,
 ) -> Cluster<'a> {
     let mut meta = metadata(cluster).expect("electrical cluster");
     meta.attributes = attrs;
     meta.with_attrs = |_, _, _| true;
+    if cluster == 0x90 {
+        meta.feature_map = match power_mode {
+            PowerMode::Ac => power::Feature::ALTERNATING_CURRENT.bits(),
+            PowerMode::Dc => power::Feature::DIRECT_CURRENT.bits(),
+        };
+    }
     if cluster == 0x91 {
         meta.feature_map = energy::Feature::CUMULATIVE_ENERGY.bits()
             | if quantities.contains_key(&(0x91, 1)) {
@@ -387,6 +443,33 @@ pub(crate) fn metadata(id: u32) -> Option<Cluster<'static>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dc_metadata_advertises_only_its_measured_quantities() {
+        let a = Accuracy {
+            minimum: -1_000_000,
+            maximum: 1_000_000,
+            fixed_max: 1,
+        };
+        let quantities = [(4, a), (5, a), (8, a)]
+            .map(|(attr, a)| ((0x90, attr), a))
+            .into_iter()
+            .collect();
+        let attrs = attributes(0x90, &quantities, false);
+        let meta = with_attributes(0x90, &attrs, &quantities, PowerMode::Dc);
+        assert_eq!(meta.feature_map, power::Feature::DIRECT_CURRENT.bits());
+        assert_eq!(
+            meta.attributes
+                .iter()
+                .filter(|a| a.id < 0xfff8)
+                .map(|a| a.id)
+                .collect::<Vec<_>>(),
+            [0, 1, 2, 4, 5, 8]
+        );
+        assert!(PowerMode::Dc.permits(ElectricalQuantity::ActiveCurrent));
+        assert!(!PowerMode::Dc.permits(ElectricalQuantity::RmsCurrent));
+        assert_eq!(PowerMode::default(), PowerMode::Ac);
+    }
 
     #[test]
     fn voltage_does_not_advertise_unmeasured_current_or_rms_quantities() {

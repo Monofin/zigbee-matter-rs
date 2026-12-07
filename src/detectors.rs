@@ -4,7 +4,7 @@ use ember_coordinator::interview_log::{AttributeResult, InterviewReport, Observa
 use matter_frontend::{Kind, Technology};
 use zigbee_devices::{Endpoint, ias};
 
-pub fn classify(report: &InterviewReport, ep: &Endpoint<'_>, cluster: u16) -> Result<Option<Kind>> {
+pub fn type_code(report: &InterviewReport, ep: &Endpoint<'_>, cluster: u16) -> Result<Option<u16>> {
     if !(1..=240).contains(&ep.id)
         || !matches!(ep.profile, 0x0104 | 0xc05e)
         || !ep.servers.contains(&cluster)
@@ -36,6 +36,11 @@ pub fn classify(report: &InterviewReport, ep: &Endpoint<'_>, cluster: u16) -> Re
             "conflicting detector types in one interview"
         );
     }
+    Ok(proof)
+}
+
+pub fn classify(report: &InterviewReport, ep: &Endpoint<'_>, cluster: u16) -> Result<Option<Kind>> {
+    let proof = type_code(report, ep, cluster)?;
     Ok(match cluster {
         ias::CLUSTER => match proof.and_then(ias::Kind::from_type) {
             Some(ias::Kind::Contact) => Some(Kind::Contact),

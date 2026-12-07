@@ -48,7 +48,7 @@ impl Readiness {
                 .iter()
                 .copied()
                 .filter(|(_, cluster, attribute)| {
-                    *cluster == 0x90 && matches!(*attribute, 4..=14)
+                    *cluster == 0x90 && matches!(*attribute, 4..=14 | 17)
                         || color_coordinate(*cluster, *attribute)
                 })
                 .map(|path| (path, Slot::default()))

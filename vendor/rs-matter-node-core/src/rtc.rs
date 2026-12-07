@@ -177,7 +177,11 @@ impl Rtc {
     pub fn load_persist<S: KvBlobStoreAccess>(&mut self, kv: S) -> Result<(), Error> {
         self.reset();
 
-        let mut persist = Persist::new(kv);
+        let mut persist = if cfg!(feature = "strict-fabric-storage") {
+            Persist::strict(kv)
+        } else {
+            Persist::new(kv)
+        };
 
         // Load the persisted Last-Known-Good UTC Time, if any.
         // Floor at `FIRMWARE_BUILD_MATTER_US` per Matter Core spec -
