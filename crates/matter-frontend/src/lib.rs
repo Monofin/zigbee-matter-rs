@@ -881,7 +881,10 @@ mod endpoint_check_tests {
         let kinds = BTreeMap::from([(4, Kind::DimmableLight)]);
         let mut features = EndpointFeatures::default();
         let error = check_endpoints(&kinds, &features).unwrap_err().to_string();
-        assert!(error.contains("endpoint 4 requires physical Lighting services"), "{error}");
+        assert!(
+            error.contains("endpoint 4 requires physical Lighting services"),
+            "{error}"
+        );
         features.lighting.insert(4);
         let error = check_endpoints(&kinds, &features).unwrap_err().to_string();
         assert!(error.contains("\"identify\" presentation"), "{error}");
