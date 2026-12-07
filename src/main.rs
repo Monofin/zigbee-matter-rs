@@ -9,6 +9,7 @@ mod controls;
 mod covers;
 mod detectors;
 mod dimming;
+mod emulation;
 mod fan;
 mod identification;
 mod identity;
@@ -106,6 +107,7 @@ fn validate(dir: &std::path::Path, bytes: &[u8], interview_only: bool) -> Result
         (Some(ieee), Some(endpoint)) => sources.push(Source {
             motion_hold_seconds: None,
             button: None,
+            emulate_lighting: false,
             phase: crate::meter::Phase::A,
             tuya: None,
             ieee,
@@ -485,6 +487,108 @@ async fn main() -> Result<()> {
         let state_writer = cache::Writer::spawn(cache_places, endpoint_peers.clone())?;
         let flush_every = Duration::from_secs(u64::from(config.state_flush_minutes) * 60);
         let mut directory = device_reports::Directory::for_peers(peer_endpoints.keys().copied());
+        let announcements = directory.announcements();
+        let emulation = std::cell::RefCell::new(emulation::Emulation::load(
+            &dir,
+            routes.emulated.iter().map(|(&ep, &parts)| {
+                (ep, routes.lighting[&ep], parts, routes.kinds[&ep].dimmable())
+            }),
+        )?);
+        if !routes.emulated.is_empty() {
+            eprintln!("Bridge-emulated Lighting: {:?}", routes.emulated);
+            if !routes.emulated_effects.is_empty() {
+                eprintln!("Bridge-emulated Identify effects: {:?}", routes.emulated_effects);
+            }
+        }
+        // Power-on settings wait for a lamp to settle after it announces itself.
+        let power_ups = std::cell::RefCell::new(
+            std::collections::BTreeMap::<u16, (emulation::PowerUp, Instant)>::new(),
+        );
+        let owed = std::cell::RefCell::new(
+            std::collections::BTreeMap::<u16, Vec<emulation::Action>>::new(),
+        );
+        let republished =
+            std::cell::RefCell::new(std::collections::BTreeMap::<u16, Instant>::new());
+        // Bring emulation up to date with what the projection holds. Called
+        // before a report is applied, so an announcement sees the state from
+        // before the lamp's power cycle, and after every change.
+        let emulated_sync = || {
+            if routes.emulated.is_empty() {
+                return;
+            }
+            let now = Instant::now();
+            let announced: Vec<_> = std::mem::take(&mut *announcements.lock().unwrap());
+            let mut em = emulation.borrow_mut();
+            for (ieee, at) in announced {
+                for ep in peer_endpoints.get(&ieee).into_iter().flatten() {
+                    if let Some(light) = em.lights.get_mut(ep) {
+                        let up = light.power_up(now);
+                        eprintln!("Emulated Lighting: endpoint {ep} announced; power-on target {up:?}");
+                        power_ups.borrow_mut().insert(*ep, (up, at + emulation::POWER_UP_SETTLE));
+                        republished.borrow_mut().remove(ep);
+                    }
+                }
+            }
+            let mut stale = Vec::new();
+            {
+                let samples = tx.borrow();
+                for (&ep, light) in em.lights.iter_mut() {
+                    if let Some(level) = samples.get(&(ep, 8, 0)).and_then(|s| s.value)
+                        && let Ok(level) = u8::try_from(level)
+                    {
+                        light.observe_level(level);
+                    }
+                    if let Some(sample) = samples.get(&(ep, 6, 0))
+                        && let Some(value @ (0 | 1)) = sample.value
+                        && light.seen().is_none_or(|at| at < sample.received)
+                    {
+                        if let Some(action) = light.observe_on_off(value == 1, sample.received) {
+                            eprintln!("Emulated Lighting: endpoint {ep} OnTime ran out while the bridge was stopped; sending Off");
+                            owed.borrow_mut().entry(ep).or_default().push(action);
+                        }
+                        stale.push(ep);
+                    } else if light.parts.timers && samples.get(&(ep, 6, 0x4000)).is_none() {
+                        // A membership change dropped the published values.
+                        stale.push(ep);
+                    }
+                }
+            }
+            if !stale.is_empty() {
+                tx.send_modify(|s| {
+                    let mut latest = latest.borrow_mut();
+                    for ep in &stale {
+                        for observation in em.lights[ep].observations(now) {
+                            latest.merge(s, *ep, observation);
+                        }
+                    }
+                });
+                let mut republished = republished.borrow_mut();
+                for ep in stale {
+                    republished.insert(ep, now);
+                }
+            }
+            if let Err(e) = em.save_if_dirty() {
+                eprintln!("Cannot save emulated Lighting state: {e:#}");
+            }
+        };
+        let emulation_due = |ep: u16, now: Instant| -> Instant {
+            let em = emulation.borrow();
+            let light = &em.lights[&ep];
+            let mut at = republished
+                .borrow()
+                .get(&ep)
+                .map_or(now, |&at| at + emulation::REPUBLISH);
+            if let Some(due) = light.due() {
+                at = at.min(due);
+            }
+            if let Some(&(_, due)) = power_ups.borrow().get(&ep) {
+                at = at.min(due);
+            }
+            if owed.borrow().contains_key(&ep) {
+                at = now;
+            }
+            at
+        };
         let mut lifecycle_wake = directory.subscribe_invalidations();
         let lifecycle = std::cell::RefCell::new(directory.subscribe_invalidations());
         let retired = std::cell::RefCell::new(std::collections::BTreeMap::<u64, Instant>::new());
@@ -509,6 +613,7 @@ async fn main() -> Result<()> {
         };
         let mut handle = |report: &device_reports::Report| -> Result<()> {
             retire();
+            emulated_sync();
             if retired.borrow().get(&report.ieee).is_some_and(|&at| report.received < at) { return Ok(()); }
             if !routes.accepts(report) {
                 return Ok(());
@@ -572,6 +677,7 @@ async fn main() -> Result<()> {
                     }
                 });
             }
+            emulated_sync();
             Ok(())
         };
         let receive = async {
@@ -589,6 +695,13 @@ async fn main() -> Result<()> {
                     meter_due.retain(|(ep, _, _), _| !expired.contains(ep));
                     // A read queued for a previous occupant must not follow a reassignment.
                     startup = startup.filter(|(ep, _)| !expired.contains(ep)).collect::<Vec<_>>().into_iter().peekable();
+                }
+                emulated_sync();
+                let now = Instant::now();
+                for &ep in routes.emulated.keys() {
+                    if !retired_refresh.borrow().contains(&ep) {
+                        transitions.insert((ep, refresh::Function::Emulation), emulation_due(ep, now));
+                    }
                 }
                 for (ep, cl, attr) in std::mem::take(&mut *pending_meters.borrow_mut()) {
                     transitions
@@ -673,6 +786,69 @@ async fn main() -> Result<()> {
                                         .await
                                     }
                                     None => Err(anyhow::anyhow!("unbound configuration")),
+                                }
+                            }
+                            Operation::ReadStartup { level } if routes.emulated.get(&q.endpoint).is_some_and(|p| if level { p.startup_level } else { p.startup }) => {
+                                let em = emulation.borrow();
+                                let light = &em.lights[&q.endpoint];
+                                let value = if level { light.startup_level() } else { light.startup_on_off() };
+                                Ok(vec![Observation::known(if level { 8 } else { 6 }, if level { 0x4000 } else { 0x4003 }, value.expect("emulated part"), Instant::now())])
+                            }
+                            Operation::Lighting(command) if routes.emulated.get(&q.endpoint).is_some_and(|p| match command {
+                                matter_frontend::LightingCommand::Startup(_) => p.startup,
+                                _ => p.timers,
+                            }) => {
+                                let now = Instant::now();
+                                let plan = {
+                                    let samples = tx.borrow();
+                                    let ep = q.endpoint;
+                                    emulation.borrow_mut().lights.get_mut(&ep).expect("emulated").begin(command, now, |cl, attr| samples.get(&(ep, cl, attr)).and_then(|s| s.value))
+                                };
+                                match plan {
+                                    Err(e) => Err(e),
+                                    Ok(plan) => {
+                                        let mut confirmed = Vec::new();
+                                        let mut failure = None;
+                                        for action in plan.actions {
+                                            match emulation::execute(action, q.endpoint, &routes, &mut radio, &mut directory, &mut sequence, q.deadline, &mut handle, &mut mutation).await {
+                                                Ok(updates) => {
+                                                    tx.send_modify(|s| { let mut latest = latest.borrow_mut(); for &o in &updates { latest.merge(s, q.endpoint, o); } });
+                                                    confirmed.extend(updates);
+                                                }
+                                                Err(e) => { failure = Some(e); break; }
+                                            }
+                                        }
+                                        emulated_sync();
+                                        emulation.borrow_mut().lights.get_mut(&q.endpoint).expect("emulated").finish(Instant::now(), failure.is_none());
+                                        // Publish the settled timers, then save.
+                                        republished.borrow_mut().remove(&q.endpoint);
+                                        let now = Instant::now();
+                                        let em = emulation.borrow();
+                                        let light = &em.lights[&q.endpoint];
+                                        confirmed.extend(light.observations(now));
+                                        if let matter_frontend::LightingCommand::Startup(_) = command {
+                                            confirmed.push(Observation::known(6, 0x4003, light.startup_on_off().expect("emulated part"), now));
+                                        }
+                                        drop(em);
+                                        if let Err(e) = emulation.borrow_mut().save_if_dirty() {
+                                            eprintln!("Cannot save emulated Lighting state: {e:#}");
+                                        }
+                                        match failure { Some(e) => Err(e), None => Ok(confirmed) }
+                                    }
+                                }
+                            }
+                            Operation::Level(matter_frontend::LevelCommand::Startup(value)) if routes.emulated.get(&q.endpoint).is_some_and(|p| p.startup_level) => {
+                                let mut em = emulation.borrow_mut();
+                                let light = em.lights.get_mut(&q.endpoint).expect("emulated");
+                                light.set_startup_level(value).map(|()| vec![Observation::known(8, 0x4000, light.startup_level().expect("emulated part"), Instant::now())])
+                                    .and_then(|v| em.save_if_dirty().map(|()| v))
+                            }
+                            Operation::IdentifyEffect(effect) if routes.emulated_effects.contains(&q.endpoint) => {
+                                match (emulation::identify_seconds(effect), routes.identify_peers.get(&q.endpoint)) {
+                                    (_, None) => Err(anyhow::anyhow!("unbound Identify")),
+                                    (None, Some(_)) if matches!(effect, 0xfe) => Ok(Vec::new()),
+                                    (None, Some(_)) => Err(anyhow::anyhow!("reserved Identify effect")),
+                                    (Some(seconds), Some(&peer)) => identification::execute(&mut radio, &mut directory, peer, seconds, &mut sequence, q.deadline, &mut handle, &mut mutation).await,
                                 }
                             }
                             Operation::ReadStartup { level } => match routes
@@ -969,6 +1145,62 @@ async fn main() -> Result<()> {
                         let _ = q.reply.send(receipt);
                     }
                     device_reports::Activity::Wake(Some(refresh::Work::Request(None))) => return Ok(()),
+                    device_reports::Activity::Wake(Some(
+                        refresh::Work::Refresh(key) | refresh::Work::Reconcile(key),
+                    )) if key.1 == refresh::Function::Emulation => {
+                        retire();
+                        let ep = key.0;
+                        if retired_refresh.borrow().contains(&ep) || !emulation.borrow().contains(ep) { continue; }
+                        let now = Instant::now();
+                        let until = now + Duration::from_secs(4);
+                        let ieee = endpoint_peers[&ep];
+                        let mut actions = owed.borrow_mut().remove(&ep).unwrap_or_default();
+                        if let Some(action) = emulation.borrow_mut().lights.get_mut(&ep).and_then(|l| l.tick(now)) {
+                            eprintln!("Emulated Lighting: endpoint {ep} OnTime ran out; sending Off");
+                            actions.push(action);
+                        }
+                        let up = {
+                            let mut ups = power_ups.borrow_mut();
+                            if ups.get(&ep).is_some_and(|&(_, due)| due <= now) { ups.remove(&ep).map(|(up, _)| up) } else { None }
+                        };
+                        if let Some(up) = up.filter(|up| up.on.is_some() || up.level.is_some()) {
+                            // Read what the lamp chose by itself before correcting it.
+                            let peer = routes.power[&ep];
+                            let mut seen = Vec::new();
+                            if let Ok(on) = controls::read(&mut radio, &mut directory, peer, &mut sequence, until, &mut handle).await {
+                                seen.push(Observation::known(6, 0, i32::from(on.value), on.received));
+                            }
+                            if up.level.is_some() && let Ok(values) = dimming::refresh(&mut radio, &mut directory, peer, false, &mut sequence, until, &mut handle).await {
+                                seen.extend(values);
+                            }
+                            let now_on = seen.iter().find(|o| (o.cluster, o.attr) == (6, 0)).and_then(|o| o.value).map(|v| v == 1);
+                            let now_level = seen.iter().find(|o| (o.cluster, o.attr) == (8, 0)).and_then(|o| o.value).and_then(|v| u8::try_from(v).ok());
+                            tx.send_modify(|s| { let mut latest = latest.borrow_mut(); for &o in &seen { latest.merge(s, ep, o); } });
+                            if now_on.is_none() {
+                                eprintln!("Emulated Lighting: endpoint {ep} did not answer after power-up; power-on settings not applied");
+                            } else {
+                                let more = up.actions(now_on, now_level);
+                                eprintln!("Emulated Lighting: endpoint {ep} powered up {now_on:?}/{now_level:?}; applying {more:?}");
+                                actions.extend(more);
+                            }
+                        }
+                        for action in actions {
+                            let mut mutation = controls::Mutation::new(None);
+                            mutation.bind(controls::MembershipWindow { ieee, submitted: Instant::now(), changes: directory.subscribe_invalidations() });
+                            match emulation::execute(action, ep, &routes, &mut radio, &mut directory, &mut sequence, Instant::now() + Duration::from_secs(4), &mut handle, &mut mutation).await {
+                                Ok(updates) => tx.send_modify(|s| { let mut latest = latest.borrow_mut(); for o in updates { latest.merge(s, ep, o); } }),
+                                Err(e) => {
+                                    eprintln!("Emulated Lighting: endpoint {ep} {action:?} failed: {e:#}");
+                                    if mutation.state() == controls::MutationState::MayHaveApplied {
+                                        pending_reads.insert((ep, refresh::Function::Power));
+                                    }
+                                }
+                            }
+                        }
+                        retire();
+                        republished.borrow_mut().remove(&ep);
+                        emulated_sync();
+                    }
                     device_reports::Activity::Wake(
                         Some(work @ (refresh::Work::Refresh(key) | refresh::Work::Reconcile(key))),
                     ) => {

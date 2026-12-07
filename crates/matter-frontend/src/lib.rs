@@ -445,7 +445,8 @@ pub fn check_endpoints(kinds: &BTreeMap<u16, Kind>, features: &EndpointFeatures)
                 features.lighting.contains(id),
                 "dimmable Matter endpoint {id} requires physical Lighting services: its interview \
                  lacks typed OnOff values, writable access or received commands. A record copied \
-                 from another bridge needs a radio interview: run --adopt with that record and it is re-interviewed"
+                 from another bridge needs a radio interview: run --adopt with that record and it is re-interviewed. \
+                 A lamp that lacks these services needs \"emulate_lighting\": true on its source"
             );
             ensure!(
                 features.identification.contains_key(id),
@@ -453,7 +454,8 @@ pub fn check_endpoints(kinds: &BTreeMap<u16, Kind>, features: &EndpointFeatures)
             );
             ensure!(
                 features.identification_effects.contains(id),
-                "dimmable Matter endpoint {id} requires interviewed Identify TriggerEffect evidence"
+                "dimmable Matter endpoint {id} requires interviewed Identify TriggerEffect evidence, \
+                 or \"emulate_lighting\": true on its source"
             );
         }
         if let Kind::DeviceConfiguration(mask) = kind {
