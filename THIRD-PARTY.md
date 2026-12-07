@@ -18,7 +18,9 @@ The offline catalogue checker indexes a subset of standard Matter cluster, attri
 
 ## Adapted rs-matter Groups and Scenes Management handlers
 
-`crates/matter-frontend/src/groups_core.rs` and `scenes_core.rs` derive from
+The shared Matter crate's `crates/matter-bridge/src/groups_core.rs` and
+`scenes_core.rs` ([`Monofin/matter-bridge-rs`](https://github.com/Monofin/matter-bridge-rs),
+at the revision locked in Cargo.lock, built into this binary) derive from
 Project CHIP Authors' Apache-2.0 implementation in
 [`project-chip/rs-matter`](https://github.com/project-chip/rs-matter/tree/caeeff5835ed31af12b36da3146ac55c751535c8/rs-matter-dm/src/clusters)
 at revision `caeeff5835ed31af12b36da3146ac55c751535c8`. Their original copyright
@@ -29,12 +31,12 @@ These adapted files remain Apache-2.0; they are not relicensed under MIT.
 
 ## Adapted rs-matter node-core capacity
 
-`vendor/rs-matter-node-core` is the Apache-2.0 package from the same pinned
+matter-bridge-rs `vendor/rs-matter-node-core`, patched in by Cargo.toml, is the Apache-2.0 package from the same pinned
 `caeeff5835ed31af12b36da3146ac55c751535c8` rs-matter revision. Its original
 copyright headers and licence are retained. The standalone manifest expands
 upstream workspace metadata; a local opt-in feature allows 128 endpoints per
 group, with full-capacity persistence tests. Other rs-matter packages remain
-pinned upstream dependencies. See `vendor/rs-matter-node-core/UPSTREAM.md`.
+pinned upstream dependencies. See `vendor/rs-matter-node-core/UPSTREAM.md` in that repository.
 This adaptation remains Apache-2.0.
 
 `qualification/group_multicast_fixtures.py` uses the public group identifiers and

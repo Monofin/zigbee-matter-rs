@@ -705,7 +705,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1152,18 +1152,30 @@ dependencies = [
 ]
 
 [[package]]
-name = "matter-frontend"
+name = "matter-bridge"
 version = "0.1.0"
+source = "git+https://github.com/Monofin/matter-bridge-rs?rev=00505b1bd58c287322c2a9f772230c1e1e83146f#00505b1bd58c287322c2a9f772230c1e1e83146f"
 dependencies = [
  "anyhow",
+ "embassy-futures",
  "embassy-time",
  "embassy-time-queue-utils",
- "libc",
  "rand",
  "rs-matter",
  "rs-matter-node-core",
  "serde",
- "static_cell",
+ "tokio",
+]
+
+[[package]]
+name = "matter-bridge-host"
+version = "0.1.0"
+source = "git+https://github.com/Monofin/matter-bridge-rs?rev=00505b1bd58c287322c2a9f772230c1e1e83146f#00505b1bd58c287322c2a9f772230c1e1e83146f"
+dependencies = [
+ "anyhow",
+ "libc",
+ "matter-bridge",
+ "rs-matter",
  "tokio",
 ]
 
@@ -1954,6 +1966,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-node-core"
 version = "0.5.0"
+source = "git+https://github.com/Monofin/matter-bridge-rs?rev=00505b1bd58c287322c2a9f772230c1e1e83146f#00505b1bd58c287322c2a9f772230c1e1e83146f"
 dependencies = [
  "bitflags 2.13.2",
  "cfg-if",
@@ -2149,7 +2162,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2316,15 +2329,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
-name = "static_cell"
-version = "2.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0530892bb4fa575ee0da4b86f86c667132a94b74bb72160f58ee5a4afec74c23"
-dependencies = [
- "portable-atomic",
-]
-
-[[package]]
 name = "strum"
 version = "0.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2415,7 +2419,7 @@ dependencies = [
  "getrandom",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3003,7 +3007,9 @@ dependencies = [
  "ember-coordinator",
  "env_logger",
  "libc",
- "matter-frontend",
+ "matter-bridge-host",
+ "rs-matter",
+ "rs-matter-node-core",
  "serde",
  "serde_json",
  "tempfile",

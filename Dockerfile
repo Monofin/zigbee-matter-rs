@@ -3,7 +3,6 @@ FROM rust:1.96.0-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
-COPY vendor vendor
 COPY src src
 COPY LICENSE-MIT LICENSE-APACHE THIRD-PARTY.md ./
 COPY notices notices
