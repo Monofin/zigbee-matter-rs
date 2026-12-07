@@ -484,8 +484,9 @@ async fn main() -> Result<()> {
         // A battery peer sleeps and reports only on change: its silence is not
         // an outage. Only a membership event makes its endpoints unreachable.
         let sleepy: std::collections::BTreeSet<u16> = routes.features.batteries.keys()
-            .filter_map(|ep| endpoint_peers.get(ep))
-            .filter_map(|ieee| peer_endpoints.get(ieee))
+            .filter_map(|ep| endpoint_peers.get(ep).copied())
+            .chain(sources::battery_peers(&sources, &dir))
+            .filter_map(|ieee| peer_endpoints.get(&ieee))
             .flatten().copied().collect();
         if !sleepy.is_empty() {
             eprintln!("{} endpoints on battery peers stay reachable until the peer leaves", sleepy.len());
