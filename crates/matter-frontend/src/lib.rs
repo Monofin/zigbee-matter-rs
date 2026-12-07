@@ -369,27 +369,10 @@ pub async fn serve_with_features(
     .await
 }
 
-async fn serve_matter(
-    settings: Instance<'_>,
-    fabric_dir: &Path,
-    kinds: &BTreeMap<u16, Kind>,
-    features: &EndpointFeatures,
-    rx: watch::Receiver<Samples>,
-    gestures: tokio::sync::mpsc::Receiver<(u16, Gesture)>,
-    requests: tokio::sync::mpsc::Sender<Request>,
-) -> Result<()> {
-    static STACK: StaticCell<MatterStack<HEAP, EthNetwork>> = StaticCell::new();
-    let comm = BasicCommData {
-        password: Spake2pVerifierPassword::new_from_ref(Spake2pVerifierPasswordRef::new(
-            &settings.passcode.to_le_bytes(),
-        )),
-        discriminator: settings.discriminator,
-    };
-    ensure!(
-        settings.instance_id.len() == 32
-            && settings.instance_id.bytes().all(|b| b.is_ascii_hexdigit()),
-        "invalid instance ID"
-    );
+/// Check the configured endpoints and their physical evidence before serving.
+/// Offline configuration checks run this too, so a manifest that cannot serve
+/// fails before the radio is handed over.
+pub fn check_endpoints(kinds: &BTreeMap<u16, Kind>, features: &EndpointFeatures) -> Result<()> {
     ensure!(
         !kinds.is_empty() && kinds.keys().all(|ep| (2..=0xfffe).contains(ep)),
         "invalid bridged endpoints"
@@ -408,7 +391,6 @@ async fn serve_matter(
         )),
         "lighting feature requires a bound light or plug-in endpoint"
     );
-    let mut endpoints = model::endpoints(kinds, features);
     ensure!(
         features
             .identification
@@ -458,12 +440,17 @@ async fn serve_matter(
         ) {
             ensure!(
                 features.lighting.contains(id),
-                "dimmable Matter endpoints require physical Lighting services"
+                "dimmable Matter endpoint {id} requires physical Lighting services: its interview \
+                 lacks typed OnOff values, writable access or received commands. A record copied \
+                 from another bridge needs a radio interview: run --adopt with that record and it is re-interviewed"
             );
             ensure!(
-                features.identification.contains_key(id)
-                    && features.identification_effects.contains(id),
-                "dimmable Matter endpoints require Identify and TriggerEffect evidence"
+                features.identification.contains_key(id),
+                "dimmable Matter endpoint {id} requires an \"identify\" presentation, such as \"light_output\""
+            );
+            ensure!(
+                features.identification_effects.contains(id),
+                "dimmable Matter endpoint {id} requires interviewed Identify TriggerEffect evidence"
             );
         }
         if let Kind::DeviceConfiguration(mask) = kind {
@@ -601,6 +588,32 @@ async fn serve_matter(
             ),
         "invalid voltage calibration"
     );
+    Ok(())
+}
+
+async fn serve_matter(
+    settings: Instance<'_>,
+    fabric_dir: &Path,
+    kinds: &BTreeMap<u16, Kind>,
+    features: &EndpointFeatures,
+    rx: watch::Receiver<Samples>,
+    gestures: tokio::sync::mpsc::Receiver<(u16, Gesture)>,
+    requests: tokio::sync::mpsc::Sender<Request>,
+) -> Result<()> {
+    static STACK: StaticCell<MatterStack<HEAP, EthNetwork>> = StaticCell::new();
+    let comm = BasicCommData {
+        password: Spake2pVerifierPassword::new_from_ref(Spake2pVerifierPasswordRef::new(
+            &settings.passcode.to_le_bytes(),
+        )),
+        discriminator: settings.discriminator,
+    };
+    ensure!(
+        settings.instance_id.len() == 32
+            && settings.instance_id.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid instance ID"
+    );
+    check_endpoints(kinds, features)?;
+    let mut endpoints = model::endpoints(kinds, features);
     let climate_attributes: BTreeMap<_, _> = kinds
         .iter()
         .filter_map(|(&id, &kind)| {
@@ -857,4 +870,28 @@ async fn serve_matter(
         result = run => { result?; }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod endpoint_check_tests {
+    use super::*;
+
+    #[test]
+    fn dimmable_endpoints_need_lighting_and_identify_evidence_before_serving() {
+        let kinds = BTreeMap::from([(4, Kind::DimmableLight)]);
+        let mut features = EndpointFeatures::default();
+        let error = check_endpoints(&kinds, &features).unwrap_err().to_string();
+        assert!(
+            error.contains("endpoint 4 requires physical Lighting services"),
+            "{error}"
+        );
+        features.lighting.insert(4);
+        let error = check_endpoints(&kinds, &features).unwrap_err().to_string();
+        assert!(error.contains("\"identify\" presentation"), "{error}");
+        features.identification.insert(4, Presentation::LightOutput);
+        let error = check_endpoints(&kinds, &features).unwrap_err().to_string();
+        assert!(error.contains("TriggerEffect"), "{error}");
+        features.identification_effects.insert(4);
+        check_endpoints(&kinds, &features).unwrap();
+    }
 }

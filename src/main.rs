@@ -197,6 +197,11 @@ fn validate(dir: &std::path::Path, bytes: &[u8], interview_only: bool) -> Result
             && PathBuf::from(&config.port).is_absolute(),
         "invalid radio configuration"
     );
+    if !interview_only {
+        // Serving checks need the physical evidence that only a native radio
+        // interview records. An adoption or interview run is what supplies it.
+        matter_frontend::check_endpoints(&routes.kinds, &routes.features)?;
+    }
     let firmware = ota_admin::load(dir, config.ota_catalogue.as_deref())?;
     Ok(Validated {
         config,

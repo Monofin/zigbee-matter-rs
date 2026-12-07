@@ -29,6 +29,7 @@ import radar_fixtures
 import tuya_sensor_fixtures
 import tuya_startup_fixtures
 import group_multicast_fixtures
+import scale_fixtures
 
 
 def install(state):
@@ -69,6 +70,7 @@ def install(state):
     radar_fixtures.install(state)
     tuya_sensor_fixtures.install(state)
     tuya_startup_fixtures.install(state)
+    scale_fixtures.install(state)
 
 
 if __name__ == "__main__":

@@ -247,7 +247,7 @@ pub async fn next_or<T>(
 
 /// Accept a correlated single-device response, including a router answering
 /// about a sleeping neighbor. The subject is the body, not the APS sender.
-fn confirmed_node(
+pub(crate) fn confirmed_node(
     msg: &crate::received_frame::Incoming<'_>,
     source: Option<u64>,
     ieee: u64,
