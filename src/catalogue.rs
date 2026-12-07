@@ -138,7 +138,11 @@ pub fn describe(database: &Path, light_index: &Path, interview: &Path) -> Result
         {
             functions.push(json!({"source_endpoint":ep.id,"function":"dimmable_light","evidence":"interviewed_standard_light_and_level_server","cluster":8}));
         }
-        if crate::dimming::is_outlet(&ep, device) {
+        // A reviewed product profile wins over the descriptor: IKEA sockets
+        // advertise Level Control but do not dim.
+        let reviewed_outlet = identity
+            .is_some_and(|(maker, model)| outlets.resolve(maker, model, &ep, device).is_some());
+        if !reviewed_outlet && crate::dimming::is_outlet(&ep, device) {
             functions.push(json!({"source_endpoint":ep.id,"function":"dimmable_outlet","evidence":"interviewed_outlet_and_level_control_server"}));
         } else {
             // The same rule the runtime applies to an "outlet" source: a reviewed

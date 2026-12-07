@@ -489,6 +489,12 @@ impl Routes {
                                     "dimmable outlet requires Level Control"
                                 );
                                 ensure!(
+                                    zigbee_devices::outlet::Outlets::builtin()?
+                                        .resolve(maker, model, &ep, device_type)
+                                        .is_none(),
+                                    "this product's reviewed profile is a plain outlet: it advertises Level Control but does not dim"
+                                );
+                                ensure!(
                                     routes
                                         .insert((ieee, s.endpoint, 8), s.matter_endpoint)
                                         .is_none(),
