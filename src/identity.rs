@@ -235,6 +235,7 @@ mod tests {
     fn source(ep: u16, ieee: &str) -> Source {
         Source {
             motion_hold_seconds: None,
+            button: None,
             phase: crate::meter::Phase::A,
             tuya: None,
             ieee: ieee.into(),

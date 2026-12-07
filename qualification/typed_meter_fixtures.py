@@ -178,9 +178,28 @@ async def verify(controllers, node, root, run_phase):
                 while await read_value(ctrl, key, endpoint) != want:
                     await asyncio.sleep(.025)
     async def all_values(values):
-        for phase, endpoint, _ in PHASES:
-            for key, want in expected(values, phase).items():
-                await both(key, want, endpoint)
+        # Read every phase's quantities in one request per controller. One
+        # trigger produces one set of samples, and the fixture's 4 s freshness
+        # can lapse while a slow controller reads them one attribute at a time.
+        wanted = {(endpoint, key): want for phase, endpoint, _ in PHASES
+                  for key, want in expected(values, phase).items()}
+        request = [(endpoint, paths[key][1]) for endpoint, key in wanted]
+        def value(rows, endpoint, key):
+            cluster, attr = paths[key]
+            v = rows[endpoint][cluster][attr]
+            return v if v == NullValue or key[0] == 0x90 else v.energy
+        for ctrl in controllers:
+            got = {}
+            try:
+                async with asyncio.timeout(6):
+                    while True:
+                        rows = await ctrl.ReadAttribute(node, request)
+                        got = {k: value(rows, *k) for k in wanted}
+                        if got == wanted:
+                            break
+                        await asyncio.sleep(.025)
+            except TimeoutError:
+                raise AssertionError(f"typed meter values differ: {[(k, got.get(k), w) for k, w in wanted.items() if got.get(k) != w]}")
     def update(values, **faults):
         save(root, values, **faults)
         trigger(root, values)
@@ -336,7 +355,13 @@ async def verify(controllers, node, root, run_phase):
     allowed = {(POWER, tuple(sorted((sample,) if multiplier is None else (sample, multiplier, divisor)))) for phase, _, _ in PHASES
                for _, _, _, sample, multiplier, divisor in quantities(phase)}
     allowed |= {(ENERGY, tuple(sorted((0x0300, 0x0301, 0x0302, attr)))) for attr in (0, 1)}
-    assert reads and all((r["cluster"], tuple(sorted(r["attrs"]))) in allowed for r in reads), reads
+    # A read may share one transaction between quantities, but only as whole
+    # sample+ratio sets of one cluster, and small enough for one frame.
+    def whole_sets(r):
+        attrs = set(r["attrs"])
+        parts = [set(a) for c, a in allowed if c == r["cluster"] and set(a) <= attrs]
+        return len(r["attrs"]) <= 8 and len(attrs) == len(r["attrs"]) and set().union(*parts) == attrs
+    assert reads and all(whole_sets(r) for r in reads), [r for r in reads if not whole_sets(r)]
     await capture(controllers[0], node, root, run_phase)
     print(f"PASS {run_phase} typed meter: independent A/B/C quantities and import/export; two-fabric values/subscriptions/events; calibration isolation, invalid/missing operands and lost responses; stable phase identities; native HA evidence", flush=True)
 

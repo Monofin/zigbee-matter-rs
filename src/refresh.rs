@@ -163,6 +163,65 @@ pub async fn read(
     }
 }
 
+/// Meter quantities of the same peer and cluster that are due by `by`.
+pub fn meter_companions(
+    key: Key,
+    routes: &Routes,
+    due: &std::collections::BTreeMap<Key, Instant>,
+    by: Instant,
+) -> Vec<Key> {
+    let Function::Meter(cl, attr) = key.1 else {
+        return Vec::new();
+    };
+    let lead = routes.meters[&(key.0, cl, attr)];
+    due.iter()
+        .filter(|&(&other, &at)| other != key && at <= by)
+        .filter_map(|(&other, _)| match other.1 {
+            Function::Meter(cl, attr) => routes
+                .meters
+                .get(&(other.0, cl, attr))
+                .filter(|p| p.peer == lead.peer && p.cluster == lead.cluster)
+                .map(|_| other),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Read several meter quantities of one peer and cluster in shared transactions.
+pub async fn read_meters(
+    keys: &[Key],
+    routes: &Routes,
+    radio: &mut Ezsp<'_>,
+    directory: &mut Directory,
+    seq: &mut u8,
+    until: Instant,
+    other: &mut impl FnMut(&Report) -> anyhow::Result<()>,
+) -> Vec<anyhow::Result<Vec<Observation>>> {
+    let probes: Vec<_> = keys
+        .iter()
+        .map(|&(ep, function)| match function {
+            Function::Meter(cl, attr) => routes.meters[&(ep, cl, attr)],
+            _ => unreachable!("only meter quantities share reads"),
+        })
+        .collect();
+    crate::meter::read_shared(&probes, radio, directory, seq, until, other)
+        .await
+        .into_iter()
+        .zip(&probes)
+        .map(|(result, probe)| {
+            result.map(|value| {
+                let (cluster, attr) = probe.output;
+                vec![Observation {
+                    cluster,
+                    attr,
+                    value: value.value,
+                    received: value.received,
+                }]
+            })
+        })
+        .collect()
+}
+
 pub enum Work {
     Request(Option<matter_frontend::Request>),
     Refresh((u16, Function)),

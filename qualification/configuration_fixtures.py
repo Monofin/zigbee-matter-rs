@@ -61,7 +61,10 @@ async def verify(controllers,node,root,phase):
                 for reply in map(json.loads, replies.read_text().splitlines()):
                     if reply["short"] == short:
                         expected = reply["values"]["14"][1]
-        assert await read(controllers[0],ep,first)==expected, (short, first, expected)
+        # After a restart the state cache may put back the last physically
+        # reported setting from the previous run, with its original age.
+        retained = {expected} | ({fields[first][3]} if phase == 'restore' and expected == NullValue else set())
+        assert await read(controllers[0],ep,first) in retained, (short, first, retained)
         expected_mask=sum(1<<f for f in fields) | ((1<<17)|(1<<18) if fields is COVER else 0)
         await both(ep,0xfffc,expected_mask)
         attrs=await read(controllers[0],ep,0xfffb)

@@ -19,6 +19,35 @@ Run [the example generator](../examples/init_temperature.py) once as shown in th
 
 Use a paired device's stable IEEE identity even when its short address changes. Add another object to `sources` for each additional physical function. Some functions (including dimmable lights and thermostats) require a completed interview, and some meters require calibration. The [device table](../README.md#device-ports) links each family to its requirements. The optional `services` and `service_interviews` fields configure the [Time and Tuya services](PROTOCOL-SERVICES.md).
 
+## State cache and storage wear
+
+The bridge keeps each device's last value and sighting, so after a restart a controller sees the last state instead of unknown. The cache is a head start, not a record. It is written so that small boards with SD cards or eMMC are not worn out, and so that disk I/O never delays a report:
+
+- A background thread at low CPU and I/O priority does all the writing. The report path only hands it a copy of the values.
+- Every 30 seconds while values change, the thread refreshes a copy in `volatile_dir` without syncing it. Point this at RAM-backed storage, for example `/run/zigbee-matter`. That copy survives a bridge restart or upgrade but not a reboot.
+- Only every `state_flush_minutes`, and on an orderly stop, does it write `state-cache.json` in the state directory and sync it.
+- On start the newer copy wins. After a reboot or power cut, the bridge restores the last flushed copy. Values older than the freshness timeout show as unknown until the device reports again.
+
+| Field | What to enter |
+| --- | --- |
+| `volatile_dir` | Optional. An existing absolute directory on tmpfs, private to the bridge's user. The bridge warns if it is not RAM-backed. Without it, the cache reaches storage only at each flush. |
+| `state_flush_minutes` | Optional, 1–1440, default 30. Minutes between synced writes of the cache. Longer is gentler on flash. A power cut loses at most this much cached state. |
+
+Fabric credentials, access control lists, endpoint identities, IAS enrolments and interview records are written and synced as soon as they change. They change only when a controller or a joining device changes something.
+
+For a container, bind-mount a host tmpfs directory, which survives container restarts. `docker --tmpfs` does not, because it is removed when the container stops. Create the directory at boot, for example with `/etc/tmpfiles.d/zigbee-matter.conf` containing `d /run/zigbee-matter 0700 <uid> <gid> -`. Then add it in a compose override:
+
+```yaml
+services:
+  matter:
+    volumes:
+      - type: bind
+        source: /run/zigbee-matter
+        target: /run/zigbee-matter
+```
+
+On SD-card boards, also mount the root filesystem with `noatime`, and keep system logs in RAM, for example with journald `Storage=volatile`. `compose.yaml` caps the container's own logs.
+
 ## Motion sensors
 
 For a reviewed PIR, set `kind` to `{"occupancy":"pir"}` and supply its completed

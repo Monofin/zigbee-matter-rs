@@ -1,25 +1,34 @@
 //! Last-known values and sightings carried across a restart.
 //!
-//! The bridge checkpoints its observation snapshot to `state-cache.json` every
-//! 30 seconds while it changes, and again on an orderly stop. On start it puts
-//! the values back with their original observation times, so a controller sees
-//! the last state and the endpoint stays reachable until its normal freshness
-//! timeout, as if the bridge had never stopped. A crash loses at most one
-//! checkpoint interval. Entries are keyed by Matter endpoint and the device's
-//! IEEE address, so a renumbered or replaced endpoint never inherits another
-//! device's state.
+//! On start the bridge puts saved values back with their original observation
+//! times, so a controller sees the last state and the endpoint stays reachable
+//! until its normal freshness timeout, as if the bridge had never stopped.
+//! Entries are keyed by Matter endpoint and the device's IEEE address, so a
+//! renumbered or replaced endpoint never inherits another device's state.
+//!
+//! The cache is only a head start, so it is written for small boards with slow,
+//! wear-limited storage, and never on the thread that carries Zigbee reports to
+//! Matter. A background [`Writer`] at low CPU and I/O priority takes the newest
+//! snapshot. Every [`CHECKPOINT`] while values change it copies the snapshot to
+//! an optional RAM-backed `volatile_dir` (for example under `/run`), without
+//! forcing it to disk; that copy survives a bridge restart or upgrade. Only every
+//! `state_flush_minutes`, and on an orderly stop, does it write `state-cache.json`
+//! in the state directory and sync it. On start the newer of the two copies wins,
+//! so after a reboot the bridge falls back to the last flushed copy.
 use anyhow::{Context, Result, ensure};
 use matter_frontend::{Sample, Samples};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub const FILE: &str = "state-cache.json";
 pub const CHECKPOINT: Duration = Duration::from_secs(30);
+pub const DEFAULT_FLUSH_MINUTES: u32 = 30;
 const VERSION: u32 = 1;
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -42,6 +51,9 @@ struct Active {
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 struct Snapshot {
     version: u32,
+    /// When this copy was written; the newer of two copies is restored.
+    #[serde(default)]
+    written_unix_ms: u64,
     values: Vec<Value>,
     active: Vec<Active>,
 }
@@ -86,16 +98,31 @@ fn transient(path: (u16, u32, u32), sample: &Sample) -> bool {
     matches!((path.1, path.2), (0x0406, 0)) && sample.value != Some(0)
 }
 
-/// Write the snapshot for the given endpoint owners. Only endpoints with an
-/// owner are saved.
+/// Write and sync `state-cache.json` in `dir` for the given endpoint owners.
+/// Only endpoints with an owner are saved.
+#[cfg(test)]
 pub fn save(
     dir: &Path,
     samples: &Samples,
     owners: &BTreeMap<u16, u64>,
     clock: Clock,
 ) -> Result<()> {
+    save_file(&dir.join(FILE), samples, owners, clock, true)
+}
+
+/// Write the snapshot to `path` through a staged file and a rename, so a reader
+/// sees the old or the new copy. `durable` syncs the file and its directory;
+/// a RAM-backed copy skips both.
+pub fn save_file(
+    path: &Path,
+    samples: &Samples,
+    owners: &BTreeMap<u16, u64>,
+    clock: Clock,
+    durable: bool,
+) -> Result<()> {
     let snapshot = Snapshot {
         version: VERSION,
+        written_unix_ms: clock.unix_ms,
         values: samples
             .iter()
             .filter(|(path, sample)| !transient(**path, sample))
@@ -121,7 +148,10 @@ pub fn save(
             })
             .collect(),
     };
-    let staged = dir.join(format!("{FILE}.tmp"));
+    let dir = path.parent().context("cache path has no directory")?;
+    let mut staged = path.as_os_str().to_owned();
+    staged.push(".tmp");
+    let staged = PathBuf::from(staged);
     {
         use std::os::unix::fs::OpenOptionsExt;
         let mut file = std::fs::File::options()
@@ -133,10 +163,14 @@ pub fn save(
             .open(&staged)
             .with_context(|| format!("writing {}", staged.display()))?;
         file.write_all(&serde_json::to_vec(&snapshot)?)?;
-        file.sync_all()?;
+        if durable {
+            file.sync_all()?;
+        }
     }
-    std::fs::rename(&staged, dir.join(FILE))?;
-    std::fs::File::open(dir)?.sync_all()?;
+    std::fs::rename(&staged, path)?;
+    if durable {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
     Ok(())
 }
 
@@ -144,28 +178,212 @@ pub fn save(
 /// Returns how many values were restored. A missing file restores nothing; an
 /// unreadable one is reported and ignored, because the cache is only a head
 /// start and live reports replace it.
+#[cfg(test)]
 pub fn restore(
     dir: &Path,
     samples: &mut Samples,
     owners: &BTreeMap<u16, u64>,
     clock: Clock,
 ) -> usize {
-    let path = dir.join(FILE);
-    let text = match std::fs::read(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return 0,
-        Err(e) => {
-            eprintln!("Ignoring {}: {e}", path.display());
-            return 0;
+    restore_newest(&[dir.join(FILE)], samples, owners, clock).0
+}
+
+/// Restore from the most recently written readable copy among `paths`, and
+/// say which one was used.
+pub fn restore_newest(
+    paths: &[PathBuf],
+    samples: &mut Samples,
+    owners: &BTreeMap<u16, u64>,
+    clock: Clock,
+) -> (usize, Option<PathBuf>) {
+    let newest = paths
+        .iter()
+        .filter_map(|path| {
+            let text = match std::fs::read(path) {
+                Ok(text) => text,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+                Err(e) => {
+                    eprintln!("Ignoring {}: {e}", path.display());
+                    return None;
+                }
+            };
+            match parse(&text) {
+                Ok(snapshot) => Some((snapshot, path)),
+                Err(e) => {
+                    eprintln!("Ignoring {}: {e:#}", path.display());
+                    None
+                }
+            }
+        })
+        .max_by_key(|(snapshot, _)| snapshot.written_unix_ms);
+    match newest {
+        Some((snapshot, path)) => (apply(snapshot, samples, owners, clock), Some(path.clone())),
+        None => (0, None),
+    }
+}
+
+/// Where the [`Writer`] keeps its two copies.
+pub struct Places {
+    /// The synced copy in the state directory, written rarely.
+    pub durable: PathBuf,
+    /// An optional copy on RAM-backed storage, refreshed every checkpoint.
+    pub volatile: Option<PathBuf>,
+}
+
+#[derive(Default)]
+struct Pending {
+    samples: Option<Samples>,
+    durable: bool,
+    stop: bool,
+}
+
+#[derive(Default)]
+struct Shared {
+    pending: Mutex<Pending>,
+    wake: Condvar,
+}
+
+/// Saves snapshots on a background thread so that serialising and syncing the
+/// cache never delays a report. It keeps only the newest snapshot offered.
+pub struct Writer {
+    shared: Arc<Shared>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    volatile: bool,
+}
+
+impl Writer {
+    pub fn spawn(places: Places, owners: BTreeMap<u16, u64>) -> Result<Self> {
+        let shared = Arc::new(Shared::default());
+        let volatile = places.volatile.is_some();
+        let thread = std::thread::Builder::new()
+            .name("state-writer".into())
+            .spawn({
+                let shared = shared.clone();
+                move || {
+                    lower_priority();
+                    run(&shared, &places, &owners)
+                }
+            })?;
+        Ok(Self {
+            shared,
+            thread: Some(thread),
+            volatile,
+        })
+    }
+
+    /// Whether checkpoints have a RAM-backed copy to refresh.
+    pub fn has_volatile(&self) -> bool {
+        self.volatile
+    }
+
+    /// Hand over a snapshot, replacing any not yet written. `durable` also
+    /// asks for the synced copy; the request sticks until written.
+    pub fn offer(&self, samples: Samples, durable: bool) {
+        let mut pending = lock(&self.shared.pending);
+        pending.samples = Some(samples);
+        pending.durable |= durable;
+        self.shared.wake.notify_one();
+    }
+
+    /// Write a final synced copy and wait for the thread to finish.
+    pub fn finish(mut self, samples: Samples) {
+        {
+            let mut pending = lock(&self.shared.pending);
+            pending.samples = Some(samples);
+            pending.durable = true;
+            pending.stop = true;
+            self.shared.wake.notify_one();
         }
-    };
-    match parse(&text) {
-        Ok(snapshot) => apply(snapshot, samples, owners, clock),
-        Err(e) => {
-            eprintln!("Ignoring {}: {e:#}", path.display());
-            0
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            eprintln!("Saving {FILE} on stop failed: writer thread panicked");
         }
     }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        lock(&self.shared.pending).stop = true;
+        self.shared.wake.notify_one();
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn run(shared: &Shared, places: &Places, owners: &BTreeMap<u16, u64>) {
+    loop {
+        let (samples, durable, stop) = {
+            let mut pending = lock(&shared.pending);
+            while pending.samples.is_none() && !pending.stop {
+                pending = shared.wake.wait(pending).unwrap_or_else(|e| e.into_inner());
+            }
+            let durable = std::mem::take(&mut pending.durable);
+            (pending.samples.take(), durable, pending.stop)
+        };
+        if let Some(samples) = samples {
+            match Clock::current() {
+                Ok(clock) => {
+                    if let Some(path) = &places.volatile
+                        && let Err(e) = save_file(path, &samples, owners, clock, false)
+                    {
+                        eprintln!("State cache copy to {} failed: {e:#}", path.display());
+                    }
+                    if durable
+                        && let Err(e) = save_file(&places.durable, &samples, owners, clock, true)
+                    {
+                        eprintln!(
+                            "State cache flush to {} failed: {e:#}",
+                            places.durable.display()
+                        );
+                    }
+                }
+                Err(e) => eprintln!("State cache not written: {e:#}"),
+            }
+        }
+        if stop && lock(&shared.pending).samples.is_none() {
+            return;
+        }
+    }
+}
+
+/// Keep the writer out of the way of the report path: lowest CPU niceness
+/// that an unprivileged process may take, and the lowest best-effort I/O
+/// priority. Failures leave the defaults in place.
+fn lower_priority() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        // On Linux both calls with `who == 0` apply to the calling thread only.
+        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+        const IOPRIO_WHO_PROCESS: libc::c_long = 1;
+        const IOPRIO_CLASS_BE: libc::c_long = 2;
+        libc::syscall(
+            libc::SYS_ioprio_set,
+            IOPRIO_WHO_PROCESS,
+            0 as libc::c_long,
+            (IOPRIO_CLASS_BE << 13) | 7,
+        );
+    }
+}
+
+/// Whether `dir` sits on RAM-backed storage, so frequent copies cost no wear.
+pub fn ram_backed(dir: &Path) -> Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
+    let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+    ensure!(
+        unsafe { libc::statfs(c.as_ptr(), &mut fs) } == 0,
+        "{}: {}",
+        dir.display(),
+        std::io::Error::last_os_error()
+    );
+    const TMPFS_MAGIC: i64 = 0x0102_1994;
+    const RAMFS_MAGIC: i64 = 0x8584_58f6;
+    #[allow(clippy::unnecessary_cast)]
+    let kind = fs.f_type as i64;
+    Ok(kind == TMPFS_MAGIC || kind == RAMFS_MAGIC)
 }
 
 fn parse(text: &[u8]) -> Result<Snapshot> {
@@ -308,6 +526,7 @@ mod tests {
         let owners = BTreeMap::from([(5, 7)]);
         let snapshot = Snapshot {
             version: VERSION,
+            written_unix_ms: 0,
             values: vec![
                 Value {
                     ieee: "0000000000000007".into(),
@@ -381,6 +600,86 @@ mod tests {
             restore(dir.path(), &mut samples, &BTreeMap::new(), clock()),
             0
         );
+        Ok(())
+    }
+
+    fn one_value(at: Instant) -> Samples {
+        let mut samples = Samples::new();
+        samples.insert(
+            (5, 0x402, 0),
+            Sample {
+                value: Some(2100),
+                received: at,
+            },
+        );
+        samples
+    }
+
+    #[test]
+    fn the_newer_copy_wins_and_an_older_format_still_restores() -> Result<()> {
+        let flash = tempfile::tempdir()?;
+        let ram = tempfile::tempdir()?;
+        let owners = BTreeMap::from([(5, 7)]);
+        let c = clock();
+        let (durable, volatile) = (flash.path().join(FILE), ram.path().join("copy.json"));
+        save_file(&durable, &one_value(c.now), &owners, c, true)?;
+        let later = Clock {
+            now: c.now + Duration::from_secs(60),
+            unix_ms: c.unix_ms + 60_000,
+        };
+        let mut newer = one_value(later.now);
+        newer.insert(
+            (5, 0x405, 0),
+            Sample {
+                value: Some(4000),
+                received: later.now,
+            },
+        );
+        save_file(&volatile, &newer, &owners, later, false)?;
+        let paths = [durable.clone(), volatile.clone()];
+        let mut restored = Samples::new();
+        assert_eq!(
+            restore_newest(&paths, &mut restored, &owners, later),
+            (2, Some(volatile.clone()))
+        );
+        // After a reboot the RAM copy is gone and the flushed copy is used.
+        std::fs::remove_file(&volatile)?;
+        let mut restored = Samples::new();
+        assert_eq!(
+            restore_newest(&paths, &mut restored, &owners, later),
+            (1, Some(durable.clone()))
+        );
+        // Files written before copies carried a time still restore.
+        std::fs::write(
+            &durable,
+            br#"{"version":1,"values":[{"ieee":"0000000000000007","endpoint":5,"cluster":1026,"attribute":0,"value":1,"unix_ms":1999999999000}],"active":[]}"#,
+        )?;
+        let mut restored = Samples::new();
+        assert_eq!(restore_newest(&paths, &mut restored, &owners, c).0, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn the_writer_copies_to_ram_and_flushes_only_when_asked() -> Result<()> {
+        let flash = tempfile::tempdir()?;
+        let ram = tempfile::tempdir()?;
+        let places = Places {
+            durable: flash.path().join(FILE),
+            volatile: Some(ram.path().join("copy.json")),
+        };
+        let (durable, volatile) = (places.durable.clone(), places.volatile.clone().unwrap());
+        let owners = BTreeMap::from([(5, 7)]);
+        let writer = Writer::spawn(places, owners)?;
+        assert!(writer.has_volatile());
+        writer.offer(one_value(Instant::now()), false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !volatile.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(volatile.exists(), "RAM copy written");
+        assert!(!durable.exists(), "no flush without a request");
+        writer.finish(one_value(Instant::now()));
+        assert!(durable.exists(), "flushed on stop");
         Ok(())
     }
 }

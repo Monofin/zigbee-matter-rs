@@ -154,31 +154,26 @@ impl Probe {
         until: Instant,
         other: &mut impl FnMut(&Report) -> Result<()>,
     ) -> Result<crate::observed::Reply<Option<i64>>> {
-        let member = directory
-            .resolve(radio, self.peer.0, seq, until, other)
-            .await?;
-        let mut request = vec![0x10, 0, 0];
-        for attr in self.attrs() {
-            request.extend(attr.to_le_bytes())
-        }
-        let raw = crate::controls::exchange(
-            radio,
-            directory,
-            &member,
-            self.peer,
-            self.cluster,
-            &mut request,
-            1,
-            seq,
-            until,
-            other,
-        )
-        .await?;
-        let mut zcl = vec![0x18, 0, 1];
-        zcl.extend(&raw.value);
-        Ok(raw.map(|_| self.decode(&zcl)))
+        let zcl = request(self, self.attrs(), radio, directory, seq, until, other).await?;
+        Ok(zcl.map(|zcl| self.decode(&zcl)))
+    }
+    /// The shared response names every operand of this probe.
+    fn answered(self, zcl: &[u8]) -> bool {
+        let Ok(frame) = Frame::decode(zcl) else {
+            return false;
+        };
+        let Ok(Payload::ReadAttributesResponse(values)) = Payload::decode(frame) else {
+            return false;
+        };
+        self.attrs()
+            .iter()
+            .all(|attr| values.iter().any(|r| r.id == *attr))
     }
     fn decode(self, zcl: &[u8]) -> Option<i64> {
+        self.decode_fields(zcl, false)
+    }
+    /// `shared` ignores the operands of other probes read in the same transaction.
+    fn decode_fields(self, zcl: &[u8], shared: bool) -> Option<i64> {
         let Payload::ReadAttributesResponse(values) =
             Payload::decode(Frame::decode(zcl).ok()?).ok()?
         else {
@@ -186,6 +181,9 @@ impl Probe {
         };
         let mut fields = BTreeMap::new();
         for r in values {
+            if shared && !self.attrs().contains(&r.id) {
+                continue;
+            }
             let Status::Success(v) = r.result else {
                 return None;
             };
@@ -269,6 +267,122 @@ impl Probe {
     }
 }
 
+/// Eight two-byte measurements and their status fit one unfragmented reply.
+const SHARED_READ_ATTRS: usize = 8;
+
+/// Read one peer's attributes and return the response as a ZCL frame.
+async fn request(
+    probe: Probe,
+    attrs: &[u16],
+    radio: &mut Ezsp<'_>,
+    directory: &mut Directory,
+    seq: &mut u8,
+    until: Instant,
+    other: &mut impl FnMut(&Report) -> Result<()>,
+) -> Result<crate::observed::Reply<Vec<u8>>> {
+    let member = directory
+        .resolve(radio, probe.peer.0, seq, until, other)
+        .await?;
+    let mut request = vec![0x10, 0, 0];
+    for attr in attrs {
+        request.extend(attr.to_le_bytes())
+    }
+    let raw = crate::controls::exchange(
+        radio,
+        directory,
+        &member,
+        probe.peer,
+        probe.cluster,
+        &mut request,
+        1,
+        seq,
+        until,
+        other,
+    )
+    .await?;
+    Ok(raw.map(|value| {
+        let mut zcl = vec![0x18, 0, 1];
+        zcl.extend(value);
+        zcl
+    }))
+}
+
+/// Pack whole probes into reads of at most `SHARED_READ_ATTRS` distinct attributes.
+fn plan(probes: &[Probe]) -> Vec<(Vec<usize>, Vec<u16>)> {
+    let mut reads: Vec<(Vec<usize>, Vec<u16>)> = Vec::new();
+    for (i, probe) in probes.iter().enumerate() {
+        let fits = reads.last().is_some_and(|(_, attrs)| {
+            attrs.len() + probe.attrs().iter().filter(|a| !attrs.contains(a)).count()
+                <= SHARED_READ_ATTRS
+        });
+        if !fits {
+            reads.push(Default::default());
+        }
+        let (members, attrs) = reads.last_mut().expect("a read was just opened");
+        members.push(i);
+        for attr in probe.attrs() {
+            if !attrs.contains(attr) {
+                attrs.push(*attr);
+            }
+        }
+    }
+    reads
+}
+
+/// One report queues every quantity of a meter. Reading each one alone spends a
+/// transaction number and a radio round trip per quantity, and at one report a
+/// second that exhausts the 256 numbers held for late replies. Probes of one
+/// peer and cluster share reads instead. Each probe still takes all its operands
+/// from one response. A probe that a shared reply leaves out, for example
+/// because the device truncated it, is read again alone, so truncation is
+/// never mistaken for a missing operand.
+pub async fn read_shared(
+    probes: &[Probe],
+    radio: &mut Ezsp<'_>,
+    directory: &mut Directory,
+    seq: &mut u8,
+    until: Instant,
+    other: &mut impl FnMut(&Report) -> Result<()>,
+) -> Vec<Result<crate::observed::Reply<Option<i64>>>> {
+    let mut results: Vec<_> = probes.iter().map(|_| None).collect();
+    for (members, attrs) in plan(probes) {
+        let lead = probes[members[0]];
+        debug_assert!(
+            members
+                .iter()
+                .all(|&i| probes[i].peer == lead.peer && probes[i].cluster == lead.cluster)
+        );
+        if members.len() == 1 {
+            results[members[0]] = Some(lead.read(radio, directory, seq, until, other).await);
+            continue;
+        }
+        match request(lead, &attrs, radio, directory, seq, until, other).await {
+            Ok(zcl) => {
+                for i in members {
+                    let probe = probes[i];
+                    results[i] = Some(if probe.answered(&zcl.value) {
+                        Ok(crate::observed::Reply {
+                            value: probe.decode_fields(&zcl.value, true),
+                            received: zcl.received,
+                        })
+                    } else {
+                        probe.read(radio, directory, seq, until, other).await
+                    });
+                }
+            }
+            Err(error) => {
+                for i in members {
+                    results[i] = Some(Err(anyhow::anyhow!("{error:#}")));
+                }
+            }
+        }
+    }
+    results
+        .into_iter()
+        .map(|r| r.expect("every probe belongs to one read"))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,6 +446,54 @@ mod tests {
             (ratio + 1, 0x21, divisor.to_le_bytes().to_vec()),
             (sample, ty, raw.to_le_bytes().to_vec()),
         ]
+    }
+
+    #[test]
+    fn shared_reads_keep_each_probe_whole_and_ignore_other_probes_operands() {
+        use ElectricalQuantity::*;
+        let probes: Vec<_> = [Phase::A, Phase::B, Phase::C]
+            .into_iter()
+            .flat_map(|phase| {
+                [
+                    ActivePower,
+                    ReactivePower,
+                    ApparentPower,
+                    RmsVoltage,
+                    RmsCurrent,
+                ]
+                .map(|quantity| power(quantity, phase))
+            })
+            .collect();
+        let reads = plan(&probes);
+        assert!(reads.len() < probes.len() / 2, "{} reads", reads.len());
+        let mut seen: Vec<usize> = reads.iter().flat_map(|(m, _)| m.clone()).collect();
+        seen.sort();
+        assert_eq!(seen, (0..probes.len()).collect::<Vec<_>>());
+        for (members, attrs) in &reads {
+            assert!(attrs.len() <= SHARED_READ_ATTRS);
+            for &i in members {
+                assert!(probes[i].attrs().iter().all(|a| attrs.contains(a)));
+            }
+        }
+        let active = power(ActivePower, Phase::A);
+        let voltage = power(RmsVoltage, Phase::A);
+        let mut fields = electrical(0x50b, 0x29, 20, 3, 4, 0x604);
+        fields.extend(electrical(0x505, 0x21, 230, 1, 10, 0x600));
+        let zcl = response(&fields);
+        assert!(active.answered(&zcl) && voltage.answered(&zcl));
+        assert_eq!(active.decode_fields(&zcl, true), Some(15000));
+        assert_eq!(voltage.decode_fields(&zcl, true), Some(23000));
+        assert_eq!(
+            active.decode(&zcl),
+            None,
+            "a lone read still rejects extras"
+        );
+        let truncated = response(&fields[..4]);
+        assert!(active.answered(&truncated));
+        assert!(
+            !voltage.answered(&truncated),
+            "truncation must trigger a lone read"
+        );
     }
 
     #[test]
