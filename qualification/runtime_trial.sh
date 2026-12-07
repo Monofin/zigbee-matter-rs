@@ -27,6 +27,8 @@ docker run --pull=never -d --name "$net" --network "$net" --read-only --cap-drop
     --user "$(id -u):$(id -g)" --mount "type=bind,src=$PWD/state,dst=/state" \
     --mount "type=bind,src=$(cat tty),dst=/dev/zigbee" --device-cgroup-rule 'c 136:* rw' "$BRIDGE_IMAGE" > container.id
 mkdir controller-data paa
+# RECORD_GOLDEN=1 writes golden-candidate-*.json instead of gating on qualification/golden.
+if [ "${RECORD_GOLDEN:-0}" = 1 ]; then : >record-golden; fi
 cp -R "$PAA_DIR/." paa/
 run_controller() {
     docker run --pull=never --rm --network "container:$(cat container.id)" --cap-drop ALL --security-opt no-new-privileges \
