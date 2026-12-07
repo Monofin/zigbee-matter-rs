@@ -970,18 +970,56 @@ async fn main() -> Result<()> {
                         if retired_refresh.borrow().contains(&key.0) { continue; }
                         let started = Instant::now();
                         let until = started + Duration::from_secs(2);
-                        if let Ok(updates) = refresh::read(
-                            key,
-                            &routes,
-                            &mut radio,
-                            &mut directory,
-                            &mut sequence,
-                            until,
-                            &mut handle,
-                        )
-                        .await
-                        {
-                            retire();
+                        // A meter report queues every quantity of its device. Read the
+                        // ones already due together so they share transactions.
+                        let keys = if matches!(key.1, refresh::Function::Meter(..)) {
+                            let expired = retired_refresh.borrow();
+                            let companions: Vec<_> = refresh::meter_companions(
+                                key,
+                                &routes,
+                                &transitions,
+                                started + Duration::from_millis(500),
+                            )
+                            .into_iter()
+                            .filter(|k| !expired.contains(&k.0))
+                            .collect();
+                            for k in &companions {
+                                transitions.remove(k);
+                            }
+                            std::iter::once(key).chain(companions).collect()
+                        } else {
+                            vec![key]
+                        };
+                        let results = if keys.len() > 1 {
+                            refresh::read_meters(
+                                &keys,
+                                &routes,
+                                &mut radio,
+                                &mut directory,
+                                &mut sequence,
+                                until,
+                                &mut handle,
+                            )
+                            .await
+                        } else {
+                            vec![
+                                refresh::read(
+                                    key,
+                                    &routes,
+                                    &mut radio,
+                                    &mut directory,
+                                    &mut sequence,
+                                    until,
+                                    &mut handle,
+                                )
+                                .await,
+                            ]
+                        };
+                        retire();
+                        for (key, result) in keys.into_iter().zip(results) {
+                            let Ok(updates) = result else {
+                                continue;
+                            };
                             if endpoint_peers.get(&key.0).and_then(|id| retired.borrow().get(id).copied()).is_some_and(|at| at >= started) {
                                 continue;
                             }
