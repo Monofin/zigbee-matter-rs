@@ -22,6 +22,14 @@ policy, not standards-mandated intervals. Unsupported or ambiguous configuration
 responses are left unchanged. Disabled or inconsistent readback is not recorded
 as confirmed reporting.
 
+Before reporting, setup binds every standard command output on the endpoint
+(On/Off, Level Control, Scenes and Color Control client clusters) to the
+coordinator's endpoint 1, after any reviewed button binding. Switches, remotes
+and sensors such as the IKEA TRÅDFRI motion sensor signal input with these
+commands. Without a binding they send them wherever their own table points,
+often a group the coordinator is not in, so the input never arrives. Adoption
+does not add bindings; use `--zigbee-admin` `bind` to repair an adopted device.
+
 The first unanswered setup transaction stops the whole pass; an unanswered final
 interview transaction defers setup entirely. This avoids walking the remaining
 clusters of a device that has gone to sleep. The completed interview records the

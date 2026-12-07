@@ -425,3 +425,78 @@ async fn reviewed_command_buttons_bind_once_to_the_complementary_endpoint() -> R
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn command_outputs_of_sensors_and_switches_bind_to_the_coordinator() -> Result<()> {
+    struct Peer {
+        sensor: Sensor,
+        bindings: Vec<(u8, u16, u8)>,
+    }
+    impl InterviewIo for Peer {
+        async fn send(&mut self, args: &[u8]) -> Result<Vec<u8>> {
+            assert_eq!(u16::from_le_bytes(args[5..7].try_into()?), 0x21);
+            let body = &args[16..];
+            assert_eq!(&body[1..9], &[17; 8]);
+            assert_eq!(&body[12..21], &[&[3][..], &[34; 8]].concat());
+            self.bindings.push((
+                body[9],
+                u16::from_le_bytes(body[10..12].try_into()?),
+                body[21],
+            ));
+            self.sensor.response(args, 0x8021, &[args[14], 0]);
+            Ok(vec![0, 1])
+        }
+        async fn receive(&mut self, _: Instant) -> Result<Option<Callback>> {
+            Ok(self.sensor.replies.pop_front())
+        }
+    }
+    // A TRÅDFRI motion sensor signals motion with On/Off commands; a plain
+    // lamp has no command outputs and must not be bound.
+    for (clients, expected) in [
+        (vec![3, 4, 6, 8, 0x19, 0x1000], vec![(1, 6, 1), (1, 8, 1)]),
+        (
+            vec![5, 6, 8, 0x300],
+            vec![(1, 6, 1), (1, 8, 1), (1, 5, 1), (1, 0x300, 1)],
+        ),
+        (vec![0x19], vec![]),
+    ] {
+        let mut evidence = Evidence::default();
+        evidence.listed.insert(1);
+        evidence.descriptors.insert(
+            1,
+            Descriptor {
+                profile: 0x104,
+                device: 0x0850,
+                version: 1,
+                servers: vec![0, 3],
+                clients,
+            },
+        );
+        let mut peer = Peer {
+            sensor: Sensor::default(),
+            bindings: vec![],
+        };
+        let mut observations = vec![];
+        admitted(
+            &mut peer,
+            0x1234,
+            [17; 8],
+            u64::from_le_bytes([34; 8]),
+            &mut evidence,
+            &mut |o| {
+                observations.push(o);
+                Ok(())
+            },
+        )
+        .await?;
+        assert_eq!(peer.bindings, expected);
+        assert_eq!(
+            observations
+                .iter()
+                .filter(|o| matches!(o, Observation::BindingReadback { status: 0, .. }))
+                .count(),
+            expected.len()
+        );
+    }
+    Ok(())
+}
