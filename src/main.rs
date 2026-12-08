@@ -1,6 +1,7 @@
 // Native Ethernet bridge. Only devices explicitly described in the bench manifest are exposed.
 #![recursion_limit = "256"]
 mod air;
+mod alive;
 mod battery;
 mod cache;
 mod catalogue;
@@ -492,6 +493,13 @@ async fn main() -> Result<()> {
         let flush_every = Duration::from_secs(u64::from(config.state_flush_minutes) * 60);
         let mut directory = device_reports::Directory::for_peers(peer_endpoints.keys().copied());
         let announcements = directory.announcements();
+        let mut delivery_progress = directory.progress();
+        // One Zigbee endpoint per peer to ask "are you there?".
+        let mut ping_endpoints = std::collections::BTreeMap::new();
+        for source in &sources {
+            ping_endpoints.entry(u64::from_str_radix(&source.ieee, 16)?).or_insert(source.endpoint);
+        }
+        let alive = std::cell::RefCell::new(alive::Alive::new(ping_endpoints));
         let emulation = std::cell::RefCell::new(emulation::Emulation::load(
             &dir,
             routes.emulated.iter().map(|(&ep, &parts)| {
@@ -629,6 +637,12 @@ async fn main() -> Result<()> {
             retire();
             emulated_sync();
             if retired.borrow().get(&report.ieee).is_some_and(|&at| report.received < at) { return Ok(()); }
+            // Any verified frame is newer evidence than a failed delivery.
+            if alive.borrow_mut().heard(report.ieee, report.received)
+                && let Some(endpoints) = peer_endpoints.get(&report.ieee)
+            {
+                tx.send_modify(|s| { for &ep in endpoints { s.mark_active(ep, report.received); } });
+            }
             if !routes.accepts(report) {
                 return Ok(());
             }
@@ -706,6 +720,15 @@ async fn main() -> Result<()> {
             let mut transitions = std::collections::BTreeMap::new();
             let mut pending_reads = std::collections::BTreeSet::new();
             let mut meter_due = std::collections::BTreeMap::new();
+            {
+                // Spread the first questions out instead of asking every peer at once.
+                let now = Instant::now();
+                for (i, ieee) in alive.borrow().peers().enumerate() {
+                    if let Some(&ep) = peer_endpoints.get(&ieee).and_then(|eps| eps.first()) {
+                        transitions.insert((ep, refresh::Function::Alive), now + Duration::from_millis(250 * (i as u64 + 1)));
+                    }
+                }
+            }
             loop {
                 retire();
                 let expired = std::mem::take(&mut *retired_refresh.borrow_mut());
@@ -728,6 +751,25 @@ async fn main() -> Result<()> {
                         .entry((ep, refresh::Function::Meter(cl,attr)))
                         .or_insert(*meter_due.get(&(ep, cl,attr)).unwrap_or(&Instant::now()));
                 }
+                let outcomes = alive.borrow_mut().settle(&directory);
+                if !outcomes.is_empty() {
+                    tx.send_modify(|s| {
+                        for outcome in &outcomes {
+                            let (alive::Outcome::Alive(ieee, at) | alive::Outcome::Lost(ieee, at)) = *outcome;
+                            for &ep in peer_endpoints.get(&ieee).into_iter().flatten() {
+                                match outcome {
+                                    alive::Outcome::Alive(..) => s.mark_active(ep, at),
+                                    alive::Outcome::Lost(..) => s.mark_unreachable(ep, at),
+                                }
+                            }
+                        }
+                    });
+                    for outcome in &outcomes {
+                        if let alive::Outcome::Lost(ieee, _) = outcome {
+                            eprintln!("Peer {ieee:016x} did not acknowledge a ping; unreachable until it is heard again");
+                        }
+                    }
+                }
                 let work = refresh::next_work(
                     &mut requests,
                     &mut transitions,
@@ -739,7 +781,7 @@ async fn main() -> Result<()> {
                     &directory,
                     |ep, cl| routes.interested(ep, cl),
                     async {
-                        tokio::select! { result=work=>Some(result), _=lifecycle_wake.changed()=>None }
+                        tokio::select! { result=work=>Some(result), _=lifecycle_wake.changed()=>None, _=delivery_progress.changed()=>None }
                     },
                 )
                 .await?
@@ -1177,6 +1219,36 @@ async fn main() -> Result<()> {
                         let _ = q.reply.send(receipt);
                     }
                     device_reports::Activity::Wake(Some(refresh::Work::Request(None))) => return Ok(()),
+                    device_reports::Activity::Wake(Some(
+                        refresh::Work::Refresh(key) | refresh::Work::Reconcile(key),
+                    )) if key.1 == refresh::Function::Alive => {
+                        retire();
+                        if retired_refresh.borrow().contains(&key.0) { continue; }
+                        let Some(&ieee) = endpoint_peers.get(&key.0) else { continue; };
+                        let now = Instant::now();
+                        let until = now + Duration::from_secs(2);
+                        alive.borrow_mut().give_up_describe(ieee, &directory);
+                        let step = alive.borrow().next(ieee, now);
+                        match step {
+                            alive::Step::Never => {}
+                            alive::Step::Later(at) => { transitions.insert(key, at); }
+                            alive::Step::Describe => {
+                                if let Ok(sent) = alive::describe(ieee, &mut radio, &mut directory, &mut sequence, until, &mut handle).await {
+                                    alive.borrow_mut().describing(ieee, sent);
+                                }
+                                transitions.insert(key, now + alive::CHECK_AFTER);
+                            }
+                            alive::Step::Ping => {
+                                let endpoint = alive.borrow().endpoint(ieee);
+                                if let Some(endpoint) = endpoint
+                                    && let Ok(sent) = alive::ping(ieee, endpoint, &mut radio, &mut directory, &mut sequence, until, &mut handle).await
+                                {
+                                    alive.borrow_mut().pinging(ieee, sent);
+                                }
+                                transitions.insert(key, now + alive::CHECK_AFTER);
+                            }
+                        }
+                    }
                     device_reports::Activity::Wake(Some(
                         refresh::Work::Refresh(key) | refresh::Work::Reconcile(key),
                     )) if key.1 == refresh::Function::Emulation => {
