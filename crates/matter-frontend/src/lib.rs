@@ -78,8 +78,8 @@ pub struct Samples {
     activity: BTreeMap<u16, Instant>,
     invalidated: BTreeMap<u16, Instant>,
     transitions: BTreeMap<(u16, u32), Instant>,
-    /// Endpoints of sleepy battery peers. They report only on change, so
-    /// silence is normal. They become unreachable only through a network
+    /// Endpoints of peers that report only on change (sleepy battery devices,
+    /// Tuya cover motors), so their silence is normal. They become unreachable only through a network
     /// membership event (leave or retirement), never through quiet time.
     quiet: BTreeSet<u16>,
 }
@@ -157,7 +157,7 @@ impl Samples {
             .checked_add(1)
             .expect("observation revision exhausted");
     }
-    /// Mark endpoints whose peer sleeps on battery; see `quiet`.
+    /// Mark endpoints whose peer reports only on change; see `quiet`.
     pub fn set_quiet(&mut self, endpoints: impl IntoIterator<Item = u16>) {
         self.quiet.extend(endpoints);
         self.revision = self
