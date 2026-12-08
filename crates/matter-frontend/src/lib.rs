@@ -78,8 +78,8 @@ pub struct Samples {
     activity: BTreeMap<u16, Instant>,
     invalidated: BTreeMap<u16, Instant>,
     transitions: BTreeMap<(u16, u32), Instant>,
-    /// Endpoints of peers that report only on change (sleepy battery devices,
-    /// Tuya cover motors), so their silence is normal. They become unreachable only through a network
+    /// Endpoints of peers that report only on change, so their silence is
+    /// normal. They become unreachable only through a network
     /// membership event (leave or retirement), never through quiet time.
     quiet: BTreeSet<u16>,
 }

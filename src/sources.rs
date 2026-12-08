@@ -35,42 +35,6 @@ pub struct Source {
     #[serde(default)]
     pub emulate_lighting: bool,
 }
-/// Peers whose interview shows a Power Configuration server (0x0001), which
-/// Zigbee devices advertise when they run on a battery. Such a sleepy device
-/// reports only on change, so its silence is not an outage. A source without
-/// readable interview evidence is not counted.
-pub fn battery_peers(sources: &[Source], dir: &std::path::Path) -> BTreeSet<u64> {
-    let mut peers = BTreeSet::new();
-    let mut seen = BTreeSet::new();
-    for s in sources {
-        let (Ok(ieee), Some(name)) = (u64::from_str_radix(&s.ieee, 16), s.interview.as_ref())
-        else {
-            continue;
-        };
-        if peers.contains(&ieee)
-            || !seen.insert((ieee, name.clone()))
-            || std::path::Path::new(name).file_name() != Some(name.as_ref())
-        {
-            continue;
-        }
-        let Ok(report) = ember_coordinator::interview_log::InterviewReport::open(&dir.join(name))
-        else {
-            continue;
-        };
-        let Ok(descriptor) = ember_coordinator::catalogue_evidence::evidence(&report) else {
-            continue;
-        };
-        if descriptor
-            .endpoints
-            .iter()
-            .any(|ep| ep.servers.iter().flatten().any(|&c| c == 0x0001))
-        {
-            peers.insert(ieee);
-        }
-    }
-    peers
-}
-
 pub struct Routes {
     pub motion: crate::motion::Motion,
     pub tuya: crate::tuya::Routes,
@@ -1194,19 +1158,6 @@ mod tests {
         let mut light = source(Kind::Temperature, "1122334455660001");
         light.button = Some("on".into());
         assert!(Routes::new(&[light], dir).is_err());
-        // The remote advertises Power Configuration, so it sleeps on battery;
-        // a source without interview evidence is never assumed to.
-        assert_eq!(
-            battery_peers(
-                &[
-                    key(Some("on"), 2),
-                    key(Some("off"), 3),
-                    source(Kind::Temperature, "1122334455660001")
-                ],
-                dir
-            ),
-            [0x1122334455660009].into()
-        );
         Ok(())
     }
 
