@@ -98,7 +98,7 @@ pub async fn read(
     until: Instant,
     other: &mut impl FnMut(&Report) -> Result<()>,
 ) -> Result<Vec<Observation>> {
-    let member = directory.resolve(radio, peer.0, seq, until, other).await?;
+    let member = crate::controls::resolve(radio, directory, peer.0, seq, until, other).await?;
     read_member(radio, directory, &member, peer, sequence, seq, until, other).await
 }
 async fn read_member(
@@ -160,7 +160,7 @@ pub async fn execute(
     mutation: &mut Mutation,
 ) -> Result<Vec<Observation>> {
     ensure!(sequence.valid_mode(mode), "unsupported fan mode");
-    let member = directory.resolve(radio, peer.0, seq, until, other).await?;
+    let member = crate::controls::resolve(radio, directory, peer.0, seq, until, other).await?;
     read_member(radio, directory, &member, peer, sequence, seq, until, other).await?;
     let wire_mode = sequence
         .to_wire(mode)

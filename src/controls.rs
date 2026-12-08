@@ -146,9 +146,15 @@ pub(crate) struct Inline<'a, 'r, F> {
 
 impl<F: FnMut(&Report) -> Result<()>> Link for Inline<'_, '_, F> {
     async fn resolve(&mut self, ieee: u64, until: Instant) -> Result<Member> {
-        self.directory
-            .resolve(self.radio, ieee, self.seq, until, self.other)
-            .await
+        resolve(
+            self.radio,
+            self.directory,
+            ieee,
+            self.seq,
+            until,
+            self.other,
+        )
+        .await
     }
     async fn exchange(
         &mut self,
@@ -200,6 +206,60 @@ pub(crate) fn answers(
     }
 }
 
+/// Resolve `ieee` to a current member. An address the directory and adapter
+/// do not know is asked of the network; while the answer is on its way,
+/// pipelined commands keep going and unrelated reports are routed.
+pub(crate) async fn resolve(
+    radio: &mut Ezsp<'_>,
+    directory: &Directory,
+    ieee: u64,
+    seq: &mut u8,
+    until: Instant,
+    other: &mut impl FnMut(&Report) -> Result<()>,
+) -> Result<Member> {
+    if let Some(member) = directory.lookup(radio, ieee).await? {
+        return Ok(member);
+    }
+    ensure!(Instant::now() < until, "address resolution expired");
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    directory.discover(radio, ieee, seq, reply).await;
+    tokio::pin!(answer);
+    enum Wake {
+        Answer(Result<Member>),
+        Abandoned,
+        Pipeline,
+        Expired,
+    }
+    loop {
+        let wake = async {
+            tokio::select! {
+                biased;
+                answer = &mut answer => match answer {
+                    Ok(member) => Wake::Answer(member),
+                    Err(_) => Wake::Abandoned,
+                },
+                _ = crate::pipeline::ready(crate::pipeline::Scope::Sends) => Wake::Pipeline,
+                _ = tokio::time::sleep_until(until.into()) => Wake::Expired,
+            }
+        };
+        match device_reports::next_or(radio, directory, |_, _| true, wake).await? {
+            Activity::Report(r) => {
+                directory.sweep_discoveries(radio);
+                if !crate::pipeline::deliver(&r) {
+                    other(&r)?;
+                }
+            }
+            Activity::Wake(Wake::Answer(member)) => return member,
+            Activity::Wake(Wake::Abandoned) => bail!("address discovery abandoned"),
+            Activity::Wake(Wake::Expired) => bail!("address discovery expired"),
+            Activity::Wake(Wake::Pipeline) => {
+                crate::pipeline::serve(radio, directory, seq).await;
+                crate::pipeline::sweep(radio, directory);
+            }
+        }
+    }
+}
+
 /// Wait only for the response to this transaction and keep routing unrelated reports.
 pub(crate) async fn exchange(
     radio: &mut Ezsp<'_>,
@@ -230,9 +290,8 @@ pub(crate) async fn exchange(
         let r = match device_reports::next_or(radio, directory, |_, _| true, wake).await? {
             Activity::Report(r) => r,
             Activity::Wake(true) => {
-                let scope = crate::pipeline::Scope::Sends;
-                crate::pipeline::serve(scope, radio, directory, seq, other).await;
-                crate::pipeline::sweep(radio);
+                crate::pipeline::serve(radio, directory, seq).await;
+                crate::pipeline::sweep(radio, directory);
                 continue;
             }
             Activity::Wake(false) => bail!("Zigbee response timed out"),

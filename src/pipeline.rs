@@ -7,10 +7,17 @@
 //! for it. While a command waits for its device, the loop keeps serving other
 //! commands, refreshes and reports.
 //!
-//! The loop serves queued sends and polls the commands in flight both from its
-//! own wait and from [`crate::controls::exchange`]'s wait for an inline
-//! transaction, so a slow inline read does not hold pipelined commands back.
-//! Address lookups and finished commands are handled by the loop only.
+//! The loop serves queued ops and polls the commands in flight both from its
+//! own wait and from an inline transaction's wait ([`crate::controls::exchange`]
+//! and [`crate::controls::resolve`]), so a slow inline read or an address
+//! discovery does not hold pipelined commands back. Finished commands are
+//! handled by the loop only.
+//!
+//! The adapter holds a limited number of unicasts awaiting acknowledgement and
+//! of broadcasts. Pipelined commands keep within a share of each ([`Limits`]):
+//! an op over the limit stays queued until a frame on the air is answered or
+//! its command gives up. A controller is answered only once its command is
+//! sent, so a held command holds the controller back too.
 //!
 //! The bridge runs on one thread, so the queue is thread-local state.
 use crate::controls::{Link, answers};
@@ -61,6 +68,39 @@ struct Route {
     reply: oneshot::Sender<Result<Reply<Vec<u8>>>>,
 }
 
+/// How many frames pipelined commands may have waiting on the adapter at once.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Limits {
+    /// Frames sent and waiting for their response.
+    pub sends: usize,
+    /// Network-address requests waiting for their answer.
+    pub discoveries: usize,
+}
+
+impl Limits {
+    /// Three quarters of the adapter's unicasts, leaving room for inline
+    /// transactions and protocol services, and a quarter of its broadcast
+    /// table, which also carries route discovery and device announcements.
+    pub(crate) fn of(capacity: ember_coordinator::coordinator::Capacity) -> Self {
+        let unicasts = usize::from(capacity.unicasts);
+        let broadcasts = usize::from(capacity.broadcasts);
+        Self {
+            sends: (unicasts - unicasts / 4).max(1),
+            discoveries: (broadcasts / 4).max(1),
+        }
+    }
+}
+
+impl Default for Limits {
+    /// Until the adapter has been asked: one of each.
+    fn default() -> Self {
+        Self {
+            sends: 1,
+            discoveries: 1,
+        }
+    }
+}
+
 /// A finished pipelined command, for the radio loop to complete.
 pub(crate) struct Outcome {
     pub request: matter_frontend::Request,
@@ -81,10 +121,18 @@ pub(crate) struct Outcome {
 
 type Command = Pin<Box<dyn Future<Output = Outcome>>>;
 
+type Discovering = (
+    oneshot::Receiver<Result<Member>>,
+    oneshot::Sender<Result<Member>>,
+);
+
 #[derive(Default)]
 struct Hub {
+    limits: Limits,
     ops: VecDeque<Op>,
     routes: Vec<Route>,
+    /// Address discoveries on the air, each with the command waiting for it.
+    discovering: Vec<Discovering>,
     in_flight: Vec<Command>,
     done: VecDeque<Outcome>,
     waker: Option<Waker>,
@@ -104,6 +152,11 @@ fn wake() {
     }
 }
 
+/// Set the adapter limits pipelined commands keep within.
+pub(crate) fn configure(limits: Limits) {
+    with(|hub| hub.limits = limits);
+}
+
 /// Start a command. It runs while the radio loop or an inline transaction waits.
 pub(crate) fn start(command: impl Future<Output = Outcome> + 'static) {
     with(|hub| hub.in_flight.push(Box::pin(command)));
@@ -115,8 +168,37 @@ fn push(op: Op) {
     wake();
 }
 
+/// Hand each answered address discovery to its command.
+fn poll_discoveries(cx: &mut Context<'_>) {
+    let mut discovering = with(|hub| std::mem::take(&mut hub.discovering));
+    discovering.retain_mut(|(answer, reply)| {
+        if reply.is_closed() {
+            return false;
+        }
+        match Pin::new(answer).poll(cx) {
+            Poll::Pending => true,
+            Poll::Ready(member) => {
+                let member = member.unwrap_or_else(|_| Err(anyhow!("address discovery abandoned")));
+                let reply = std::mem::replace(reply, oneshot::channel().0);
+                let _ = reply.send(member);
+                false
+            }
+        }
+    });
+    with(|hub| hub.discovering = discovering);
+}
+
+/// Whether `op` can be served now, within the adapter limits.
+fn servable(hub: &Hub, op: &Op) -> bool {
+    match op {
+        Op::Resolve { .. } => hub.discovering.len() < hub.limits.discoveries,
+        Op::Send { .. } => hub.routes.len() < hub.limits.sends,
+    }
+}
+
 /// Poll every command in flight once; a finished one moves to `done`.
 fn poll_commands(cx: &mut Context<'_>) {
+    poll_discoveries(cx);
     let mut commands = with(|hub| std::mem::take(&mut hub.in_flight));
     let mut i = 0;
     while i < commands.len() {
@@ -137,9 +219,9 @@ fn poll_commands(cx: &mut Context<'_>) {
 /// What a wait can serve.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Scope {
-    /// The radio loop: every op and finished commands.
+    /// The radio loop: ops and finished commands.
     Loop,
-    /// An inline transaction: sends only.
+    /// An inline transaction: ops only.
     Sends,
 }
 
@@ -148,9 +230,9 @@ pub(crate) async fn ready(scope: Scope) {
     std::future::poll_fn(|cx| {
         with(|hub| hub.waker = Some(cx.waker().clone()));
         poll_commands(cx);
-        let ready = with(|hub| match scope {
-            Scope::Loop => !hub.ops.is_empty() || !hub.done.is_empty(),
-            Scope::Sends => hub.ops.iter().any(|op| matches!(op, Op::Send { .. })),
+        let ready = with(|hub| {
+            hub.ops.iter().any(|op| servable(hub, op))
+                || (scope == Scope::Loop && !hub.done.is_empty())
         });
         if ready {
             Poll::Ready(())
@@ -187,8 +269,11 @@ pub(crate) fn deliver(r: &Report) -> bool {
     true
 }
 
-/// Drop routes whose command gave up, and fail those whose device rejoined.
-pub(crate) fn sweep(radio: &Ezsp<'_>) {
+/// Drop routes and address discoveries whose command gave up, and fail
+/// routes whose device rejoined.
+pub(crate) fn sweep(radio: &Ezsp<'_>, directory: &Directory) {
+    with(|hub| hub.discovering.retain(|(_, reply)| !reply.is_closed()));
+    directory.sweep_discoveries(radio);
     let stale: Vec<Route> = with(|hub| {
         let (stale, live) = std::mem::take(&mut hub.routes)
             .into_iter()
@@ -203,21 +288,14 @@ pub(crate) fn sweep(radio: &Ezsp<'_>) {
     }
 }
 
-/// Serve the queued ops in `scope`, in order. An address lookup can wait for
-/// the network, so only the radio loop serves those.
-pub(crate) async fn serve(
-    scope: Scope,
-    radio: &mut Ezsp<'_>,
-    directory: &Directory,
-    seq: &mut u8,
-    other: &mut impl FnMut(&Report) -> Result<()>,
-) {
+/// Serve the queued ops that fit within the adapter limits, oldest first.
+/// Neither kind waits for the network: an address the directory and adapter
+/// do not know is asked of the network, and the answer is handed over as it
+/// arrives.
+pub(crate) async fn serve(radio: &mut Ezsp<'_>, directory: &Directory, seq: &mut u8) {
     loop {
         let op = with(|hub| {
-            let i = hub
-                .ops
-                .iter()
-                .position(|op| scope == Scope::Loop || matches!(op, Op::Send { .. }))?;
+            let i = hub.ops.iter().position(|op| servable(hub, op))?;
             hub.ops.remove(i)
         });
         match op {
@@ -226,8 +304,22 @@ pub(crate) async fn serve(
                 if reply.is_closed() {
                     continue;
                 }
-                let member = directory.resolve(radio, ieee, seq, until, other).await;
-                let _ = reply.send(member);
+                match directory.lookup(radio, ieee).await {
+                    Ok(Some(member)) => {
+                        let _ = reply.send(Ok(member));
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                    }
+                    Ok(None) if Instant::now() >= until => {
+                        let _ = reply.send(Err(anyhow!("address resolution expired")));
+                    }
+                    Ok(None) => {
+                        let (found, answer) = oneshot::channel();
+                        directory.discover(radio, ieee, seq, found).await;
+                        with(|hub| hub.discovering.push((answer, reply)));
+                    }
+                }
             }
             Some(Op::Send {
                 member,
@@ -423,5 +515,52 @@ impl Job {
                 crate::color::execute_via(&mut Pipelined, peer, features, op, until, mutation).await
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ember_coordinator::coordinator::Capacity;
+
+    #[test]
+    fn limits_leave_room_for_inline_work() {
+        let l = Limits::of(Capacity {
+            unicasts: 10,
+            broadcasts: 15,
+        });
+        assert_eq!((l.sends, l.discoveries), (8, 3));
+        let l = Limits::of(Capacity {
+            unicasts: 128,
+            broadcasts: 30,
+        });
+        assert_eq!((l.sends, l.discoveries), (96, 7));
+        let l = Limits::of(Capacity {
+            unicasts: 1,
+            broadcasts: 1,
+        });
+        assert_eq!((l.sends, l.discoveries), (1, 1));
+    }
+
+    #[test]
+    fn an_address_lookup_waits_for_a_free_discovery_slot() {
+        let mut hub = Hub {
+            limits: Limits {
+                sends: 1,
+                discoveries: 1,
+            },
+            ..Hub::default()
+        };
+        let lookup = Op::Resolve {
+            ieee: 1,
+            until: Instant::now(),
+            reply: oneshot::channel().0,
+        };
+        assert!(servable(&hub, &lookup));
+        let (_found, answer) = oneshot::channel();
+        hub.discovering.push((answer, oneshot::channel().0));
+        assert!(!servable(&hub, &lookup));
+        hub.discovering.clear();
+        assert!(servable(&hub, &lookup));
     }
 }

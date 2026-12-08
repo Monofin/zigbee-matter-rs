@@ -14,6 +14,8 @@ const GET_NODE_ID: u16 = 0x27;
 const GET_NETWORK_PARAMETERS: u16 = 0x28;
 const GET_CONFIGURATION: u16 = 0x52;
 const TC_ADDRESS_CACHE_SIZE: u8 = 0x19;
+const APS_UNICAST_MESSAGE_COUNT: u8 = 0x03;
+const BROADCAST_TABLE_SIZE: u8 = 0x2b;
 const SET_CONFIGURATION: u16 = 0x53;
 const SET_POLICY: u16 = 0x55;
 const GET_POLICY: u16 = 0x56;
@@ -293,6 +295,28 @@ pub async fn start_configured(
         "trust centre join policy differs from requested policy"
     );
     start_route_discovery(link).await
+}
+
+/// The adapter's limits on frames in flight: unicasts it holds while waiting
+/// for an APS acknowledgement, and broadcasts it remembers.
+#[derive(Clone, Copy, Debug)]
+pub struct Capacity {
+    pub unicasts: u16,
+    pub broadcasts: u16,
+}
+
+pub async fn capacity(link: &mut Ezsp<'_>) -> Result<Capacity> {
+    Ok(Capacity {
+        unicasts: configuration(link, APS_UNICAST_MESSAGE_COUNT).await?,
+        broadcasts: configuration(link, BROADCAST_TABLE_SIZE).await?,
+    })
+}
+
+async fn configuration(link: &mut Ezsp<'_>, id: u8) -> Result<u16> {
+    match request(link, GET_CONFIGURATION, &[id]).await?[..] {
+        [0, lo, hi] => Ok(u16::from_le_bytes([lo, hi])),
+        _ => bail!("cannot read adapter configuration {id:#04x}"),
+    }
 }
 
 async fn start_route_discovery(link: &mut Ezsp<'_>) -> Result<()> {

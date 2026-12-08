@@ -420,6 +420,10 @@ async fn main() -> Result<()> {
         };
         interview::register_listener(&mut radio).await?;
         coordinator::start_configured(&mut radio, network, StartupMode::Resume, config.max_children, config.tx_power_dbm).await?;
+        let capacity = coordinator::capacity(&mut radio).await?;
+        let limits = pipeline::Limits::of(capacity);
+        println!("Adapter holds {} unicasts awaiting acknowledgement and {} broadcasts; pipelined commands use up to {} and {}", capacity.unicasts, capacity.broadcasts, limits.sends, limits.discoveries);
+        pipeline::configure(limits);
         radio.enable_ias(enrollment, network).await?;
         radio.configure_services(&config.services, service_profiles)?;
         if let Some(server) = firmware {
@@ -719,7 +723,7 @@ async fn main() -> Result<()> {
             let mut busy = std::collections::BTreeSet::<u64>::new();
             let mut deferred = std::collections::VecDeque::<matter_frontend::Request>::new();
             loop {
-                pipeline::sweep(&radio);
+                pipeline::sweep(&radio, &directory);
                 retire();
                 let expired = std::mem::take(&mut *retired_refresh.borrow_mut());
                 if !expired.is_empty() {
@@ -1283,8 +1287,8 @@ async fn main() -> Result<()> {
                         complete!(q, reply, mutation, result, dequeued);
                     }
                     device_reports::Activity::Wake(Some(refresh::Work::Pipeline)) => {
-                        pipeline::serve(pipeline::Scope::Loop, &mut radio, &directory, &mut sequence, &mut handle).await;
-                        pipeline::sweep(&radio);
+                        pipeline::serve(&mut radio, &directory, &mut sequence).await;
+                        pipeline::sweep(&radio, &directory);
                         while let Some(o) = pipeline::finished() {
                             if let Some(ieee) = o.ieee {
                                 busy.remove(&ieee);
