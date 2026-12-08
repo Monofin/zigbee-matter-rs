@@ -26,7 +26,7 @@ pub(crate) struct Mutation {
     membership: Option<MembershipWindow>,
     permit: Option<matter_frontend::CommandPermit>,
     admission: Option<Box<dyn FnOnce(Instant)>>,
-    acknowledgement: Option<Box<dyn FnOnce()>>,
+    sent: Option<Box<dyn FnOnce()>>,
 }
 pub(crate) struct MembershipWindow {
     pub ieee: u64,
@@ -48,7 +48,7 @@ impl Mutation {
             admitted_at: None,
             permit,
             admission: None,
-            acknowledgement: None,
+            sent: None,
             membership: None,
         }
     }
@@ -69,13 +69,13 @@ impl Mutation {
     pub fn on_admission(&mut self, observe: impl FnOnce(Instant) + 'static) {
         self.admission = Some(Box::new(observe));
     }
-    /// Run `observe` once, when the device first acknowledges a command of
-    /// this mutation as accepted.
-    pub fn on_acknowledgement(&mut self, observe: impl FnOnce() + 'static) {
-        self.acknowledgement = Some(Box::new(observe));
+    /// Run `observe` once, when the radio has handed a command of this
+    /// mutation to the network.
+    pub fn on_sent(&mut self, observe: impl FnOnce() + 'static) {
+        self.sent = Some(Box::new(observe));
     }
-    pub(crate) fn acknowledged(&mut self) {
-        if let Some(observe) = self.acknowledgement.take() {
+    pub(crate) fn sent(&mut self) {
+        if let Some(observe) = self.sent.take() {
             observe();
         }
     }
@@ -115,6 +115,25 @@ pub(crate) trait Link {
         response: u8,
         until: Instant,
     ) -> Result<Reply<Vec<u8>>>;
+    /// [`Link::exchange`], calling `sent` once the frame is on its way. A link
+    /// that cannot tell when that is calls it with the response.
+    #[allow(clippy::too_many_arguments)]
+    async fn exchange_reporting_send(
+        &mut self,
+        member: &Member,
+        peer: (u64, u8),
+        cluster: u16,
+        frame: &mut [u8],
+        response: u8,
+        until: Instant,
+        sent: &mut dyn FnMut(),
+    ) -> Result<Reply<Vec<u8>>> {
+        let reply = self
+            .exchange(member, peer, cluster, frame, response, until)
+            .await?;
+        sent();
+        Ok(reply)
+    }
 }
 
 /// A [`Link`] that owns the radio for the whole transaction.
@@ -349,13 +368,14 @@ pub(crate) async fn command_ack_via(
     ensure!(Instant::now() < until, "command expired before send");
     mutation.admit()?;
     let reply = link
-        .exchange(member, peer, cluster, frame, 0x0b, until)
+        .exchange_reporting_send(member, peer, cluster, frame, 0x0b, until, &mut || {
+            mutation.sent()
+        })
         .await?;
     if matches!(reply.value.as_slice(), [cmd,status] if *cmd==frame[2] && *status!=0) {
         mutation.state = MutationState::Refused;
     }
     ensure!(reply.value == [frame[2], 0], "device rejected command");
-    mutation.acknowledged();
     Ok(reply.received)
 }
 
@@ -481,13 +501,13 @@ mod tests {
     }
 
     #[test]
-    fn acknowledgement_observer_runs_once() {
+    fn send_observer_runs_once() {
         let seen = std::rc::Rc::new(std::cell::Cell::new(0));
         let mut mutation = Mutation::new(None);
         let counter = seen.clone();
-        mutation.on_acknowledgement(move || counter.set(counter.get() + 1));
-        mutation.acknowledged();
-        mutation.acknowledged();
+        mutation.on_sent(move || counter.set(counter.get() + 1));
+        mutation.sent();
+        mutation.sent();
         assert_eq!(seen.get(), 1);
     }
 

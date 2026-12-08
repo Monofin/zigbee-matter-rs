@@ -932,17 +932,20 @@ async fn main() -> Result<()> {
                                 &mut q.reply,
                                 tokio::sync::oneshot::channel().0,
                             ))));
-                            // A controller's own command is answered once the device accepts it;
-                            // the read-back still follows and is reported as state. A scene keeps
-                            // its receipt of confirmed values.
+                            // A controller's own command is answered once the radio has sent it.
+                            // Controllers switch a room one light at a time, each after the last
+                            // answer, so waiting for the device here adds up across the room. The
+                            // device's answer and read-back still follow, and what the device
+                            // reads back is reported as state. A scene keeps its receipt of
+                            // confirmed values.
                             if q.permit.is_none() {
                                 let early = reply.clone();
                                 let revision = tx.borrow().revision();
                                 let (endpoint, operation) = (q.endpoint, q.operation);
-                                mutation.on_acknowledgement(move || {
+                                mutation.on_sent(move || {
                                     log::info!(
                                         target: "latency",
-                                        "command {endpoint} {operation:?}: acknowledged after {} us",
+                                        "command {endpoint} {operation:?}: answered on send after {} us",
                                         dequeued.elapsed().as_micros()
                                     );
                                     if let Some(reply) = early.borrow_mut().take() {
