@@ -7,7 +7,7 @@ license = "MIT OR Apache-2.0"
 [workspace]
 members = ["crates/ember-coordinator", "crates/matter-frontend", "crates/zigbee-services"]
 resolver = "3"
-exclude = ["vendor/rs-matter-node-core"]
+exclude = ["vendor/rs-matter-node-core", "vendor/rs-matter-im"]
 
 [workspace.dependencies]
 zigbee-zcl = { git = "https://github.com/Monofin/zigbee-bridge-rs", rev = "2756abcec6aa00ebf08bb1b579ade94ad6b977e4" }
@@ -32,3 +32,4 @@ tempfile = "3"
 
 [patch."https://github.com/project-chip/rs-matter"]
 rs-matter-node-core = { path = "vendor/rs-matter-node-core" }
+rs-matter-im = { path = "vendor/rs-matter-im" }

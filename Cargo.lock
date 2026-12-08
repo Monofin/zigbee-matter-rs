@@ -1162,6 +1162,7 @@ dependencies = [
  "rand",
  "rs-matter",
  "rs-matter-node-core",
+ "rs-matter-stack",
  "serde",
  "static_cell",
  "tokio",
@@ -1891,7 +1892,6 @@ dependencies = [
 [[package]]
 name = "rs-matter-im"
 version = "0.5.0"
-source = "git+https://github.com/project-chip/rs-matter?rev=caeeff5835ed31af12b36da3146ac55c751535c8#caeeff5835ed31af12b36da3146ac55c751535c8"
 dependencies = [
  "defmt",
  "log",

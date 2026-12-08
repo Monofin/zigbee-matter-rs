@@ -60,12 +60,12 @@ use crate::tlv::{
 use crate::transport::exchange::{Exchange, ExchangeId};
 use crate::transport::MAX_TX_UDP_PAYLOAD_SIZE;
 use crate::utils::epoch::UtcTime;
-use crate::utils::futures::{select, select3, Coalesce};
+use crate::utils::futures::{join_array, select, select3, Coalesce, Either};
 use crate::utils::init::{init, Init};
 use crate::utils::storage::pooled::ByteBuffers;
 use crate::utils::storage::WriteBuf;
 use crate::utils::sync::blocking::Mutex;
-use crate::utils::sync::{MaybeSend, MaybeSendSync};
+use crate::utils::sync::{MaybeSend, MaybeSendSync, Notification};
 use crate::utils::timers::{Instant, Timer};
 use rs_matter_node::Transaction as _;
 
@@ -113,6 +113,13 @@ const BOOT_REASON_EVENT_ID: EventId = 0x03;
 const BASIC_INFORMATION_CLUSTER_ID: ClusterId = 0x0028;
 const START_UP_EVENT_ID: EventId = 0x00;
 const SHUT_DOWN_EVENT_ID: EventId = 0x01;
+
+/// How many subscription reports may be in flight at once, each to a different
+/// subscriber (modified for zigbee-matter-rs). Each reporter in flight holds one
+/// IM buffer, so the IM buffer pool needs this many beyond its responders' two
+/// each; otherwise a report fails like any other without a buffer, and is
+/// retried with the subscription's back-off.
+pub const REPORTERS: usize = 8;
 
 /// An `ExchangeHandler` implementation capable of handling responder exchanges for the Interaction Model protocol.
 /// The mutable, owned-together state a [`InteractionModel`] operates on: the
@@ -1171,26 +1178,61 @@ where
 
     /// Process all valid subscriptions in an endless loop, checking for changes
     /// and reporting them to the peers.
-    // TODO: Report from a small pool of initiators (e.g. one per subscriber), so that
-    // a slow or unreachable subscriber does not hold up the reports to all others.
+    ///
+    /// Modified for zigbee-matter-rs: reports go out from a small pool of
+    /// [`REPORTERS`], with at most one report in flight per subscriber
+    /// `(fabric, node)`, so that a slow or unreachable subscriber does not hold
+    /// up the reports to all others (upstream reported from one initiator and
+    /// carried this as a TODO). An Intermittently Connected Device still reports
+    /// from a single reporter, in passes (see `report_all`).
     async fn process_subscriptions(&self, matter: &Matter<'_>) -> Result<(), Error> {
+        let wakes: [Notification; REPORTERS] = core::array::from_fn(|_| Notification::new());
+        // The `(now, report_all)` of the current report pass of an ICD.
+        let pass = Cell::new((Instant::MIN, false));
+
+        let mut coordinator = pin!(self.coordinate_subscriptions(matter, &wakes, &pass));
+        let mut reporters = pin!(join_array(core::array::from_fn::<_, REPORTERS, _>(
+            |index| self.run_reporter(matter, index, &wakes[index], &pass)
+        )));
+
+        match select(&mut coordinator, &mut reporters).await {
+            Either::First(result) => result,
+            Either::Second(results) => results.into_iter().find(Result::is_err).unwrap_or(Ok(())),
+        }
+    }
+
+    /// The keep-alive regime of this node's subscriptions.
+    fn keep_alive(matter: &Matter<'_>) -> KeepAlive {
+        // An Intermittently Connected Device keeps its subscriptions alive
+        // with its own wake-ups (see `KeepAlive::Icd`).
+        if matter.icd_advertisement().is_some() {
+            KeepAlive::Icd
+        } else {
+            KeepAlive::Default
+        }
+    }
+
+    /// Wait for subscription deadlines and changes, drop expired or no longer
+    /// valid subscriptions, and wake the reporters.
+    async fn coordinate_subscriptions(
+        &self,
+        matter: &Matter<'_>,
+        wakes: &[Notification; REPORTERS],
+        pass: &Cell<(Instant, bool)>,
+    ) -> Result<(), Error> {
         loop {
             // Sleep until the soonest subscription deadline: the end of a
             // `min_int` quiet period for a subscription holding back a change,
             // or the chosen liveness wake point. A change, event, removal, a torn
-            // down session, or a newly accepted subscription (the accept path
-            // notifies) all wake the loop early. With no subscription there is
-            // no deadline, so just wait to be notified.
+            // down session, a newly accepted subscription (the accept path
+            // notifies) or a completed report all wake the loop early. With no
+            // subscription there is no deadline, so just wait to be notified.
+            // A subscriber with a report in flight has no deadline until that
+            // report completes.
             let mut notification = pin!(self.state.subscriptions.notification.wait());
             let mut session_removed = pin!(matter.transport().wait_session_removed());
 
-            // An Intermittently Connected Device keeps its subscriptions alive
-            // with its own wake-ups (see `KeepAlive::Icd`).
-            let keep_alive = if matter.icd_advertisement().is_some() {
-                KeepAlive::Icd
-            } else {
-                KeepAlive::Default
-            };
+            let keep_alive = Self::keep_alive(matter);
 
             // With no subscription (or none primed) the deadline is `Instant::MAX`,
             // so the timer effectively never fires and the loop just waits to be
@@ -1252,16 +1294,6 @@ where
                 self.persist_subscriptions();
             }
 
-            // Now report while there are subscriptions which are due for reporting
-
-            let event_numbers_watermark = self.state.events.watermark();
-
-            // Track whether any subscription left the table during reporting (the
-            // subscriber answered a report with a non-success status, i.e. a
-            // deliberate unsubscribe, or a resumed one could not be reached), so
-            // its persisted record can be purged.
-            let mut dropped_any = false;
-
             // On an ICD, once a subscription reports, all of them do - empty if
             // they have nothing to report: the device is awake for it anyway, and
             // they then keep alive together rather than each with a wake-up of its
@@ -1269,21 +1301,71 @@ where
             let report_all = keep_alive == KeepAlive::Icd
                 && self.state.subscriptions.any_reportable(
                     now,
-                    event_numbers_watermark,
+                    self.state.events.watermark(),
                     keep_alive,
                     &self.subscriptions_buffers,
                 );
+            pass.set((now, report_all));
+
+            for wake in wakes {
+                wake.notify();
+            }
+
+            // Periodically trim changed-attr entries that have been reported by every
+            // subscription, so the table does not accumulate stale promoted wildcards.
+            // This waits while reports are in flight; their completion wakes the loop.
+            self.state.subscriptions.purge_reported_changes();
+        }
+    }
+
+    /// Report on due subscriptions whenever woken, one at a time. Reporters
+    /// share the table: `Subscriptions::report` hands each subscription to one
+    /// reporter only, and skips subscribers with a report in flight.
+    async fn run_reporter(
+        &self,
+        matter: &Matter<'_>,
+        index: usize,
+        wake: &Notification,
+        pass: &Cell<(Instant, bool)>,
+    ) -> Result<(), Error> {
+        loop {
+            wake.wait().await;
+
+            let keep_alive = Self::keep_alive(matter);
+
+            // An ICD reports in passes, from the first reporter only.
+            if keep_alive == KeepAlive::Icd && index > 0 {
+                continue;
+            }
+
+            // Track whether any subscription left the table during reporting (the
+            // subscriber answered a report with a non-success status, i.e. a
+            // deliberate unsubscribe, or a resumed one could not be reached), so
+            // its persisted record can be purged.
+            let mut dropped_any = false;
+            let mut reported_any = false;
 
             loop {
+                // An ICD pass uses one `now` throughout, so that each of its
+                // subscriptions reports once in it. Otherwise a report is timed
+                // by when it actually starts.
+                let (now, report_all) = if keep_alive == KeepAlive::Icd {
+                    pass.get()
+                } else {
+                    (Instant::now(), false)
+                };
+
                 let Some(mut rctx) = self.state.subscriptions.report(
                     now,
-                    event_numbers_watermark,
+                    self.state.events.watermark(),
                     keep_alive,
                     report_all,
                     &self.subscriptions_buffers,
                 ) else {
                     break;
                 };
+
+                reported_any = true;
 
                 let send_if_empty = report_all || rctx.should_send_if_empty(keep_alive);
 
@@ -1345,9 +1427,11 @@ where
                 self.persist_subscriptions();
             }
 
-            // Periodically trim changed-attr entries that have been reported by every
-            // subscription, so the table does not accumulate stale promoted wildcards.
-            self.state.subscriptions.purge_reported_changes();
+            // Let the coordinator re-arm its deadline: the subscriptions reported
+            // on are back in the table, with new timing.
+            if reported_any {
+                self.state.subscriptions.notification.notify();
+            }
         }
     }
 
