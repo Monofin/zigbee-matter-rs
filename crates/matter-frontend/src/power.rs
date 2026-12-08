@@ -77,6 +77,10 @@ impl std::error::Error for CommandError {}
 pub struct Receipt {
     pub revision: u64,
     pub confirmed: Vec<(crate::AttributePath, Option<i64>)>,
+    /// For a command answered before its read-back: the revision of the
+    /// samples that include it, once known. Closes unanswered if the command
+    /// gives up.
+    pub settled: Option<oneshot::Receiver<u64>>,
 }
 pub struct Request {
     pub permit: Option<crate::CommandPermit>,
@@ -115,7 +119,12 @@ async fn submit(
         )
         .map_err(|_| ErrorCode::Busy)?;
     match tokio::time::timeout_at(deadline.into(), receipt).await {
-        Ok(Ok(Ok(receipt))) => Ok((receipt, deadline)),
+        Ok(Ok(Ok(mut receipt))) => {
+            if let Some(settled) = receipt.settled.take() {
+                requests.settling(endpoint, settled);
+            }
+            Ok((receipt, deadline))
+        }
         Ok(Ok(Err(CommandError::Busy))) => Err(ErrorCode::Busy.into()),
         _ => Err(ErrorCode::Failure.into()),
     }
@@ -381,6 +390,7 @@ mod tests {
             .send(Ok(Receipt {
                 revision: 2,
                 confirmed: vec![((2, 6, 0), Some(1))],
+                settled: None,
             }))
             .expect("receiver alive");
         // Revision 1 belongs to an earlier observation and cannot complete recall.
@@ -417,6 +427,7 @@ mod tests {
                 .send(Ok(Receipt {
                     revision: 1,
                     confirmed,
+                    settled: None,
                 }))
                 .unwrap();
             match read.as_mut().poll(&mut cx) {
@@ -450,6 +461,7 @@ mod tests {
                     Ok(Receipt {
                         revision: 2,
                         confirmed: vec![],
+                        settled: None,
                     })
                 } else {
                     Err(CommandError::Failure)

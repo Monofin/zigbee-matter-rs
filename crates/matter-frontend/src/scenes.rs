@@ -190,6 +190,16 @@ impl LightingScenes<'_> {
 }
 
 impl SceneClusters for LightingScenes<'_> {
+    async fn settled(&self, ep: EndptId) {
+        if let Some(revision) = self.requests.settled(ep).await {
+            let _ = self
+                .view
+                .projected
+                .subscribe()
+                .wait_for(|projected| *projected >= revision)
+                .await;
+        }
+    }
     fn capture_data(&self, ep: EndptId) -> Result<SceneData, Error> {
         let mut data = SceneData::new();
         if self.supports(ep, 0x300)

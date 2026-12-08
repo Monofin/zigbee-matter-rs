@@ -908,6 +908,7 @@ async fn main() -> Result<()> {
                                 }
                                 let receipt = result
                                     .map(|updates| matter_frontend::Receipt {
+                                        settled: None,
                                         revision: tx.borrow().revision(),
                                         confirmed: updates
                                             .into_iter()
@@ -985,7 +986,11 @@ async fn main() -> Result<()> {
                             // device's answer and read-back still follow, and what the device
                             // reads back is reported as state. A scene keeps its receipt of
                             // confirmed values.
+                            let mut settled = None;
                             if q.permit.is_none() {
+                                let (settle, on_settled) = tokio::sync::oneshot::channel();
+                                settled = Some(settle);
+                                let mut on_settled = Some(on_settled);
                                 let early = reply.clone();
                                 let revision = tx.borrow().revision();
                                 let (endpoint, operation) = (q.endpoint, q.operation);
@@ -999,6 +1004,7 @@ async fn main() -> Result<()> {
                                         let _ = reply.send(Ok(matter_frontend::Receipt {
                                             revision,
                                             confirmed: Vec::new(),
+                                            settled: on_settled.take(),
                                         }));
                                     }
                                 });
@@ -1006,7 +1012,7 @@ async fn main() -> Result<()> {
                             let deadline = q.deadline;
                             pipeline::start(async move {
                                 let result = job.run(deadline, &mut mutation).await;
-                                pipeline::Outcome { request: q, reply, mutation, result, dequeued, ieee }
+                                pipeline::Outcome { request: q, reply, mutation, settled, result, dequeued, ieee }
                             });
                             continue;
                         }
@@ -1336,7 +1342,13 @@ async fn main() -> Result<()> {
                             if let Some(ieee) = o.ieee {
                                 busy.remove(&ieee);
                             }
+                            let settled = o.settled;
                             complete!(o.request, o.reply, o.mutation, o.result, o.dequeued);
+                            // The read-back is in the samples: a scene stored once the model
+                            // has projected this revision captures it.
+                            if let Some(settled) = settled {
+                                let _ = settled.send(tx.borrow().revision());
+                            }
                         }
                     }
                     device_reports::Activity::Wake(Some(refresh::Work::Request(None))) => return Ok(()),
