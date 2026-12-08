@@ -45,6 +45,8 @@ pub(crate) enum Op {
         frame: Vec<u8>,
         response: u8,
         until: Instant,
+        /// Told once the radio has handed the frame to the network.
+        sent: Option<oneshot::Sender<()>>,
         reply: oneshot::Sender<Result<Reply<Vec<u8>>>>,
     },
 }
@@ -63,7 +65,7 @@ struct Route {
 pub(crate) struct Outcome {
     pub request: matter_frontend::Request,
     /// The controller's reply, unless the command already answered it when
-    /// the device acknowledged.
+    /// the radio sent it.
     pub reply: Rc<
         RefCell<
             Option<
@@ -234,6 +236,7 @@ pub(crate) async fn serve(
                 mut frame,
                 response,
                 until,
+                sent,
                 reply,
             }) => {
                 if reply.is_closed() {
@@ -244,16 +247,21 @@ pub(crate) async fn serve(
                     continue;
                 }
                 match member.send(radio, peer.1, cluster, &mut frame, seq).await {
-                    Ok(token) => with(|hub| {
-                        hub.routes.push(Route {
-                            member,
-                            peer,
-                            cluster,
-                            token,
-                            response,
-                            reply,
-                        })
-                    }),
+                    Ok(token) => {
+                        with(|hub| {
+                            hub.routes.push(Route {
+                                member,
+                                peer,
+                                cluster,
+                                token,
+                                response,
+                                reply,
+                            })
+                        });
+                        if let Some(sent) = sent {
+                            let _ = sent.send(());
+                        }
+                    }
                     Err(e) => {
                         let _ = reply.send(Err(e));
                     }
@@ -285,21 +293,60 @@ impl Link for Pipelined {
         response: u8,
         until: Instant,
     ) -> Result<Reply<Vec<u8>>> {
-        let (reply, answer) = oneshot::channel();
-        push(Op::Send {
-            member: member.clone(),
-            peer,
-            cluster,
-            frame: frame.to_vec(),
-            response,
-            until,
-            reply,
-        });
-        match tokio::time::timeout_at(until.into(), answer).await {
-            Ok(Ok(answer)) => answer,
-            Ok(Err(_)) => bail!("radio loop dropped the transaction"),
-            Err(_) => bail!("Zigbee response timed out"),
+        transact(member, peer, cluster, frame, response, until, None).await
+    }
+    async fn exchange_reporting_send(
+        &mut self,
+        member: &Member,
+        peer: (u64, u8),
+        cluster: u16,
+        frame: &mut [u8],
+        response: u8,
+        until: Instant,
+        sent: &mut dyn FnMut(),
+    ) -> Result<Reply<Vec<u8>>> {
+        transact(member, peer, cluster, frame, response, until, Some(sent)).await
+    }
+}
+
+async fn transact(
+    member: &Member,
+    peer: (u64, u8),
+    cluster: u16,
+    frame: &mut [u8],
+    response: u8,
+    until: Instant,
+    on_sent: Option<&mut dyn FnMut()>,
+) -> Result<Reply<Vec<u8>>> {
+    let (reply, answer) = oneshot::channel();
+    let (sent, accepted) = match on_sent {
+        Some(_) => {
+            let (sent, accepted) = oneshot::channel();
+            (Some(sent), Some(accepted))
         }
+        None => (None, None),
+    };
+    push(Op::Send {
+        member: member.clone(),
+        peer,
+        cluster,
+        frame: frame.to_vec(),
+        response,
+        until,
+        sent,
+        reply,
+    });
+    // A frame the loop drops or fails to send closes `accepted`; the answer
+    // then carries the reason.
+    if let (Some(accepted), Some(on_sent)) = (accepted, on_sent) {
+        if let Ok(Ok(())) = tokio::time::timeout_at(until.into(), accepted).await {
+            on_sent();
+        }
+    }
+    match tokio::time::timeout_at(until.into(), answer).await {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(_)) => bail!("radio loop dropped the transaction"),
+        Err(_) => bail!("Zigbee response timed out"),
     }
 }
 

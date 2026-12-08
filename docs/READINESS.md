@@ -90,9 +90,14 @@ pipelined: each runs as its own transaction, the radio loop sends its frames as
 soon as they are ready and routes each correlated response back to it, so
 commands to different devices are in flight together. A device still receives
 its commands in the order they arrived: a later request for a device with a
-command in flight waits for it. A controller's own command is answered when the
-device acknowledges it, and the readback that follows is reported as attribute
-state; scene recall keeps waiting for its confirmed readback. Toggle no longer
+command in flight waits for it. A controller's own command is answered as soon
+as the radio has sent it, because Apple Home switches a room one accessory at a
+time and waits for each answer before sending the next: answering on the
+device's acknowledgement added every light's mesh round trip to the room's total
+(about 2.2 s for eight Lounge lights on Daniels, with two lights near 0.7 s
+each). The device's acknowledgement and readback still follow, and the readback
+is reported as attribute state, so a light that ignores the command shows its
+real state again. Scene recall keeps waiting for its confirmed readback. Toggle no longer
 reads the state before sending, so it reports whatever state the device reads
 back. Other requests (settings, Tuya datapoints, covers, climate, Identify and
 emulated Lighting) still run one at a time; pipelined commands keep going while
@@ -112,5 +117,5 @@ existing `RUST_LOG` filter). Each line on the `latency` target is one hop:
   the admission queue (including any wait behind an earlier command to the same
   device), from dequeue to the first mutating Zigbee frame, and from dequeue to
   the confirmed result.
-- `command ep Operation: acknowledged after N us`: a pipelined controller command,
-  from dequeue to the device's acknowledgement, when the controller is answered.
+- `command ep Operation: answered on send after N us`: a pipelined controller
+  command, from dequeue to the radio sending it, when the controller is answered.
