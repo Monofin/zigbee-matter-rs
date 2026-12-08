@@ -10,25 +10,12 @@ use std::{
 pub(crate) fn retained(path: AttributePath, input: &Samples, kinds: &BTreeMap<u16, Kind>) -> bool {
     let (endpoint, cluster, attribute) = path;
     if input.is_quiet(endpoint)
-        && kinds.get(&endpoint).is_some_and(|kind| {
-            matches!(
-                kind,
-                Kind::Occupancy(_)
-                    | Kind::Contact
-                    | Kind::WaterLeak
-                    | Kind::Temperature
-                    | Kind::Humidity
-                    | Kind::Illuminance
-                    | Kind::Pressure
-                    | Kind::Flow
-                    | Kind::SoilMoisture(_)
-                    | Kind::Air(_)
-                    | Kind::Button
-            )
-        })
+        && !matches!(kinds.get(&endpoint), Some(Kind::PositionAwareCover(_)))
+        && !matches!((cluster, attribute), (0x300, 2) | (0x8, 1))
     {
-        // A sleepy sensor reports on change: its last state stays true until
-        // it says otherwise or leaves the network.
+        // A device that reports on change keeps its last state until it says
+        // otherwise or leaves. Remaining-time countdowns still expire, and a
+        // cover keeps only its stationary tuple (below).
         return true;
     }
     match kinds.get(&endpoint) {
@@ -418,5 +405,33 @@ mod tests {
             value((64, 0x102, 14), &input, &kinds, later, freshness),
             Some(10000)
         );
+    }
+    #[test]
+    fn a_quiet_lamp_keeps_its_state_but_not_its_countdown() {
+        let at = Instant::now();
+        let freshness = Duration::from_secs(5);
+        let overnight = at + Duration::from_secs(8 * 3600);
+        let kinds = [(4, Kind::DimmableLight)].into();
+        let mut input = Samples::new();
+        input.set_quiet([4]);
+        for (path, v) in [((4, 6, 0), 0), ((4, 8, 0), 200), ((4, 8, 1), 10)] {
+            input.insert(
+                path,
+                Sample {
+                    value: Some(v),
+                    received: at,
+                },
+            );
+        }
+        assert!(input.reachable(4, overnight, freshness));
+        assert_eq!(
+            value((4, 6, 0), &input, &kinds, overnight, freshness),
+            Some(0)
+        );
+        assert_eq!(
+            value((4, 8, 0), &input, &kinds, overnight, freshness),
+            Some(200)
+        );
+        assert_eq!(value((4, 8, 1), &input, &kinds, overnight, freshness), None);
     }
 }
