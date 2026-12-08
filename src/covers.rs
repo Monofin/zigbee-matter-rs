@@ -218,7 +218,7 @@ pub async fn refresh(
     mut record: impl FnMut(crate::observed::Observation),
 ) -> Result<()> {
     let peer = bound.device;
-    let member = directory.resolve(radio, peer.0, seq, until, other).await?;
+    let member = crate::controls::resolve(radio, directory, peer.0, seq, until, other).await?;
     let reads = axes(bound.kind)
         .iter()
         .map(|&axis| (CLUSTER, paths(axis).percent, 0x20))
@@ -326,7 +326,7 @@ pub async fn execute(
     } else {
         Some(request(bound.kind, peer.1, op)?)
     };
-    let member = directory.resolve(radio, peer.0, seq, until, other).await?;
+    let member = crate::controls::resolve(radio, directory, peer.0, seq, until, other).await?;
     if let CoverCommand::Mode(bits) = op {
         ensure!(bits <= 15, "reserved cover mode bits");
         let attr = (CLUSTER, 0x17, 0x18);

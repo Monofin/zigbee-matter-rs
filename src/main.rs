@@ -21,6 +21,7 @@ mod motion;
 mod observed;
 mod operator;
 mod ota_admin;
+mod pipeline;
 mod refresh;
 mod sources;
 mod thermostat;
@@ -420,6 +421,10 @@ async fn main() -> Result<()> {
         };
         interview::register_listener(&mut radio).await?;
         coordinator::start_configured(&mut radio, network, StartupMode::Resume, config.max_children, config.tx_power_dbm).await?;
+        let capacity = coordinator::capacity(&mut radio).await?;
+        let limits = pipeline::Limits::of(capacity);
+        println!("Adapter holds {} unicasts awaiting acknowledgement and {} broadcasts; pipelined commands use up to {} and {}", capacity.unicasts, capacity.broadcasts, limits.sends, limits.discoveries);
+        pipeline::configure(limits);
         radio.enable_ias(enrollment, network).await?;
         radio.configure_services(&config.services, service_profiles)?;
         if let Some(server) = firmware {
@@ -633,7 +638,7 @@ async fn main() -> Result<()> {
                 tx.send_modify(|s| latest.borrow_mut().invalidate(s, endpoints.iter().copied(), at));
             }
         };
-        let mut handle = |report: &device_reports::Report| -> Result<()> {
+        let handle_report = |report: &device_reports::Report| -> Result<()> {
             retire();
             emulated_sync();
             if retired.borrow().get(&report.ieee).is_some_and(|&at| report.received < at) { return Ok(()); }
@@ -714,6 +719,13 @@ async fn main() -> Result<()> {
             emulated_sync();
             Ok(())
         };
+        // Responses to pipelined commands go back to their command.
+        let mut handle = |report: &device_reports::Report| -> Result<()> {
+            if pipeline::deliver(report) {
+                return Ok(());
+            }
+            handle_report(report)
+        };
         let receive = async {
             let mut sequence = 0u8;
             let mut startup = refresh::startup(&routes).into_iter().peekable();
@@ -729,7 +741,12 @@ async fn main() -> Result<()> {
                     }
                 }
             }
+            // Devices with a pipelined command in flight, and requests waiting for them:
+            // a device sees its commands in the order they arrived.
+            let mut busy = std::collections::BTreeSet::<u64>::new();
+            let mut deferred = std::collections::VecDeque::<matter_frontend::Request>::new();
             loop {
+                pipeline::sweep(&radio, &directory);
                 retire();
                 let expired = std::mem::take(&mut *retired_refresh.borrow_mut());
                 if !expired.is_empty() {
@@ -776,21 +793,160 @@ async fn main() -> Result<()> {
                     &mut pending_reads,
                     &mut startup,
                 );
-                match device_reports::next_or(
-                    &mut radio,
-                    &directory,
-                    |ep, cl| routes.interested(ep, cl),
-                    async {
-                        tokio::select! { result=work=>Some(result), _=lifecycle_wake.changed()=>None, _=delivery_progress.changed()=>None }
-                    },
-                )
-                .await?
-                {
+                let unblocked = deferred.iter().position(|q| {
+                    endpoint_peers.get(&q.endpoint).is_none_or(|ieee| !busy.contains(ieee))
+                });
+                let activity = match unblocked.and_then(|i| deferred.remove(i)) {
+                    Some(q) => {
+                        drop(work);
+                        device_reports::Activity::Wake(Some(refresh::Work::Request(Some(q))))
+                    }
+                    None => device_reports::next_or(
+                        &mut radio,
+                        &directory,
+                        |ep, cl| routes.interested(ep, cl),
+                        async {
+                            tokio::select! {
+                                biased;
+                                _ = pipeline::ready(pipeline::Scope::Loop) => Some(refresh::Work::Pipeline),
+                                result=work=>Some(result),
+                                _=lifecycle_wake.changed()=>None,
+                                _=delivery_progress.changed()=>None,
+                            }
+                        },
+                    )
+                    .await?,
+                };
+                // Answer a Matter request once its device work has finished, inline or pipelined.
+                macro_rules! complete {
+                    ($q:expr, $reply:expr, $mutation:expr, $result:expr, $dequeued:expr) => {{
+                        let q: matter_frontend::Request = $q;
+                        let reply: std::rc::Rc<std::cell::RefCell<Option<_>>> = $reply;
+                        let mutation: controls::Mutation = $mutation;
+                        let result: Result<Vec<Observation>> = $result;
+                        let dequeued: Instant = $dequeued;
+                        use matter_frontend::Operation;
+                                retire();
+                                if !mutation.current() {
+                                    // All state for the previous membership, including uncertain writes, has been retired.
+                                    if let Some(reply) = reply.borrow_mut().take() {
+                                        let _ = reply.send(Err(matter_frontend::CommandError::Busy));
+                                    }
+                                    continue;
+                                }
+                                // Tuya confirmation already uses its read-all query. Do not follow
+                                // failure with a standard-cluster read or another mutation.
+                                if !routes.tuya.0.contains_key(&q.endpoint) {
+                                    refresh::reconcile(
+                                        &mut pending_reads,
+                                        q.endpoint,
+                                        q.operation,
+                                        mutation.state(),
+                                        result.as_deref().ok(),
+                                    );
+                                }
+                                if mutation.state() == controls::MutationState::MayHaveApplied
+                                    && routes.lighting.contains_key(&q.endpoint)
+                                    && matches!(q.operation, Operation::Power(_) | Operation::Lighting(_))
+                                {
+                                    pending_reads.insert((q.endpoint, refresh::Function::Lighting));
+                                    if matches!(
+                                        q.operation,
+                                        Operation::Lighting(
+                                            matter_frontend::LightingCommand::RecallGlobalScene
+                                                | matter_frontend::LightingCommand::OffWithEffect { .. }
+                                        )
+                                    ) {
+                                        if routes.kinds[&q.endpoint].dimmable() {
+                                            pending_reads.insert((q.endpoint, refresh::Function::Level));
+                                        }
+                                        if routes.kinds[&q.endpoint].color().is_some() {
+                                            pending_reads.insert((q.endpoint, refresh::Function::Color));
+                                        }
+                                    }
+                                }
+                                if mutation.state() == controls::MutationState::MayHaveApplied
+                                    && let Some(since) = mutation.uncertain_since()
+                                {
+                                    let affected = refresh::affected(&routes,q.endpoint,q.operation);
+                                    tx.send_modify(|s| {
+                                        latest.borrow_mut().invalidate_older(s, affected, since, since);
+                                    });
+                                }
+                                if let Some(since) = mutation.admitted_at() {
+                                    for (endpoint, projection, command) in tuya_cover::targets(&routes.tuya, q.endpoint, q.operation) {
+                                        let updates = if result.is_err() && mutation.state() == controls::MutationState::MayHaveApplied {
+                                            projection.cover.as_ref().unwrap().borrow_mut().uncertain(since, Instant::now())
+                                        } else if result.is_ok() && matches!(q.operation, Operation::Configure { .. }) {
+                                            projection.cover.as_ref().unwrap().borrow_mut().accepted(command, tuya_cover::Acceptance { sent: since, received: Instant::now() })
+                                        } else { Vec::new() };
+                                        tx.send_modify(|s| { let mut latest = latest.borrow_mut(); for observation in updates {latest.merge(s, endpoint, observation);} });
+                                    }
+                                }
+                                if let Ok(ref updates) = result {
+                                    let received = Instant::now();
+                                    if let Some((function, delay)) =
+                                        refresh::transition(q.operation, updates)
+                                    {
+                                        let key = (q.endpoint, function);
+                                        transitions.remove(&key);
+                                        if let Some(delay) = delay {
+                                            transitions.insert(key, received + delay);
+                                        }
+                                    }
+                                    // Configuration getters return their correlated reply directly.
+                                    // Publishing that read as a report would refresh its own
+                                    // subscription and create a read/notify feedback loop.
+                                    if !matches!(q.operation, Operation::ReadStartup { .. }) {
+                                        tx.send_modify(|s| {
+                                            let mut latest = latest.borrow_mut();
+                                            for &observation in updates {
+                                                latest.merge(s, q.endpoint, observation);
+                                            }
+                                        });
+                                    }
+                                }
+                                let receipt = result
+                                    .map(|updates| matter_frontend::Receipt {
+                                        revision: tx.borrow().revision(),
+                                        confirmed: updates
+                                            .into_iter()
+                                            .map(|o| ((q.endpoint, o.cluster, o.attr), o.value))
+                                            .collect(),
+                                    })
+                                    .map_err(|error| {
+                                        error
+                                            .downcast_ref::<matter_frontend::CommandError>()
+                                            .copied()
+                                            .unwrap_or(matter_frontend::CommandError::Failure)
+                                    });
+                                log::info!(
+                                    target: "latency",
+                                    "command {} {:?}: queued {} us, sent after {} us, done after {} us{}",
+                                    q.endpoint,
+                                    q.operation,
+                                    dequeued.saturating_duration_since(q.submitted).as_micros(),
+                                    mutation
+                                        .admitted_at()
+                                        .map_or(0, |at| at.saturating_duration_since(dequeued).as_micros()),
+                                    dequeued.elapsed().as_micros(),
+                                    if receipt.is_err() { " (failed)" } else { "" }
+                                );
+                                if let Some(reply) = reply.borrow_mut().take() {
+                                    let _ = reply.send(receipt);
+                                }
+                    }};
+                }
+                match activity {
                     device_reports::Activity::Report(report) => handle(&report)?,
                     device_reports::Activity::Wake(None) => retire(),
                     device_reports::Activity::Wake(Some(refresh::Work::Request(Some(request)))) => {
                         let q: matter_frontend::Request = request;
                         let dequeued = Instant::now();
+                        if endpoint_peers.get(&q.endpoint).is_some_and(|ieee| busy.contains(ieee)) {
+                            deferred.push_back(q);
+                            continue;
+                        }
                         if q.reply.is_closed()
                             || q.deadline <= Instant::now()
                             || q.permit.as_ref().is_some_and(|p| !p.current())
@@ -812,6 +968,47 @@ async fn main() -> Result<()> {
                             let projection = tx.clone();
                             let endpoint = q.endpoint;
                             mutation.on_admission(move |at| projection.send_modify(|s| s.mark_transition(endpoint,0x300,at)));
+                        }
+                        if let Some(job) = pipeline::job(&routes, &q) {
+                            let ieee = endpoint_peers.get(&q.endpoint).copied();
+                            if let Some(ieee) = ieee {
+                                busy.insert(ieee);
+                            }
+                            let mut q = q;
+                            let reply = std::rc::Rc::new(std::cell::RefCell::new(Some(std::mem::replace(
+                                &mut q.reply,
+                                tokio::sync::oneshot::channel().0,
+                            ))));
+                            // A controller's own command is answered once the radio has sent it.
+                            // Controllers switch a room one light at a time, each after the last
+                            // answer, so waiting for the device here adds up across the room. The
+                            // device's answer and read-back still follow, and what the device
+                            // reads back is reported as state. A scene keeps its receipt of
+                            // confirmed values.
+                            if q.permit.is_none() {
+                                let early = reply.clone();
+                                let revision = tx.borrow().revision();
+                                let (endpoint, operation) = (q.endpoint, q.operation);
+                                mutation.on_sent(move || {
+                                    log::info!(
+                                        target: "latency",
+                                        "command {endpoint} {operation:?}: answered on send after {} us",
+                                        dequeued.elapsed().as_micros()
+                                    );
+                                    if let Some(reply) = early.borrow_mut().take() {
+                                        let _ = reply.send(Ok(matter_frontend::Receipt {
+                                            revision,
+                                            confirmed: Vec::new(),
+                                        }));
+                                    }
+                                });
+                            }
+                            let deadline = q.deadline;
+                            pipeline::start(async move {
+                                let result = job.run(deadline, &mut mutation).await;
+                                pipeline::Outcome { request: q, reply, mutation, result, dequeued, ieee }
+                            });
+                            continue;
                         }
                         let result = match q.operation {
                             Operation::SelectMode(value) => {
@@ -1125,111 +1322,22 @@ async fn main() -> Result<()> {
                             }
                             _ => Err(anyhow::anyhow!("unbound Matter control")),
                         };
-                        retire();
-                        if !mutation.current() {
-                            // All state for the previous membership, including uncertain writes, has been retired.
-                            let _ = q.reply.send(Err(matter_frontend::CommandError::Busy));
-                            continue;
-                        }
-                        // Tuya confirmation already uses its read-all query. Do not follow
-                        // failure with a standard-cluster read or another mutation.
-                        if !routes.tuya.0.contains_key(&q.endpoint) {
-                            refresh::reconcile(
-                                &mut pending_reads,
-                                q.endpoint,
-                                q.operation,
-                                mutation.state(),
-                                result.as_deref().ok(),
-                            );
-                        }
-                        if mutation.state() == controls::MutationState::MayHaveApplied
-                            && routes.lighting.contains_key(&q.endpoint)
-                            && matches!(q.operation, Operation::Power(_) | Operation::Lighting(_))
-                        {
-                            pending_reads.insert((q.endpoint, refresh::Function::Lighting));
-                            if matches!(
-                                q.operation,
-                                Operation::Lighting(
-                                    matter_frontend::LightingCommand::RecallGlobalScene
-                                        | matter_frontend::LightingCommand::OffWithEffect { .. }
-                                )
-                            ) {
-                                if routes.kinds[&q.endpoint].dimmable() {
-                                    pending_reads.insert((q.endpoint, refresh::Function::Level));
-                                }
-                                if routes.kinds[&q.endpoint].color().is_some() {
-                                    pending_reads.insert((q.endpoint, refresh::Function::Color));
-                                }
+                        let mut q = q;
+                        let reply = std::rc::Rc::new(std::cell::RefCell::new(Some(std::mem::replace(
+                            &mut q.reply,
+                            tokio::sync::oneshot::channel().0,
+                        ))));
+                        complete!(q, reply, mutation, result, dequeued);
+                    }
+                    device_reports::Activity::Wake(Some(refresh::Work::Pipeline)) => {
+                        pipeline::serve(&mut radio, &directory, &mut sequence).await;
+                        pipeline::sweep(&radio, &directory);
+                        while let Some(o) = pipeline::finished() {
+                            if let Some(ieee) = o.ieee {
+                                busy.remove(&ieee);
                             }
+                            complete!(o.request, o.reply, o.mutation, o.result, o.dequeued);
                         }
-                        if mutation.state() == controls::MutationState::MayHaveApplied
-                            && let Some(since) = mutation.uncertain_since()
-                        {
-                            let affected = refresh::affected(&routes,q.endpoint,q.operation);
-                            tx.send_modify(|s| {
-                                latest.borrow_mut().invalidate_older(s, affected, since, since);
-                            });
-                        }
-                        if let Some(since) = mutation.admitted_at() {
-                            for (endpoint, projection, command) in tuya_cover::targets(&routes.tuya, q.endpoint, q.operation) {
-                                let updates = if result.is_err() && mutation.state() == controls::MutationState::MayHaveApplied {
-                                    projection.cover.as_ref().unwrap().borrow_mut().uncertain(since, Instant::now())
-                                } else if result.is_ok() && matches!(q.operation, Operation::Configure { .. }) {
-                                    projection.cover.as_ref().unwrap().borrow_mut().accepted(command, tuya_cover::Acceptance { sent: since, received: Instant::now() })
-                                } else { Vec::new() };
-                                tx.send_modify(|s| { let mut latest = latest.borrow_mut(); for observation in updates {latest.merge(s, endpoint, observation);} });
-                            }
-                        }
-                        if let Ok(ref updates) = result {
-                            let received = Instant::now();
-                            if let Some((function, delay)) =
-                                refresh::transition(q.operation, updates)
-                            {
-                                let key = (q.endpoint, function);
-                                transitions.remove(&key);
-                                if let Some(delay) = delay {
-                                    transitions.insert(key, received + delay);
-                                }
-                            }
-                            // Configuration getters return their correlated reply directly.
-                            // Publishing that read as a report would refresh its own
-                            // subscription and create a read/notify feedback loop.
-                            if !matches!(q.operation, Operation::ReadStartup { .. }) {
-                                tx.send_modify(|s| {
-                                    let mut latest = latest.borrow_mut();
-                                    for &observation in updates {
-                                        latest.merge(s, q.endpoint, observation);
-                                    }
-                                });
-                            }
-                        }
-                        let receipt = result
-                            .map(|updates| matter_frontend::Receipt {
-                                revision: tx.borrow().revision(),
-                                confirmed: updates
-                                    .into_iter()
-                                    .map(|o| ((q.endpoint, o.cluster, o.attr), o.value))
-                                    .collect(),
-                            })
-                            .map_err(|error| {
-                                error
-                                    .downcast_ref::<matter_frontend::CommandError>()
-                                    .copied()
-                                    .unwrap_or(matter_frontend::CommandError::Failure)
-                            });
-                        log::info!(
-                            target: "latency",
-                            "command {} {:?}: queued {} us, sent after {} us, done after {} us{}",
-                            q.endpoint,
-                            q.operation,
-                            dequeued.saturating_duration_since(q.submitted).as_micros(),
-                            mutation
-                                .admitted_at()
-                                .map_or(0, |at| at.saturating_duration_since(dequeued).as_micros()),
-                            dequeued.elapsed().as_micros(),
-                            if receipt.is_err() { " (failed)" } else { "" }
-                        );
-                        let _ = q.reply.send(receipt);
                     }
                     device_reports::Activity::Wake(Some(refresh::Work::Request(None))) => return Ok(()),
                     device_reports::Activity::Wake(Some(
@@ -1449,16 +1557,26 @@ async fn main() -> Result<()> {
             }
         };
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::pin!(server);
+        let mut served = false;
         let result = tokio::select! {
             ()=motion_expiry=>unreachable!(),
             ()=checkpoint=>unreachable!(),
             result=receive=>result,
-            result=server=>result,
+            result=&mut server=>{ served = true; result },
             result=controller.finished()=>result,
             _=term.recv()=>Ok(()),
             result=tokio::signal::ctrl_c()=>Ok(result?),
         };
         state_writer.finish(tx.borrow().clone());
+        // Close the controllers' sessions before going, so each opens a new
+        // one with its next command instead of retrying one this process held.
+        if !served {
+            matter_frontend::stop();
+            if let Err(e) = server.await {
+                eprintln!("Matter server stopped with an error: {e:#}");
+            }
+        }
         result
     }
     .await;

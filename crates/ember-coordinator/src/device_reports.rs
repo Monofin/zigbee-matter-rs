@@ -12,7 +12,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Instant,
 };
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 mod reverse;
 
 pub struct Report {
@@ -58,6 +58,16 @@ pub struct Directory {
     announced: Announcements,
     outcomes: RefCell<Outcomes>,
     progress: watch::Sender<u64>,
+    discoveries: RefCell<Vec<Discovery>>,
+}
+
+/// A network-address request on the air. Its answer is matched as frames
+/// arrive, wherever the radio is being read, so the lookup holds no radio wait.
+struct Discovery {
+    ieee: u64,
+    seq: u8,
+    guard: crate::ash::SenderGuard,
+    waiters: Vec<oneshot::Sender<Result<Member>>>,
 }
 
 /// Recent stack completions for host transmissions and ZDO responses, so a
@@ -85,6 +95,7 @@ impl Default for Directory {
             announced: Arc::default(),
             outcomes: RefCell::default(),
             progress: watch::channel(0).0,
+            discoveries: RefCell::default(),
         }
     }
 }
@@ -143,6 +154,7 @@ pub(crate) async fn decode(
             .reverse
             .borrow_mut()
             .response(radio, &cb, source, directory)?;
+        directory.discovered(radio, &msg, source, cb.received)?;
         return directory.recovered(radio, &interested).await;
     }
     if !application_input(&msg)
@@ -513,14 +525,55 @@ impl Directory {
         }
     }
 
+    /// Resolve `ieee` to a current member, discovering its address on the
+    /// network if neither the directory nor the adapter knows it. Reports that
+    /// arrive meanwhile go to `other`.
     pub async fn resolve(
-        &mut self,
+        &self,
         radio: &mut Ezsp<'_>,
         ieee: u64,
         sequence: &mut u8,
         until: std::time::Instant,
         other: &mut impl FnMut(&Report) -> Result<()>,
     ) -> Result<Member> {
+        if let Some(m) = self.lookup(radio, ieee).await? {
+            return Ok(m);
+        }
+        anyhow::ensure!(
+            std::time::Instant::now() < until,
+            "address resolution expired"
+        );
+        let (reply, mut answer) = oneshot::channel();
+        self.discover(radio, ieee, sequence, reply).await;
+        loop {
+            match answer.try_recv() {
+                Ok(member) => return member,
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    anyhow::bail!("address discovery abandoned")
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {}
+            }
+            anyhow::ensure!(
+                std::time::Instant::now() < until,
+                "address discovery expired"
+            );
+            let (activity, source) = radio
+                .input_or(tokio::time::sleep_until(until.into()))
+                .await
+                .map_err(|e| anyhow::anyhow!("radio callback: {e:?}"))?;
+            let Next::Callback(cb) = activity else {
+                anyhow::bail!("address discovery expired")
+            };
+            if let Some(r) = decode(radio, cb, source, self, |_, _| true).await? {
+                other(&r)?
+            }
+            self.sweep_discoveries(radio);
+        }
+    }
+
+    /// The current member for `ieee` from the directory or the adapter's own
+    /// address table, without asking the network.
+    pub async fn lookup(&self, radio: &mut Ezsp<'_>, ieee: u64) -> Result<Option<Member>> {
         anyhow::ensure!(
             self.accepts(ieee),
             "peer is not in the configured inventory"
@@ -533,7 +586,7 @@ impl Directory {
             .get(&ieee)
             .filter(|m| m.current(radio))
         {
-            return Ok(m.clone());
+            return Ok(Some(m.clone()));
         }
         if let Some(m) = self
             .observed
@@ -541,7 +594,7 @@ impl Directory {
             .get(&ieee)
             .filter(|m| m.current(radio))
         {
-            return Ok(m.clone());
+            return Ok(Some(m.clone()));
         }
         let guard = radio.sender_guard();
         let short = u16::from_le_bytes(
@@ -561,13 +614,34 @@ impl Directory {
                 self.retire_invalid(radio, std::time::Instant::now());
                 self.record_observation(ieee, m.clone(), std::time::Instant::now());
                 self.members.borrow_mut().insert(ieee, m.clone());
-                return Ok(m);
+                return Ok(Some(m));
             }
         }
-        anyhow::ensure!(
-            std::time::Instant::now() < until && radio.sender_guard_current(&guard),
-            "address resolution expired or membership changed"
-        );
+        Ok(None)
+    }
+
+    /// Ask the network for the address of `ieee`, and send the member to
+    /// `reply` when its answer arrives. A lookup already on the air for the
+    /// same device is joined instead of broadcasting again. A refused request
+    /// is sent to `reply` as the failure.
+    pub async fn discover(
+        &self,
+        radio: &mut Ezsp<'_>,
+        ieee: u64,
+        sequence: &mut u8,
+        reply: oneshot::Sender<Result<Member>>,
+    ) {
+        self.sweep_discoveries(radio);
+        if let Some(d) = self
+            .discoveries
+            .borrow_mut()
+            .iter_mut()
+            .find(|d| d.ieee == ieee)
+        {
+            d.waiters.push(reply);
+            return;
+        }
+        let guard = radio.sender_guard();
         *sequence = sequence.wrapping_add(1);
         let seq = *sequence;
         let mut args = 0xfffd_u16.to_le_bytes().to_vec();
@@ -575,45 +649,90 @@ impl Directory {
         args.extend([0xff, 11, seq]);
         args.extend(ieee.to_le_bytes());
         args.extend([0, 0]);
-        anyhow::ensure!(
-            matches!(request(radio, 0x36, &args).await?.as_slice(), [0, _]),
-            "address request rejected"
-        );
-        loop {
-            anyhow::ensure!(
-                std::time::Instant::now() < until,
-                "address discovery expired"
-            );
-            let (activity, source) = radio
-                .input_or(tokio::time::sleep_until(until.into()))
-                .await
-                .map_err(|e| anyhow::anyhow!("radio callback: {e:?}"))?;
-            let Next::Callback(cb) = activity else {
-                anyhow::bail!("address discovery expired")
+        match request(radio, 0x36, &args).await {
+            Ok(status) if matches!(status.as_slice(), [0, _]) => {
+                self.discoveries.borrow_mut().push(Discovery {
+                    ieee,
+                    seq,
+                    guard,
+                    waiters: vec![reply],
+                })
+            }
+            Ok(_) => {
+                let _ = reply.send(Err(anyhow::anyhow!("address request rejected")));
+            }
+            Err(e) => {
+                let _ = reply.send(Err(e));
+            }
+        }
+    }
+
+    /// Network-address requests still waiting for an answer.
+    pub fn discoveries(&self) -> usize {
+        self.discoveries.borrow().len()
+    }
+
+    /// Forget lookups nobody waits for any more, and fail those that the
+    /// serial session or membership has moved past.
+    pub fn sweep_discoveries(&self, radio: &Ezsp<'_>) {
+        self.discoveries.borrow_mut().retain_mut(|d| {
+            d.waiters.retain(|w| !w.is_closed());
+            if d.waiters.is_empty() {
+                return false;
+            }
+            if !radio.sender_guard_current(&d.guard) {
+                for w in d.waiters.drain(..) {
+                    let _ = w.send(Err(anyhow::anyhow!(
+                        "membership changed during address discovery"
+                    )));
+                }
+                return false;
+            }
+            true
+        });
+    }
+
+    fn discovered(
+        &self,
+        radio: &mut Ezsp<'_>,
+        msg: &crate::received_frame::Incoming<'_>,
+        source: Option<u64>,
+        received: Instant,
+    ) -> Result<()> {
+        self.sweep_discoveries(radio);
+        let found = {
+            let mut discoveries = self.discoveries.borrow_mut();
+            let Some(i) = discoveries.iter().position(|d| {
+                confirmed_node(msg, source, d.ieee, d.seq)
+                    .is_some_and(|node| radio.adapter_mapping(d.ieee, node))
+            }) else {
+                return Ok(());
             };
-            anyhow::ensure!(
-                radio.sender_guard_current(&guard),
-                "membership changed during address discovery"
-            );
-            if cb.id == 0x45
-                && let Ok(msg) = incoming(&cb.payload)
-                && let Some(node) = confirmed_node(&msg, source, ieee, seq)
-                && radio.adapter_mapping(ieee, node)
-            {
-                let m = Member(radio.destination(ieee, node)?, cb.received);
+            discoveries.swap_remove(i)
+        };
+        let node = confirmed_node(msg, source, found.ieee, found.seq).expect("matched above");
+        let member = radio
+            .destination(found.ieee, node)
+            .map(|target| Member(target, received))
+            .and_then(|m| {
                 anyhow::ensure!(
                     m.current(radio),
                     "assignment changed during address discovery"
                 );
-                self.retire_invalid(radio, std::time::Instant::now());
-                self.record_observation(ieee, m.clone(), std::time::Instant::now());
-                self.members.borrow_mut().insert(ieee, m.clone());
-                return Ok(m);
-            }
-            if let Some(r) = decode(radio, cb, source, self, |_, _| true).await? {
-                other(&r)?
-            }
+                Ok(m)
+            });
+        if let Ok(m) = &member {
+            self.retire_invalid(radio, std::time::Instant::now());
+            self.record_observation(found.ieee, m.clone(), std::time::Instant::now());
+            self.members.borrow_mut().insert(found.ieee, m.clone());
         }
+        for w in found.waiters {
+            let _ = w.send(match &member {
+                Ok(m) => Ok(m.clone()),
+                Err(e) => Err(anyhow::anyhow!("{e:#}")),
+            });
+        }
+        Ok(())
     }
 }
 #[derive(Clone)]

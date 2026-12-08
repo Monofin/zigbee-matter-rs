@@ -45,8 +45,7 @@ pub async fn query(
         .and_then(|ports| ports.iter().find(|p| supported(p)))
         .ok_or_else(|| anyhow::anyhow!("Tuya startup query is not supported for this endpoint"))?;
     ensure!(Instant::now() < until, "expired Tuya startup query");
-    let member = directory
-        .resolve(radio, projection.peer.0, sequence, until, other)
+    let member = crate::controls::resolve(radio, directory, projection.peer.0, sequence, until, other)
         .await?;
     ensure!(
         Instant::now() < until && member.current(radio),

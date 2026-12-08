@@ -107,7 +107,7 @@ pub async fn read(
         }
         Function::Identify => {
             let peer = routes.identify_peers[&ep];
-            let member = directory.resolve(radio, peer.0, seq, until, other).await?;
+            let member = crate::controls::resolve(radio, directory, peer.0, seq, until, other).await?;
             let raw = controls::read_attr(
                 radio,
                 directory,
@@ -249,6 +249,8 @@ pub enum Work {
     Request(Option<matter_frontend::Request>),
     Refresh((u16, Function)),
     Reconcile((u16, Function)),
+    /// A pipelined command needs the radio, or has finished.
+    Pipeline,
 }
 
 type Key = (u16, Function);

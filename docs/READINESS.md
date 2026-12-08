@@ -82,8 +82,37 @@ its complete state to a new directory and restarts over that copy. Two existing
 controllers reconnect using their previous credentials. The overload test spans
 two controllers and eight endpoint commands per burst. The Linux bridge builds
 with 16 concurrent Matter responders and up to 16 exchanges per session; the
-Zigbee owner serializes radio transactions and keeps a bounded admission queue.
-Those are implementation capacity choices. Measure latency on the real mesh
+Zigbee owner keeps a bounded admission queue. Those are implementation capacity
+choices.
+
+On/Off, Level Control and Color Control commands to lamps and outlets are
+pipelined: each runs as its own transaction, the radio loop sends its frames as
+soon as they are ready and routes each correlated response back to it, so
+commands to different devices are in flight together. A device still receives
+its commands in the order they arrived: a later request for a device with a
+command in flight waits for it. A controller's own command is answered as soon
+as the radio has sent it, because Apple Home switches a room one accessory at a
+time and waits for each answer before sending the next: answering on the
+device's acknowledgement added every light's mesh round trip to the room's total
+(about 2.2 s for eight Lounge lights on Daniels, with two lights near 0.7 s
+each). The device's acknowledgement and readback still follow, and the readback
+is reported as attribute state, so a light that ignores the command shows its
+real state again. Scene recall keeps waiting for its confirmed readback. Toggle no longer
+reads the state before sending, so it reports whatever state the device reads
+back. Other requests (settings, Tuya datapoints, covers, climate, Identify and
+emulated Lighting) still run one at a time; pipelined commands keep going while
+one of those waits for its device, including while it discovers a device's
+network address. An address discovery no longer holds the radio loop: the
+answer is matched as frames arrive and handed to the command waiting for it, so
+the first command to a quiet device after a restart delays only itself.
+
+At startup the bridge reads how many unicasts awaiting acknowledgement and
+broadcasts the adapter holds (a Sonoff Dongle-M reports 128 and 30) and logs it.
+Pipelined commands keep within three quarters of the unicasts and a quarter of
+the broadcast table; a command over the limit stays queued until a frame on the
+air is answered or its command gives up, and since a controller is answered
+only once its command is sent, the controller waits too. On the
+Garrus bench a Toggle is answered in about 58 ms instead of 160 ms. Measure latency on the real mesh
 before using the bench timings to set a household automation budget.
 
 To measure it, run the bridge with `RUST_LOG=latency=info` (add it to any
@@ -95,5 +124,8 @@ existing `RUST_LOG` filter). Each line on the `latency` target is one hop:
   long the oldest change in that report waited for a reporter, and how long the
   report took until the controller acknowledged its last chunk.
 - `command ep Operation: queued N us, sent after N us, done after N us`: time in
-  the admission queue, from dequeue to the first mutating Zigbee frame, and from
-  dequeue to the confirmed result.
+  the admission queue (including any wait behind an earlier command to the same
+  device), from dequeue to the first mutating Zigbee frame, and from dequeue to
+  the confirmed result.
+- `command ep Operation: answered on send after N us`: a pipelined controller
+  command, from dequeue to the radio sending it, when the controller is answered.

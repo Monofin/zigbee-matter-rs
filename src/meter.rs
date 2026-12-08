@@ -280,8 +280,7 @@ async fn request(
     until: Instant,
     other: &mut impl FnMut(&Report) -> Result<()>,
 ) -> Result<crate::observed::Reply<Vec<u8>>> {
-    let member = directory
-        .resolve(radio, probe.peer.0, seq, until, other)
+    let member = crate::controls::resolve(radio, directory, probe.peer.0, seq, until, other)
         .await?;
     let mut request = vec![0x10, 0, 0];
     for attr in attrs {

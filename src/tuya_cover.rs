@@ -310,7 +310,7 @@ pub async fn execute(
 ) -> Result<Acceptance> {
     // All semantic/range validation precedes address resolution and mutation.
     let mut frame = request(device, command, *seq)?;
-    let member = directory.resolve(radio, peer.0, seq, until, other).await?;
+    let member = crate::controls::resolve(radio, directory, peer.0, seq, until, other).await?;
     let sent = Instant::now();
     let received = crate::controls::command_ack(
         radio, directory, &member, peer, CLUSTER, &mut frame, seq, until, other, mutation,

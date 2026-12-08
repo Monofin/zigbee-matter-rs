@@ -247,8 +247,7 @@ impl Projection {
             matches!(self.kind, Kind::Outlet | Kind::OnOffLight),
             "not a Tuya On/Off function"
         );
-        let member = directory
-            .resolve(radio, self.peer.0, seq, until, other)
+        let member = crate::controls::resolve(radio, directory, self.peer.0, seq, until, other)
             .await?;
         let value = match op {
             PowerCommand::Off => 0,
@@ -755,8 +754,7 @@ impl Projection {
         let mut requests = configuration_request(self.device, id, value, *seq)?;
         ensure!(requests.len() == 1, "configuration must be one operation");
         let field = config::field(id).unwrap();
-        let member = directory
-            .resolve(radio, self.peer.0, seq, until, other)
+        let member = crate::controls::resolve(radio, directory, self.peer.0, seq, until, other)
             .await?;
         let frame = &mut requests[0].frame;
         if field.action {
