@@ -395,4 +395,28 @@ mod tests {
         );
         assert!(input.reachable(10, back + Duration::from_secs(86400), freshness));
     }
+    #[test]
+    fn a_quiet_stationary_cover_keeps_its_position_and_reachability() {
+        let at = Instant::now();
+        let freshness = Duration::from_secs(5);
+        let later = at + Duration::from_secs(6 * 3600);
+        let kinds = [(64, Kind::PositionAwareCover(crate::CoverType::Drapery))].into();
+        let mut input = Samples::new();
+        input.set_quiet([64]);
+        for (attr, value) in [(8, 100), (10, 0), (11, 10000), (14, 10000)] {
+            input.insert(
+                (64, 0x102, attr),
+                Sample {
+                    value: Some(value),
+                    received: at,
+                },
+            );
+        }
+        assert!(input.reachable(64, later, freshness));
+        assert_eq!(input.activity_deadline(at, freshness), None);
+        assert_eq!(
+            value((64, 0x102, 14), &input, &kinds, later, freshness),
+            Some(10000)
+        );
+    }
 }

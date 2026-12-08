@@ -481,15 +481,20 @@ async fn main() -> Result<()> {
         let mut cached = (0, None);
         let candidates: Vec<_> = std::iter::once(cache_places.durable.clone()).chain(cache_places.volatile.clone()).collect();
         tx.send_modify(|s| cached = cache::restore_newest(&candidates, s, &endpoint_peers, clock));
-        // A battery peer sleeps and reports only on change: its silence is not
-        // an outage. Only a membership event makes its endpoints unreachable.
+        // A battery peer sleeps and reports only on change, and a Tuya cover
+        // motor reports only when it moves: their silence is not an outage.
+        // Only a membership event makes their endpoints unreachable.
+        let change_only_covers = sources.iter()
+            .filter(|s| s.tuya.is_some() && matches!(s.kind, Kind::PositionAwareCover(_)))
+            .filter_map(|s| u64::from_str_radix(&s.ieee, 16).ok());
         let sleepy: std::collections::BTreeSet<u16> = routes.features.batteries.keys()
             .filter_map(|ep| endpoint_peers.get(ep).copied())
             .chain(sources::battery_peers(&sources, &dir))
+            .chain(change_only_covers)
             .filter_map(|ieee| peer_endpoints.get(&ieee))
             .flatten().copied().collect();
         if !sleepy.is_empty() {
-            eprintln!("{} endpoints on battery peers stay reachable until the peer leaves", sleepy.len());
+            eprintln!("{} endpoints on battery or change-only peers stay reachable until the peer leaves", sleepy.len());
             tx.send_modify(|s| s.set_quiet(sleepy));
         }
         if let (n @ 1.., Some(from)) = &cached.clone() {
