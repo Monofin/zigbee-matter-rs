@@ -26,7 +26,7 @@ pub(crate) struct Mutation {
     membership: Option<MembershipWindow>,
     permit: Option<matter_frontend::CommandPermit>,
     admission: Option<Box<dyn FnOnce(Instant)>>,
-    acknowledgement: Option<Box<dyn FnOnce()>>,
+    sent: Option<Box<dyn FnOnce()>>,
 }
 pub(crate) struct MembershipWindow {
     pub ieee: u64,
@@ -48,7 +48,7 @@ impl Mutation {
             admitted_at: None,
             permit,
             admission: None,
-            acknowledgement: None,
+            sent: None,
             membership: None,
         }
     }
@@ -69,13 +69,13 @@ impl Mutation {
     pub fn on_admission(&mut self, observe: impl FnOnce(Instant) + 'static) {
         self.admission = Some(Box::new(observe));
     }
-    /// Run `observe` once, when the device first acknowledges a command of
-    /// this mutation as accepted.
-    pub fn on_acknowledgement(&mut self, observe: impl FnOnce() + 'static) {
-        self.acknowledgement = Some(Box::new(observe));
+    /// Run `observe` once, when the radio has handed a command of this
+    /// mutation to the network.
+    pub fn on_sent(&mut self, observe: impl FnOnce() + 'static) {
+        self.sent = Some(Box::new(observe));
     }
-    pub(crate) fn acknowledged(&mut self) {
-        if let Some(observe) = self.acknowledgement.take() {
+    pub(crate) fn sent(&mut self) {
+        if let Some(observe) = self.sent.take() {
             observe();
         }
     }
@@ -115,6 +115,25 @@ pub(crate) trait Link {
         response: u8,
         until: Instant,
     ) -> Result<Reply<Vec<u8>>>;
+    /// [`Link::exchange`], calling `sent` once the frame is on its way. A link
+    /// that cannot tell when that is calls it with the response.
+    #[allow(clippy::too_many_arguments)]
+    async fn exchange_reporting_send(
+        &mut self,
+        member: &Member,
+        peer: (u64, u8),
+        cluster: u16,
+        frame: &mut [u8],
+        response: u8,
+        until: Instant,
+        sent: &mut dyn FnMut(),
+    ) -> Result<Reply<Vec<u8>>> {
+        let reply = self
+            .exchange(member, peer, cluster, frame, response, until)
+            .await?;
+        sent();
+        Ok(reply)
+    }
 }
 
 /// A [`Link`] that owns the radio for the whole transaction.
@@ -127,9 +146,15 @@ pub(crate) struct Inline<'a, 'r, F> {
 
 impl<F: FnMut(&Report) -> Result<()>> Link for Inline<'_, '_, F> {
     async fn resolve(&mut self, ieee: u64, until: Instant) -> Result<Member> {
-        self.directory
-            .resolve(self.radio, ieee, self.seq, until, self.other)
-            .await
+        resolve(
+            self.radio,
+            self.directory,
+            ieee,
+            self.seq,
+            until,
+            self.other,
+        )
+        .await
     }
     async fn exchange(
         &mut self,
@@ -181,6 +206,60 @@ pub(crate) fn answers(
     }
 }
 
+/// Resolve `ieee` to a current member. An address the directory and adapter
+/// do not know is asked of the network; while the answer is on its way,
+/// pipelined commands keep going and unrelated reports are routed.
+pub(crate) async fn resolve(
+    radio: &mut Ezsp<'_>,
+    directory: &Directory,
+    ieee: u64,
+    seq: &mut u8,
+    until: Instant,
+    other: &mut impl FnMut(&Report) -> Result<()>,
+) -> Result<Member> {
+    if let Some(member) = directory.lookup(radio, ieee).await? {
+        return Ok(member);
+    }
+    ensure!(Instant::now() < until, "address resolution expired");
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    directory.discover(radio, ieee, seq, reply).await;
+    tokio::pin!(answer);
+    enum Wake {
+        Answer(Result<Member>),
+        Abandoned,
+        Pipeline,
+        Expired,
+    }
+    loop {
+        let wake = async {
+            tokio::select! {
+                biased;
+                answer = &mut answer => match answer {
+                    Ok(member) => Wake::Answer(member),
+                    Err(_) => Wake::Abandoned,
+                },
+                _ = crate::pipeline::ready(crate::pipeline::Scope::Sends) => Wake::Pipeline,
+                _ = tokio::time::sleep_until(until.into()) => Wake::Expired,
+            }
+        };
+        match device_reports::next_or(radio, directory, |_, _| true, wake).await? {
+            Activity::Report(r) => {
+                directory.sweep_discoveries(radio);
+                if !crate::pipeline::deliver(&r) {
+                    other(&r)?;
+                }
+            }
+            Activity::Wake(Wake::Answer(member)) => return member,
+            Activity::Wake(Wake::Abandoned) => bail!("address discovery abandoned"),
+            Activity::Wake(Wake::Expired) => bail!("address discovery expired"),
+            Activity::Wake(Wake::Pipeline) => {
+                crate::pipeline::serve(radio, directory, seq).await;
+                crate::pipeline::sweep(radio, directory);
+            }
+        }
+    }
+}
+
 /// Wait only for the response to this transaction and keep routing unrelated reports.
 pub(crate) async fn exchange(
     radio: &mut Ezsp<'_>,
@@ -211,9 +290,8 @@ pub(crate) async fn exchange(
         let r = match device_reports::next_or(radio, directory, |_, _| true, wake).await? {
             Activity::Report(r) => r,
             Activity::Wake(true) => {
-                let scope = crate::pipeline::Scope::Sends;
-                crate::pipeline::serve(scope, radio, directory, seq, other).await;
-                crate::pipeline::sweep(radio);
+                crate::pipeline::serve(radio, directory, seq).await;
+                crate::pipeline::sweep(radio, directory);
                 continue;
             }
             Activity::Wake(false) => bail!("Zigbee response timed out"),
@@ -349,13 +427,14 @@ pub(crate) async fn command_ack_via(
     ensure!(Instant::now() < until, "command expired before send");
     mutation.admit()?;
     let reply = link
-        .exchange(member, peer, cluster, frame, 0x0b, until)
+        .exchange_reporting_send(member, peer, cluster, frame, 0x0b, until, &mut || {
+            mutation.sent()
+        })
         .await?;
     if matches!(reply.value.as_slice(), [cmd,status] if *cmd==frame[2] && *status!=0) {
         mutation.state = MutationState::Refused;
     }
     ensure!(reply.value == [frame[2], 0], "device rejected command");
-    mutation.acknowledged();
     Ok(reply.received)
 }
 
@@ -481,13 +560,13 @@ mod tests {
     }
 
     #[test]
-    fn acknowledgement_observer_runs_once() {
+    fn send_observer_runs_once() {
         let seen = std::rc::Rc::new(std::cell::Cell::new(0));
         let mut mutation = Mutation::new(None);
         let counter = seen.clone();
-        mutation.on_acknowledgement(move || counter.set(counter.get() + 1));
-        mutation.acknowledged();
-        mutation.acknowledged();
+        mutation.on_sent(move || counter.set(counter.get() + 1));
+        mutation.sent();
+        mutation.sent();
         assert_eq!(seen.get(), 1);
     }
 

@@ -176,7 +176,7 @@ pub async fn read(
     until: Instant,
     other: &mut impl FnMut(&Report) -> Result<()>,
 ) -> Result<Vec<Observation>> {
-    let member = directory.resolve(radio, peer.0, seq, until, other).await?;
+    let member = crate::controls::resolve(radio, directory, peer.0, seq, until, other).await?;
     read_member(
         radio,
         directory,
@@ -344,7 +344,7 @@ pub async fn execute(
     let cap = cap.into();
     // One member generation covers all reads and mutations. A rejoin
     // cannot redirect an in-flight operation to a replacement identity.
-    let member = directory.resolve(radio, peer.0, seq, until, other).await?;
+    let member = crate::controls::resolve(radio, directory, peer.0, seq, until, other).await?;
     let before = read_member(radio, directory, &member, peer, cap, seq, until, other).await?;
     let relative = match command {
         HeatCommand::Raise(amount) => Some((0, amount)),

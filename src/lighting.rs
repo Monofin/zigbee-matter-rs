@@ -282,7 +282,7 @@ pub async fn refresh(
     until: Instant,
     other: &mut impl FnMut(&Report) -> Result<()>,
 ) -> Result<Vec<Observation>> {
-    let member = directory.resolve(radio, peer.0, seq, until, other).await?;
+    let member = crate::controls::resolve(radio, directory, peer.0, seq, until, other).await?;
     collect(
         radio,
         directory,
@@ -303,7 +303,7 @@ pub async fn read_startup(
     until: Instant,
     other: &mut impl FnMut(&Report) -> Result<()>,
 ) -> Result<Vec<Observation>> {
-    let member = directory.resolve(radio, peer.0, seq, until, other).await?;
+    let member = crate::controls::resolve(radio, directory, peer.0, seq, until, other).await?;
     collect(
         radio,
         directory,
@@ -326,7 +326,7 @@ pub async fn execute(
     other: &mut impl FnMut(&Report) -> Result<()>,
     mutation: &mut Mutation,
 ) -> Result<Vec<Observation>> {
-    let member = directory.resolve(radio, peer.0, seq, until, other).await?;
+    let member = crate::controls::resolve(radio, directory, peer.0, seq, until, other).await?;
     let setting = match command {
         LightingCommand::OnTime(value) => Some((0x4001, 0x21, value.to_le_bytes().to_vec())),
         LightingCommand::OffWaitTime(value) => Some((0x4002, 0x21, value.to_le_bytes().to_vec())),

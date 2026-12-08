@@ -420,6 +420,10 @@ async fn main() -> Result<()> {
         };
         interview::register_listener(&mut radio).await?;
         coordinator::start_configured(&mut radio, network, StartupMode::Resume, config.max_children, config.tx_power_dbm).await?;
+        let capacity = coordinator::capacity(&mut radio).await?;
+        let limits = pipeline::Limits::of(capacity);
+        println!("Adapter holds {} unicasts awaiting acknowledgement and {} broadcasts; pipelined commands use up to {} and {}", capacity.unicasts, capacity.broadcasts, limits.sends, limits.discoveries);
+        pipeline::configure(limits);
         radio.enable_ias(enrollment, network).await?;
         radio.configure_services(&config.services, service_profiles)?;
         if let Some(server) = firmware {
@@ -719,7 +723,7 @@ async fn main() -> Result<()> {
             let mut busy = std::collections::BTreeSet::<u64>::new();
             let mut deferred = std::collections::VecDeque::<matter_frontend::Request>::new();
             loop {
-                pipeline::sweep(&radio);
+                pipeline::sweep(&radio, &directory);
                 retire();
                 let expired = std::mem::take(&mut *retired_refresh.borrow_mut());
                 if !expired.is_empty() {
@@ -932,17 +936,20 @@ async fn main() -> Result<()> {
                                 &mut q.reply,
                                 tokio::sync::oneshot::channel().0,
                             ))));
-                            // A controller's own command is answered once the device accepts it;
-                            // the read-back still follows and is reported as state. A scene keeps
-                            // its receipt of confirmed values.
+                            // A controller's own command is answered once the radio has sent it.
+                            // Controllers switch a room one light at a time, each after the last
+                            // answer, so waiting for the device here adds up across the room. The
+                            // device's answer and read-back still follow, and what the device
+                            // reads back is reported as state. A scene keeps its receipt of
+                            // confirmed values.
                             if q.permit.is_none() {
                                 let early = reply.clone();
                                 let revision = tx.borrow().revision();
                                 let (endpoint, operation) = (q.endpoint, q.operation);
-                                mutation.on_acknowledgement(move || {
+                                mutation.on_sent(move || {
                                     log::info!(
                                         target: "latency",
-                                        "command {endpoint} {operation:?}: acknowledged after {} us",
+                                        "command {endpoint} {operation:?}: answered on send after {} us",
                                         dequeued.elapsed().as_micros()
                                     );
                                     if let Some(reply) = early.borrow_mut().take() {
@@ -1280,8 +1287,8 @@ async fn main() -> Result<()> {
                         complete!(q, reply, mutation, result, dequeued);
                     }
                     device_reports::Activity::Wake(Some(refresh::Work::Pipeline)) => {
-                        pipeline::serve(pipeline::Scope::Loop, &mut radio, &directory, &mut sequence, &mut handle).await;
-                        pipeline::sweep(&radio);
+                        pipeline::serve(&mut radio, &directory, &mut sequence).await;
+                        pipeline::sweep(&radio, &directory);
                         while let Some(o) = pipeline::finished() {
                             if let Some(ieee) = o.ieee {
                                 busy.remove(&ieee);
@@ -1477,16 +1484,26 @@ async fn main() -> Result<()> {
             }
         };
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::pin!(server);
+        let mut served = false;
         let result = tokio::select! {
             ()=motion_expiry=>unreachable!(),
             ()=checkpoint=>unreachable!(),
             result=receive=>result,
-            result=server=>result,
+            result=&mut server=>{ served = true; result },
             result=controller.finished()=>result,
             _=term.recv()=>Ok(()),
             result=tokio::signal::ctrl_c()=>Ok(result?),
         };
         state_writer.finish(tx.borrow().clone());
+        // Close the controllers' sessions before going, so each opens a new
+        // one with its next command instead of retrying one this process held.
+        if !served {
+            matter_frontend::stop();
+            if let Err(e) = server.await {
+                eprintln!("Matter server stopped with an error: {e:#}");
+            }
+        }
         result
     }
     .await;
