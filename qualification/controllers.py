@@ -366,6 +366,10 @@ async def run():
         await verify_gangs(controllers, node, root)
         from runtime_surface import verify as verify_surface
         await verify_surface(controllers, node, root, sys.argv[1])
+        from matter_surface import verify as verify_golden
+        instance = config["instance_id"]
+        await verify_golden(controllers, node, root, pathlib.Path("/suite/golden/zigbee-fixture-surface.json"),
+                            sys.argv[1], (instance, instance[:28]))
     if 520 in eps:
         from motion_fixtures import verify as verify_motion
         await verify_motion(controllers, node, root, sys.argv[1])

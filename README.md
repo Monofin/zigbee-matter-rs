@@ -2,7 +2,7 @@
 
 A standalone Linux bridge from a local Ember Zigbee coordinator to Matter over Ethernet. One process owns the serial adapter. Each Matter fabric gets independent credentials and subscribes directly to the same devices. The bridge works without an MQTT broker.
 
-The coordinator reuses the Zigbee device catalogue, ZCL codecs and reviewed converter profiles from zigbee-bridge-rs. A catalogue match identifies a candidate. An interviewed endpoint and its supported operations determine which Matter functions can be exposed. The reusable `matter-frontend` crate handles endpoints, subscriptions and fabric storage.
+The coordinator reuses the Zigbee device catalogue, ZCL codecs and reviewed converter profiles from zigbee-bridge-rs. A catalogue match identifies a candidate. An interviewed endpoint and its supported operations determine which Matter functions can be exposed. The shared [matter-bridge-rs](https://github.com/Monofin/matter-bridge-rs) crate (used here as `matter-frontend`) handles endpoints, subscriptions and fabric storage.
 
 ## Quickstart on Linux
 

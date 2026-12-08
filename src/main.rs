@@ -1595,3 +1595,53 @@ async fn main() -> Result<()> {
     let stopped = controller.shutdown().await;
     outcome.and(stopped)
 }
+
+#[cfg(test)]
+mod tests {
+    //! Commissioning settings the shared Matter crate move must not loosen.
+    use super::*;
+    use serde_json::json;
+
+    fn check(change: impl FnOnce(&mut serde_json::Value)) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut config = json!({
+            "port":"/dev/does-not-exist", "baud":115200, "hardware_flow":false,
+            "channel":20, "pan":1234, "extended_pan":[1,2,3,4,5,6,7,8],
+            "instance_id":"0123456789abcdef0123456789abcdef", "matter_port":5540,
+            "passcode":20202021, "discriminator":1234, "freshness_seconds":30,
+            "sources":[]
+        });
+        change(&mut config);
+        validate(dir.path(), &serde_json::to_vec(&config)?, true).map(drop)
+    }
+
+    #[test]
+    fn commissioning_parameters_are_validated() {
+        check(|_| ()).unwrap();
+        for passcode in [0, 99999999, 11111111, 88888888, 12345678, 87654321] {
+            let e = check(|c| c["passcode"] = json!(passcode)).unwrap_err();
+            assert!(
+                e.to_string().contains("commissioning parameters"),
+                "{passcode}: {e}"
+            );
+        }
+        let e = check(|c| c["discriminator"] = json!(4096)).unwrap_err();
+        assert!(e.to_string().contains("commissioning parameters"));
+        for (key, value) in [
+            ("instance_id", json!("0123456789abcdef0123456789abcde")),
+            ("instance_id", json!("0123456789abcdef0123456789abcdeg")),
+            ("matter_port", json!(0)),
+        ] {
+            let e = check(|c| c[key] = value).unwrap_err();
+            assert!(
+                e.to_string().contains("instance identity or UDP port"),
+                "{key}: {e}"
+            );
+        }
+        for name in ["", "a bridge name longer than 32 bytes"] {
+            let e = check(|c| c["bridge_name"] = json!(name)).unwrap_err();
+            assert!(e.to_string().contains("bridge_name"), "{name:?}: {e}");
+        }
+        check(|c| c["bridge_name"] = json!("Zigbee Bridge (Garrus)")).unwrap();
+    }
+}
