@@ -101,7 +101,17 @@ real state again. Scene recall keeps waiting for its confirmed readback. Toggle 
 reads the state before sending, so it reports whatever state the device reads
 back. Other requests (settings, Tuya datapoints, covers, climate, Identify and
 emulated Lighting) still run one at a time; pipelined commands keep going while
-one of those waits for its device, except during an address discovery. On the
+one of those waits for its device, including while it discovers a device's
+network address. An address discovery no longer holds the radio loop: the
+answer is matched as frames arrive and handed to the command waiting for it, so
+the first command to a quiet device after a restart delays only itself.
+
+At startup the bridge reads how many unicasts awaiting acknowledgement and
+broadcasts the adapter holds (a Sonoff Dongle-M reports 128 and 30) and logs it.
+Pipelined commands keep within three quarters of the unicasts and a quarter of
+the broadcast table; a command over the limit stays queued until a frame on the
+air is answered or its command gives up, and since a controller is answered
+only once its command is sent, the controller waits too. On the
 Garrus bench a Toggle is answered in about 58 ms instead of 160 ms. Measure latency on the real mesh
 before using the bench timings to set a household automation budget.
 

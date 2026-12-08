@@ -105,7 +105,7 @@ pub async fn read(
         }
         Function::Identify => {
             let peer = routes.identify_peers[&ep];
-            let member = directory.resolve(radio, peer.0, seq, until, other).await?;
+            let member = crate::controls::resolve(radio, directory, peer.0, seq, until, other).await?;
             let raw = controls::read_attr(
                 radio,
                 directory,

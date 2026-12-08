@@ -28,7 +28,7 @@ pub(crate) async fn effect(
     mutation: &mut crate::controls::Mutation,
 ) -> Result<Vec<crate::observed::Observation>> {
     let mut frame = effect_frame(effect)?;
-    let member = directory.resolve(radio, peer.0, seq, until, other).await?;
+    let member = crate::controls::resolve(radio, directory, peer.0, seq, until, other).await?;
     command_ack(
         radio, directory, &member, peer, 3, &mut frame, seq, until, other, mutation,
     )
@@ -46,7 +46,7 @@ pub(crate) async fn execute(
     other: &mut impl FnMut(&Report) -> Result<()>,
     mutation: &mut crate::controls::Mutation,
 ) -> Result<Vec<crate::observed::Observation>> {
-    let member = directory.resolve(radio, peer.0, seq, until, other).await?;
+    let member = crate::controls::resolve(radio, directory, peer.0, seq, until, other).await?;
     let started = Instant::now();
     let [lo, hi] = seconds.to_le_bytes();
     command_ack(
