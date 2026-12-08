@@ -933,12 +933,78 @@ async fn serve_matter(
         stack.kv(store),
         (),
     );
+    tokio::pin!(run);
     tokio::select! {
         biased;
         _ = storage_failed.wait_for(|&failed| failed) => anyhow::bail!("Matter storage write failed; reopen the saved instance before serving"),
-        result = run => { result?; }
+        result = &mut run => { result?; return Ok(()); }
+        () = STOP.notified() => {}
+    }
+    // The stack keeps running while the sessions are closed: its transport
+    // sends the messages.
+    tokio::select! {
+        result = &mut run => { result?; }
+        closed = close_sessions(stack.matter(), &crypto) => {
+            eprintln!("Stopping: closed {closed} controller sessions");
+        }
     }
     Ok(())
+}
+
+static STOP: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Ask [`serve`] to close its controller sessions and return.
+///
+/// Session keys live only in memory, so a restart leaves each controller
+/// holding a session the bridge no longer has. The protocol gives the bridge no
+/// way to answer a message on such a session, and a controller only gives up on
+/// it once its retransmissions run out: Apple Home took about 30 s after a
+/// restart on 2026-12-08, trying each old session in turn. Closing every
+/// session before stopping lets each controller open a new one with its next
+/// command. Nothing can be sent after a crash or power cut.
+pub fn stop() {
+    STOP.notify_one();
+}
+
+/// Send CloseSession on every active CASE session, each handed to the socket
+/// before the next. CloseSession is not acknowledged.
+async fn close_sessions<C: rs_matter::crypto::Crypto>(
+    matter: &rs_matter::Matter<'_>,
+    crypto: C,
+) -> usize {
+    use rs_matter::session::SessionMode;
+    use rs_matter::transport::proto::sc::{SCStatusCodes, sc_write};
+    use rs_matter::transport::session::SessionState;
+    let transport = matter.transport();
+    let ids: Vec<u32> = transport.with_sessions(|sessions| {
+        sessions
+            .iter()
+            .filter(|s| {
+                s.state() == SessionState::Active
+                    && matches!(s.get_session_mode(), SessionMode::Case { .. })
+            })
+            .map(|s| s.id())
+            .collect()
+    });
+    let mut closed = 0;
+    for id in ids {
+        let Ok(mut exchange) = transport.initiate_for_session(&crypto, id) else {
+            continue;
+        };
+        if exchange
+            .send_with(|_, wb| sc_write(wb, SCStatusCodes::CloseSession, &[]))
+            .await
+            .is_err()
+        {
+            continue;
+        }
+        // The message is queued, not yet sent: the transmit slot frees once
+        // the transport has handed it to the socket.
+        if exchange.init_send().await.is_ok() {
+            closed += 1;
+        }
+    }
+    closed
 }
 
 /// Nothing has subscribed before the data model runs.

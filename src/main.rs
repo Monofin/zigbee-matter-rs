@@ -1484,16 +1484,26 @@ async fn main() -> Result<()> {
             }
         };
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::pin!(server);
+        let mut served = false;
         let result = tokio::select! {
             ()=motion_expiry=>unreachable!(),
             ()=checkpoint=>unreachable!(),
             result=receive=>result,
-            result=server=>result,
+            result=&mut server=>{ served = true; result },
             result=controller.finished()=>result,
             _=term.recv()=>Ok(()),
             result=tokio::signal::ctrl_c()=>Ok(result?),
         };
         state_writer.finish(tx.borrow().clone());
+        // Close the controllers' sessions before going, so each opens a new
+        // one with its next command instead of retrying one this process held.
+        if !served {
+            matter_frontend::stop();
+            if let Err(e) = server.await {
+                eprintln!("Matter server stopped with an error: {e:#}");
+            }
+        }
         result
     }
     .await;
