@@ -20,6 +20,8 @@ pub enum Function {
     TuyaQuery,
     /// Bridge-owned Lighting work: timers, power-on settings, republishing.
     Emulation,
+    /// Ask a receiver-on peer whether it is still there (see `alive`).
+    Alive,
 }
 
 pub fn startup(routes: &Routes) -> Vec<(u16, Function)> {
@@ -68,7 +70,7 @@ pub async fn read(
 ) -> anyhow::Result<Vec<Observation>> {
     match function {
         // The receive loop runs emulation work itself.
-        Function::Emulation => Ok(Vec::new()),
+        Function::Emulation | Function::Alive => Ok(Vec::new()),
         Function::TuyaQuery => {
             crate::tuya_startup::query(ep, &routes.tuya, radio, directory, seq, until, other)
                 .await?;

@@ -1,0 +1,276 @@
+//! Liveness for peers that keep their receiver on when idle. Silence only
+//! decides when to ask; a peer is unreachable only when the network reports
+//! that a frame to it was not delivered (no APS acknowledgement). Any later
+//! frame from it is newer evidence and brings it back.
+//!
+//! Whether a peer's receiver stays on comes from its own Node Descriptor (MAC
+//! capability "receiver on when idle"), never from its power source: a DC
+//! powered device can still sleep. Peers that sleep, or never answer, are not
+//! pinged and stay reachable until they leave the network.
+use anyhow::Result;
+use ember_coordinator::{
+    ash::Ezsp,
+    device_reports::{Directory, Report},
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::{Duration, Instant},
+};
+
+/// How long a receiver-on peer may stay quiet before we ask whether it is
+/// still there. Zigbee2MQTT's active availability default. This is only the
+/// cadence of the question; silence never marks a peer unreachable.
+pub const CHECK_AFTER: Duration = Duration::from_secs(600);
+
+const NODE_DESC_REQ: u16 = 0x0002;
+const NODE_DESC_RSP: u16 = 0x8002;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Receiver {
+    /// Receiver on when idle: ping it.
+    On,
+    /// Sleeps between polls: never ping it.
+    Sleeps,
+}
+
+#[derive(Clone, Copy)]
+pub struct Sent {
+    short: u16,
+    tag: u8,
+    at: Instant,
+}
+
+pub enum Outcome {
+    /// The peer is there (delivery acknowledged).
+    Alive(u64, Instant),
+    /// A frame to the peer was not delivered.
+    Lost(u64, Instant),
+}
+
+#[derive(Default)]
+pub struct Alive {
+    /// Zigbee endpoint used for the ping, per peer.
+    endpoints: BTreeMap<u64, u8>,
+    receiver: BTreeMap<u64, Receiver>,
+    heard: BTreeMap<u64, Instant>,
+    describing: BTreeMap<u64, Sent>,
+    /// A describe was delivered but not answered: do not ask again this run.
+    unanswered: BTreeSet<u64>,
+    /// A describe was not delivered: ask again after the next frame.
+    awaiting_frame: BTreeSet<u64>,
+    pinging: BTreeMap<u64, Sent>,
+    down: BTreeSet<u64>,
+    acknowledged: BTreeSet<u64>,
+}
+
+impl Alive {
+    pub fn new(endpoints: BTreeMap<u64, u8>) -> Self {
+        Self {
+            endpoints,
+            ..Self::default()
+        }
+    }
+    pub fn peers(&self) -> impl Iterator<Item = u64> + '_ {
+        self.endpoints.keys().copied()
+    }
+    /// A verified frame from the peer. Returns true when it was marked lost,
+    /// so its endpoints need fresh evidence of activity.
+    pub fn heard(&mut self, ieee: u64, at: Instant) -> bool {
+        if !self.endpoints.contains_key(&ieee) {
+            return false;
+        }
+        self.heard
+            .entry(ieee)
+            .and_modify(|old| *old = (*old).max(at))
+            .or_insert(at);
+        self.awaiting_frame.remove(&ieee);
+        self.down.remove(&ieee)
+    }
+    /// What to do for a peer now, and when to look at it again.
+    pub fn next(&self, ieee: u64, now: Instant) -> Step {
+        match self.receiver.get(&ieee) {
+            Some(Receiver::Sleeps) => Step::Never,
+            None if self.unanswered.contains(&ieee) => Step::Never,
+            None if self.awaiting_frame.contains(&ieee) => Step::Later(now + CHECK_AFTER),
+            None if self.describing.contains_key(&ieee) => Step::Later(now + CHECK_AFTER),
+            None => Step::Describe,
+            Some(Receiver::On) if self.pinging.contains_key(&ieee) => {
+                Step::Later(now + CHECK_AFTER)
+            }
+            Some(Receiver::On) => match self.heard.get(&ieee) {
+                Some(&seen) if seen + CHECK_AFTER > now => Step::Later(seen + CHECK_AFTER),
+                _ => Step::Ping,
+            },
+        }
+    }
+    /// Record outcomes the network has reported since the last call.
+    pub fn settle(&mut self, directory: &Directory) -> Vec<Outcome> {
+        let mut outcomes = Vec::new();
+        let described: Vec<_> = self.describing.iter().map(|(&i, &s)| (i, s)).collect();
+        for (ieee, sent) in described {
+            if let Some(body) = directory.zdo_reply(sent.short, NODE_DESC_RSP, sent.tag, sent.at) {
+                self.describing.remove(&ieee);
+                match receiver_on(&body) {
+                    Some(true) => {
+                        eprintln!("Peer {ieee:016x}: receiver on when idle; pinged when quiet");
+                        self.receiver.insert(ieee, Receiver::On);
+                    }
+                    Some(false) => {
+                        eprintln!("Peer {ieee:016x}: sleeps; reachable until it leaves");
+                        self.receiver.insert(ieee, Receiver::Sleeps);
+                    }
+                    None => {
+                        self.unanswered.insert(ieee);
+                    }
+                }
+            } else if let Some(delivered) = directory.delivery(sent.short, sent.tag, sent.at)
+                && !delivered
+            {
+                // Ask again the next time the peer is heard.
+                self.describing.remove(&ieee);
+                if self.awaiting_frame.insert(ieee) {
+                    eprintln!(
+                        "Peer {ieee:016x}: Node Descriptor request not delivered; asking again after its next frame"
+                    );
+                }
+            }
+        }
+        let pinged: Vec<_> = self.pinging.iter().map(|(&i, &s)| (i, s)).collect();
+        for (ieee, sent) in pinged {
+            if let Some(delivered) = directory.delivery(sent.short, sent.tag, sent.at) {
+                self.pinging.remove(&ieee);
+                if delivered {
+                    if self.down.remove(&ieee) {
+                        eprintln!("Peer {ieee:016x} acknowledged a ping; reachable again");
+                    } else if self.acknowledged.insert(ieee) {
+                        eprintln!("Peer {ieee:016x} acknowledged its first ping");
+                    }
+                    outcomes.push(Outcome::Alive(ieee, sent.at));
+                } else if self.heard.get(&ieee).is_none_or(|&seen| seen <= sent.at) {
+                    self.down.insert(ieee);
+                    outcomes.push(Outcome::Lost(ieee, sent.at));
+                }
+            }
+        }
+        outcomes
+    }
+    /// A delivered describe that the peer has not answered by the time it
+    /// is due again: stop asking it this run.
+    pub fn give_up_describe(&mut self, ieee: u64, directory: &Directory) {
+        if let Some(sent) = self.describing.get(&ieee)
+            && directory.delivery(sent.short, sent.tag, sent.at) == Some(true)
+        {
+            self.describing.remove(&ieee);
+            self.unanswered.insert(ieee);
+        }
+    }
+    pub fn endpoint(&self, ieee: u64) -> Option<u8> {
+        self.endpoints.get(&ieee).copied()
+    }
+    pub fn describing(&mut self, ieee: u64, sent: Sent) {
+        self.awaiting_frame.remove(&ieee);
+        self.describing.insert(ieee, sent);
+    }
+    pub fn pinging(&mut self, ieee: u64, sent: Sent) {
+        self.pinging.insert(ieee, sent);
+    }
+}
+
+/// Ask the peer for its Node Descriptor.
+pub async fn describe(
+    ieee: u64,
+    radio: &mut Ezsp<'_>,
+    directory: &mut Directory,
+    seq: &mut u8,
+    until: Instant,
+    other: &mut impl FnMut(&Report) -> Result<()>,
+) -> Result<Sent> {
+    let member = directory.resolve(radio, ieee, seq, until, other).await?;
+    let at = Instant::now();
+    let short = member.short();
+    let tag = member
+        .send_zdo(radio, NODE_DESC_REQ, &short.to_le_bytes(), seq)
+        .await?;
+    Ok(Sent { short, tag, at })
+}
+
+/// Ask the peer for its ZCL version; only the APS verdict matters.
+pub async fn ping(
+    ieee: u64,
+    endpoint: u8,
+    radio: &mut Ezsp<'_>,
+    directory: &mut Directory,
+    seq: &mut u8,
+    until: Instant,
+    other: &mut impl FnMut(&Report) -> Result<()>,
+) -> Result<Sent> {
+    let member = directory.resolve(radio, ieee, seq, until, other).await?;
+    let at = Instant::now();
+    let tag = member
+        .send(radio, endpoint, 0x0000, &mut [0x10, 0, 0, 0, 0], seq)
+        .await?;
+    Ok(Sent {
+        short: member.short(),
+        tag,
+        at,
+    })
+}
+
+pub enum Step {
+    Describe,
+    Ping,
+    Later(Instant),
+    Never,
+}
+
+/// MAC capability "receiver on when idle" from a successful Node_Desc_rsp:
+/// tsn, status, NWKAddrOfInterest, then the 13-byte Node Descriptor.
+fn receiver_on(body: &[u8]) -> Option<bool> {
+    match body {
+        [_, 0, _, _, _, _, capability, ..] if body.len() >= 4 + 13 => Some(capability & 0x08 != 0),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receiver_on_comes_from_the_mac_capability_not_the_power_source() {
+        // Router, mains: receiver on.
+        let mut router = vec![7, 0, 0x34, 0x12, 0x01, 0x40, 0x8e];
+        router.extend([0; 10]);
+        assert_eq!(receiver_on(&router), Some(true));
+        // End device that claims a mains/DC power source but sleeps.
+        let mut dc_sleeper = vec![7, 0, 0x34, 0x12, 0x02, 0x40, 0x84];
+        dc_sleeper.extend([0; 10]);
+        assert_eq!(receiver_on(&dc_sleeper), Some(false));
+        // Errors and short bodies decide nothing.
+        assert_eq!(receiver_on(&[7, 0x80, 0x34, 0x12]), None);
+        assert_eq!(receiver_on(&router[..10]), None);
+    }
+
+    #[test]
+    fn silence_only_schedules_a_question() {
+        let now = Instant::now();
+        let mut alive = Alive::new([(1, 1), (2, 1)].into());
+        alive.receiver.insert(1, Receiver::On);
+        alive.receiver.insert(2, Receiver::Sleeps);
+        assert!(matches!(alive.next(1, now), Step::Ping));
+        assert!(matches!(alive.next(2, now), Step::Never));
+        alive.heard(1, now);
+        assert!(matches!(alive.next(1, now), Step::Later(at) if at == now + CHECK_AFTER));
+        assert!(matches!(alive.next(1, now + CHECK_AFTER), Step::Ping));
+    }
+
+    #[test]
+    fn a_lost_peer_comes_back_on_its_next_frame() {
+        let now = Instant::now();
+        let mut alive = Alive::new([(1, 1)].into());
+        alive.down.insert(1);
+        assert!(alive.heard(1, now));
+        assert!(!alive.heard(1, now));
+        assert!(!alive.heard(9, now), "unknown peers are ignored");
+    }
+}

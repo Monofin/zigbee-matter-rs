@@ -82,6 +82,9 @@ pub struct Samples {
     /// normal. They become unreachable only through a network
     /// membership event (leave or retirement), never through quiet time.
     quiet: BTreeSet<u16>,
+    /// When a delivery to the endpoint's peer last failed. Any later activity
+    /// or sample is newer evidence and makes it reachable again.
+    unreachable: BTreeMap<u16, Instant>,
 }
 impl Samples {
     pub fn new() -> Self {
@@ -168,7 +171,35 @@ impl Samples {
     pub fn is_quiet(&self, endpoint: u16) -> bool {
         self.quiet.contains(&endpoint)
     }
+    /// A frame to this endpoint's peer was not delivered (no APS
+    /// acknowledgement). Values are kept; only reachability changes.
+    pub fn mark_unreachable(&mut self, endpoint: u16, at: Instant) {
+        if self
+            .unreachable
+            .get(&endpoint)
+            .is_some_and(|&old| old >= at)
+        {
+            return;
+        }
+        self.unreachable.insert(endpoint, at);
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .expect("observation revision exhausted");
+    }
+    fn heard_since(&self, endpoint: u16, at: Instant) -> bool {
+        self.activity.get(&endpoint).is_some_and(|&seen| seen > at)
+            || self
+                .values
+                .iter()
+                .any(|(&(ep, _, _), sample)| ep == endpoint && sample.received > at)
+    }
     pub fn reachable(&self, endpoint: u16, now: Instant, freshness: Duration) -> bool {
+        if let Some(&failed) = self.unreachable.get(&endpoint)
+            && !self.heard_since(endpoint, failed)
+        {
+            return false;
+        }
         if self.quiet.contains(&endpoint) {
             // Invalidation already discarded everything older than the event,
             // so anything left was heard after the peer last (re)joined.

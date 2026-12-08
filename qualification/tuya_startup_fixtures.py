@@ -34,9 +34,10 @@ async def verify(controllers, node, root, phase):
         return [row for row in map(json.loads, lines[offset:]) if row["cluster"] == 0xef00]
 
     async with asyncio.timeout(5):
-        while len(traffic()) < 3:
+        while len(traffic()) < 5:
             await asyncio.sleep(0.025)
-    expected_counts = Counter({90: 1, 93: 1, 96: 1})
+    # Curtain motors (94, 95) are asked for their position too.
+    expected_counts = Counter({90: 1, 93: 1, 94: 1, 95: 1, 96: 1})
 
     def queries_only_once():
         rows = traffic()

@@ -149,13 +149,16 @@ impl Fan<'_> {
     fn observed(&self, ep: u16) -> Result<(u8, Option<u8>), Error> {
         let seq = self.sequence(ep)?;
         let input = self.input.borrow();
-        let mode = input
-            .get(&(ep, 0x202, 0))
-            .filter(|s| s.received.elapsed() < self.freshness)
-            .and_then(|s| s.value)
-            .and_then(|v| u8::try_from(v).ok())
-            .filter(|m| seq.valid_mode(*m))
-            .ok_or(ErrorCode::InvalidState)?;
+        let mode = crate::validity::value(
+            (ep, 0x202, 0),
+            &input,
+            self.kinds,
+            Instant::now(),
+            self.freshness,
+        )
+        .and_then(|v| u8::try_from(v).ok())
+        .filter(|m| seq.valid_mode(*m))
+        .ok_or(ErrorCode::InvalidState)?;
         if mode == 5 {
             return Ok((mode, None));
         }
@@ -310,17 +313,20 @@ impl fan::ClusterAsyncHandler for Fan<'_> {
         let mut previous = BTreeMap::new();
         loop {
             let now = Instant::now();
-            let expiry = rx
-                .borrow_and_update()
-                .iter()
-                .filter(|((ep, cl, attr), s)| {
-                    *cl == 0x202
-                        && *attr == 0
-                        && matches!(self.kinds.get(ep), Some(Kind::Fan(_)))
-                        && s.received + self.freshness > now
-                })
-                .map(|(_, s)| s.received + self.freshness)
-                .min();
+            let expiry = {
+                let input = rx.borrow_and_update();
+                input
+                    .iter()
+                    .filter(|((ep, cl, attr), _)| {
+                        *cl == 0x202
+                            && *attr == 0
+                            && matches!(self.kinds.get(ep), Some(Kind::Fan(_)))
+                    })
+                    .filter_map(|(&path, s)| {
+                        crate::validity::deadline(path, s, &input, self.kinds, now, self.freshness)
+                    })
+                    .min()
+            };
             {
                 // A readback can arrive while set() is awaiting dispatch. Reconcile only
                 // after that write has committed its intent, using the newest sample.

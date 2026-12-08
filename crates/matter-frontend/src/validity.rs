@@ -434,4 +434,24 @@ mod tests {
         );
         assert_eq!(value((4, 8, 1), &input, &kinds, overnight, freshness), None);
     }
+    #[test]
+    fn a_failed_delivery_hides_a_peer_until_it_is_heard_again() {
+        let at = Instant::now();
+        let freshness = Duration::from_secs(5);
+        let mut input = Samples::new();
+        input.set_quiet([4]);
+        input.insert(
+            (4, 6, 0),
+            Sample {
+                value: Some(1),
+                received: at,
+            },
+        );
+        let lost = at + Duration::from_secs(600);
+        input.mark_unreachable(4, lost);
+        assert!(!input.reachable(4, lost, freshness));
+        assert_eq!(input[&(4, 6, 0)].value, Some(1), "values are kept");
+        input.mark_active(4, lost + Duration::from_secs(1));
+        assert!(input.reachable(4, lost + Duration::from_secs(2), freshness));
+    }
 }

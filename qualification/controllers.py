@@ -72,9 +72,16 @@ async def subscribed_updates():
             async with asyncio.timeout(6):
                 while await queue.get() != 1850:
                     pass
+        # Silence is not a network event: no expiry update follows, and the next
+        # physical report still reaches every subscriber.
+        await asyncio.sleep(config["freshness_seconds"] + 0.5)
         for queue in updates:
-            async with asyncio.timeout(8):
-                while await queue.get() != NullValue:
+            while not queue.empty():
+                assert queue.get_nowait() == 1850
+        await inject(1, 1900)
+        for queue in updates:
+            async with asyncio.timeout(6):
+                while await queue.get() != 1900:
                     pass
     finally:
         for sub in subscriptions:
@@ -89,24 +96,36 @@ async def measurements():
         (6, C.FlowMeasurement, 0x404, 30, 65535),
     ]
     async def values(expected):
+        # Poll briefly: after a restart the restored readings are valid, so an
+        # invalid report must be observed to clear them rather than assumed.
         for controller in controllers:
-            attrs = await controller.ReadAttribute(node, [
-                (ep, cluster.Attributes.MeasuredValue) for ep, cluster, *_ in cases
-            ])
-            for (ep, cluster, *_), want in zip(cases, expected, strict=True):
-                assert attrs[ep][cluster][cluster.Attributes.MeasuredValue] == want, (ep, want)
+            for attempt in range(40):
+                attrs = await controller.ReadAttribute(node, [
+                    (ep, cluster.Attributes.MeasuredValue) for ep, cluster, *_ in cases
+                ])
+                wrong = [(ep, want, attrs[ep][cluster][cluster.Attributes.MeasuredValue])
+                         for (ep, cluster, *_), want in zip(cases, expected, strict=True)
+                         if attrs[ep][cluster][cluster.Attributes.MeasuredValue] != want]
+                if not wrong:
+                    break
+                await asyncio.sleep(0.05)
+            assert not wrong, wrong
 
+    # An out-of-range humidity (10001) is discarded and keeps any previous
+    # reading (restored after a restart); the spec sentinels clear theirs.
+    hum = C.RelativeHumidityMeasurement.Attributes.MeasuredValue
+    prior = (await controllers[0].ReadAttribute(node, [(3, hum)]))[3][C.RelativeHumidityMeasurement][hum]
     for ep, _, cluster, value, invalid in cases:
         (root / "reports").write_text(f"1 {invalid} {cluster}\n")
         await asyncio.sleep(0.08)
-    await values([NullValue] * len(cases))
+    await values([prior] + [NullValue] * (len(cases) - 1))
     for ep, _, cluster, value, _ in cases:
         (root / "reports").write_text(f"1 {value} {cluster}\n")
         await asyncio.sleep(0.08)
     await values([value for _, _, _, value, _ in cases])
     await asyncio.sleep(config["freshness_seconds"] + 0.5)
-    await values([NullValue] * len(cases))
-    print("PASS humidity, illuminance, pressure, flow; invalid, fresh and expired on both fabrics", flush=True)
+    await values([value for _, _, _, value, _ in cases])  # Retained through silence.
+    print("PASS humidity, illuminance, pressure, flow; invalid, fresh and retained through silence on both fabrics", flush=True)
 
 
 async def lamp(endpoint):
@@ -178,7 +197,8 @@ async def detectors():
                 elif phase is not None:
                     assert r[boolean][boolean.Attributes.StateValue] is (not phase if ep == 7 else phase)
 
-    await check(None)
+    # After a restart the cache restores the last physical (inactive) state.
+    await check(False if sys.argv[1] == "restore" else None)
     subscriptions = []
     queues = []
     loop = asyncio.get_running_loop()
@@ -205,8 +225,8 @@ async def detectors():
         for sub in subscriptions:
             sub.Shutdown()
     await asyncio.sleep(config["freshness_seconds"] + 0.5)
-    await check(None)
-    print("PASS contact, water leak and four occupancy technologies on both fabrics; identity, polarity, expiry", flush=True)
+    await check(False)  # The last physical state survives silence.
+    print("PASS contact, water leak and four occupancy technologies on both fabrics; identity, polarity, retained through silence", flush=True)
 
 
 async def run():
@@ -267,9 +287,12 @@ async def run():
     await verify_dc_meters(controllers,node,root,sys.argv[1])
     from climate_fixtures import verify as verify_climate
     await verify_climate(controllers,node,root,sys.argv[1])
-    await both(None)
+    # After a restart the cache restores the last physical report from the
+    # previous run (1900, from subscribed_updates); silence never retired it.
+    restored = 1900 if sys.argv[1] == "restore" else None
+    await both(restored)
     await inject(2, 3000)  # Same cluster and endpoint, wrong IEEE.
-    await both(None)
+    await both(restored)
     await inject(1, 2125)
     await both(2125)
     await asyncio.sleep(3)
@@ -277,7 +300,9 @@ async def run():
     await asyncio.sleep(2)
     await both(2125)  # Past the original four-second expiry.
     await asyncio.sleep(2.5)
-    await both(None)
+    # Silence is not a network event: the last reading stays until the sensor
+    # reports again or leaves.
+    await both(2125)
     await inject(1, -100)
     await both(-100)
     await subscribed_updates()

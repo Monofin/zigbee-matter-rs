@@ -56,6 +56,8 @@ pub struct Directory {
     fixed_inventory: bool,
     reverse: RefCell<reverse::Reverse>,
     announced: Announcements,
+    outcomes: RefCell<Outcomes>,
+    progress: watch::Sender<u64>,
     discoveries: RefCell<Vec<Discovery>>,
 }
 
@@ -67,6 +69,17 @@ struct Discovery {
     guard: crate::ash::SenderGuard,
     waiters: Vec<oneshot::Sender<Result<Member>>>,
 }
+
+/// Recent stack completions for host transmissions and ZDO responses, so a
+/// caller can wait for the network's own verdict on a frame it sent.
+#[derive(Default)]
+struct Outcomes {
+    /// (destination short, message tag) -> APS delivery confirmed.
+    sent: std::collections::VecDeque<(u16, u8, bool, Instant)>,
+    /// (sender short, ZDO cluster, body).
+    zdo: std::collections::VecDeque<(u16, u16, Vec<u8>, Instant)>,
+}
+const OUTCOME_HISTORY: usize = 64;
 /// Device announcements from configured peers, oldest first, for the
 /// application to act on (for example a lamp's power-on settings).
 pub type Announcements = Arc<Mutex<Vec<(u64, Instant)>>>;
@@ -80,6 +93,8 @@ impl Default for Directory {
             fixed_inventory: false,
             reverse: RefCell::default(),
             announced: Arc::default(),
+            outcomes: RefCell::default(),
+            progress: watch::channel(0).0,
             discoveries: RefCell::default(),
         }
     }
@@ -97,6 +112,16 @@ pub(crate) async fn decode(
     // application report is permitted to update those devices.
     directory.retire_invalid(radio, cb.received);
     directory.reverse.borrow_mut().prune(radio, Instant::now());
+    if cb.id == 0x3f
+        && let [_, lo, hi, _aps @ .., tag, status, _len] = cb.payload.get(..17).unwrap_or_default()
+    {
+        directory.record_sent(
+            u16::from_le_bytes([*lo, *hi]),
+            *tag,
+            *status == 0,
+            cb.received,
+        );
+    }
     if cb.id != 0x45 {
         radio
             .dispatch_services(&cb, source)
@@ -109,6 +134,9 @@ pub(crate) async fn decode(
         return Ok(None);
     };
     if msg.aps.profile == 0 {
+        if msg.aps.cluster & 0x8000 != 0 && msg.aps.src == 0 && msg.aps.dst == 0 {
+            directory.record_zdo(msg.sender, msg.aps.cluster, msg.body, cb.received);
+        }
         if let Some(ieee) = announcement(&msg)
             && directory.accepts(ieee)
         {
@@ -394,6 +422,52 @@ impl Directory {
         self.invalidations.subscribe()
     }
 
+    fn record_sent(&self, short: u16, tag: u8, delivered: bool, at: Instant) {
+        let mut o = self.outcomes.borrow_mut();
+        if o.sent.len() == OUTCOME_HISTORY {
+            o.sent.pop_front();
+        }
+        o.sent.push_back((short, tag, delivered, at));
+        drop(o);
+        self.progress.send_modify(|n| *n = n.wrapping_add(1));
+    }
+    fn record_zdo(&self, short: u16, cluster: u16, body: &[u8], at: Instant) {
+        let mut o = self.outcomes.borrow_mut();
+        if o.zdo.len() == OUTCOME_HISTORY {
+            o.zdo.pop_front();
+        }
+        o.zdo.push_back((short, cluster, body.to_vec(), at));
+        drop(o);
+        self.progress.send_modify(|n| *n = n.wrapping_add(1));
+    }
+    /// Changes whenever a delivery outcome or ZDO response is recorded.
+    pub fn progress(&self) -> watch::Receiver<u64> {
+        self.progress.subscribe()
+    }
+    /// The stack's APS verdict on a frame sent to `short` with `tag` at or
+    /// after `since`: `Some(true)` acknowledged, `Some(false)` delivery failed.
+    pub fn delivery(&self, short: u16, tag: u8, since: Instant) -> Option<bool> {
+        self.outcomes
+            .borrow()
+            .sent
+            .iter()
+            .rev()
+            .find(|(s, t, _, at)| *s == short && *t == tag && *at >= since)
+            .map(|(_, _, ok, _)| *ok)
+    }
+    /// A ZDO response body from `short` for `cluster` whose sequence is `tsn`.
+    pub fn zdo_reply(&self, short: u16, cluster: u16, tsn: u8, since: Instant) -> Option<Vec<u8>> {
+        self.outcomes
+            .borrow()
+            .zdo
+            .iter()
+            .rev()
+            .find(|(s, c, body, at)| {
+                *s == short && *c == cluster && body.first() == Some(&tsn) && *at >= since
+            })
+            .map(|(_, _, body, _)| body.clone())
+    }
+
     /// The queue that device announcements are added to; drain it with `take`.
     pub fn announcements(&self) -> Announcements {
         self.announced.clone()
@@ -667,6 +741,10 @@ impl Member {
     pub(crate) fn destination(&self) -> &crate::ash::Destination {
         &self.0
     }
+    /// The network address this membership was verified with.
+    pub fn short(&self) -> u16 {
+        self.0.short()
+    }
     pub fn current(&self, radio: &Ezsp<'_>) -> bool {
         radio.current(&self.0)
     }
@@ -704,6 +782,49 @@ impl Member {
             0,
             seq,
             u8::try_from(payload.len())?,
+        ]);
+        args.extend_from_slice(payload);
+        let result = radio.submit_to(&self.0, &args).await?;
+        ensure!(
+            matches!(result.as_slice(), [0, _]),
+            "adapter rejected unicast"
+        );
+        Ok(seq)
+    }
+
+    /// Send a ZDO request (`payload` without its sequence byte) with APS
+    /// acknowledgement. Returns the sequence, which is also the message tag.
+    pub async fn send_zdo(
+        &self,
+        radio: &mut Ezsp<'_>,
+        cluster: u16,
+        payload: &[u8],
+        sequence: &mut u8,
+    ) -> Result<u8> {
+        use anyhow::ensure;
+        ensure!(cluster & 0x8000 == 0, "not a ZDO request");
+        let seq = (0..=255)
+            .map(|_| {
+                *sequence = sequence.wrapping_add(1);
+                *sequence
+            })
+            .find(|seq| radio.application_sequence_free(&self.0, 0, cluster, (0, 0), *seq))
+            .ok_or_else(|| anyhow::anyhow!("ZDO sequence pool busy"))?;
+        let mut args = vec![0];
+        args.extend(self.0.short().to_le_bytes());
+        args.extend(0u16.to_le_bytes());
+        args.extend(cluster.to_le_bytes());
+        args.extend([
+            0,
+            0,
+            0x40,
+            1,
+            0,
+            0,
+            0,
+            seq,
+            u8::try_from(payload.len() + 1)?,
+            seq,
         ]);
         args.extend_from_slice(payload);
         let result = radio.submit_to(&self.0, &args).await?;

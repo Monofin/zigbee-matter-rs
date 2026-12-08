@@ -143,12 +143,17 @@ async def verify(controllers, node, root, phase):
         ({}, {0x205: [0x21, 0]}, (8,)),
         (dict(omit=[0x200]), {}, (4,)),
         (dict(duplicate=[0x202]), {}, (5,)),
-        (dict(drop=True), {}, (4, 5, 8)),
+        # A lost response is not a network event: the last physical reading
+        # stays until the meter reports otherwise.
+        (dict(drop=True), {}, ()),
     ]:
         values = baseline()
         values.update({str(k): v for k, v in changes.items()})
+        print(f"dc meter case {faults} {changes}", flush=True)
         update(values, **faults)
-        await both({a: NullValue for a in unknown})
+        if not unknown:
+            await asyncio.sleep(4.5)  # Past the bench's old four-second freshness.
+        await both({a: NullValue for a in unknown} if unknown else expected(baseline()))
         values = baseline()
         update(values)
         await both(expected(values))

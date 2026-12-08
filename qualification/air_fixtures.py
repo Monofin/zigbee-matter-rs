@@ -1,5 +1,6 @@
 """Qualify numeric air measurements from paired Matter fabrics on a simulated serial network."""
 import asyncio
+import sys
 import json
 import math
 import struct
@@ -66,7 +67,8 @@ async def verify(controllers, node, root):
             assert int(view[quality][quality.Attributes.AirQuality]) == 0
             assert int(view[cluster][attr.MeasurementUnit]) == (4 if ep == 35 else 0)
             assert int(view[cluster][attr.MeasurementMedium]) == 0 and view[cluster][attr.FeatureMap] == 1
-            assert all(view[cluster][a] == NullValue for a in (
+            # Unknown on first start; a restart restores the last physical reports.
+            assert sys.argv[1] == "restore" or all(view[cluster][a] == NullValue for a in (
                 attr.MeasuredValue, attr.MinMeasuredValue, attr.MaxMeasuredValue))
 
     queues = []

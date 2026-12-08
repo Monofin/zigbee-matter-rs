@@ -54,17 +54,19 @@ async def verify(controllers,node,root,phase):
         # treating a successfully reconciled setting as an unexpected cache.
         first = next(iter(fields))
         expected = NullValue
-        if short in (90,93,96):
-            assert first == 9  # power_on_behavior is DP14 in these golden cases.
+        if short in (90,93,94,95,96):
+            # power_on_behavior is DP14 in the switch cases; curtain motors
+            # answer the read-all with their position on DP3.
+            assert first == (15 if short in (94,95) else 9)
             replies = root / "tuya-query-responses.jsonl"
             if replies.exists():
                 for reply in map(json.loads, replies.read_text().splitlines()):
-                    if reply["short"] == short:
-                        expected = reply["values"]["14"][1]
-        # After a restart the state cache may put back the last physically
-        # reported setting from the previous run, with its original age.
-        retained = {expected} | ({fields[first][3]} if phase == 'restore' and expected == NullValue else set())
-        assert await read(controllers[0],ep,first) in retained, (short, first, retained)
+                    if reply["short"] == short and str(fields[first][0]) in reply["values"]:
+                        expected = reply["values"][str(fields[first][0])][1]
+        # After a restart the state cache puts back the last physically
+        # reported setting from the previous run, whatever it was.
+        if phase != 'restore':
+            assert await read(controllers[0],ep,first) == expected, (short, first, expected)
         expected_mask=sum(1<<f for f in fields) | ((1<<17)|(1<<18) if fields is COVER else 0)
         await both(ep,0xfffc,expected_mask)
         attrs=await read(controllers[0],ep,0xfffb)
@@ -144,8 +146,8 @@ async def verify(controllers,node,root,phase):
             else:raise AssertionError('unaccepted cover action succeeded')
             assert len(writes())==before+1
         finally:(root/marker).unlink(missing_ok=True)
-    # Both fabrics receive a diagnostic update and its later unknown value.
-    # Refreshing a sibling property must not keep the old battery reading fresh.
+    # Both fabrics receive a diagnostic update. A sibling property's report
+    # neither renews nor retires the battery reading; it stays as reported.
     loop=asyncio.get_running_loop();queues=[asyncio.Queue(),asyncio.Queue()];subs=[]
     try:
         for ctrl,queue in zip(controllers,queues):
@@ -158,10 +160,11 @@ async def verify(controllers,node,root,phase):
                 while await queue.get()!=88:pass
         await asyncio.sleep(3)
         send(91,[record(9,4,0)])
-        for queue in queues:
-            async with asyncio.timeout(3):
-                while await queue.get()!=NullValue:pass
         await both(121,0,0)
+        await asyncio.sleep(1.5)
+        for queue in queues:
+            while not queue.empty():assert queue.get_nowait()==88
+        await both(121,2,88)
     finally:
         for sub in subs:sub.Shutdown()
     # A malformed aggregate does not partially update settings.

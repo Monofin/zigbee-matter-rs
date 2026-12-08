@@ -18,7 +18,8 @@ os.mkfifo(control, 0o600)
 queue = collections.deque()
 peers = Peers(directory)
 policies = {}
-radio_config = {0x19: 2, 0x11: 32}
+# 0x03 APS unicast message count and 0x2b broadcast table size are read at startup.
+radio_config = {0x19: 2, 0x11: 32, 0x03: 128, 0x2b: 30}
 tx_power = 0
 extended = bytes(range(1, 9))
 pan = b"\x34\x12"
