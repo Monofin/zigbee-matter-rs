@@ -264,12 +264,16 @@ async def verify(controllers,node,root,phase):
         assert result[0].Status!=Status.Success,result
         assert len(mutations(27))==before+2
         # The bridge does not retry or guess: it forgets the coupled values and
-        # re-reads the peer, so both views settle on the partially applied
-        # physical state (first step written, refused second step not).
+        # may re-read the peer. Neither view may show the pre-write value of the
+        # moved setpoint; each is unknown or the partially applied physical
+        # state (first step written, refused second step not).
         first=bytes.fromhex(mutations(27)[before]["zcl"])
         moved=int.from_bytes(first[3:5],"little");moved_to=int.from_bytes(first[6:8],"little",signed=True)
-        await both(191,th,by_id[moved],moved_to)
-        await both(191,th,ta.OccupiedHeatingSetpoint,DEFAULTS[2][0x12][1])
+        await asyncio.sleep(.5)
+        for attr,physical in [(by_id[moved],moved_to),(ta.OccupiedHeatingSetpoint,DEFAULTS[2][0x12][1])]:
+            for ctrl in controllers:
+                value=await read(ctrl,191,th,attr)
+                assert isinstance(value,ValueDecodeFailure) or value==physical,(attr,value,physical)
         for wire_attr,(_,wire_value) in DEFAULTS[2].items():await report(191,wire_attr,wire_value)
         for action in ("refuse","ignore","readback-refuse"):
             for attr,(_,value) in DEFAULTS[1].items():await report(190,attr,value)

@@ -96,17 +96,29 @@ async def measurements():
         (6, C.FlowMeasurement, 0x404, 30, 65535),
     ]
     async def values(expected):
+        # Poll briefly: after a restart the restored readings are valid, so an
+        # invalid report must be observed to clear them rather than assumed.
         for controller in controllers:
-            attrs = await controller.ReadAttribute(node, [
-                (ep, cluster.Attributes.MeasuredValue) for ep, cluster, *_ in cases
-            ])
-            for (ep, cluster, *_), want in zip(cases, expected, strict=True):
-                assert attrs[ep][cluster][cluster.Attributes.MeasuredValue] == want, (ep, want)
+            for attempt in range(40):
+                attrs = await controller.ReadAttribute(node, [
+                    (ep, cluster.Attributes.MeasuredValue) for ep, cluster, *_ in cases
+                ])
+                wrong = [(ep, want, attrs[ep][cluster][cluster.Attributes.MeasuredValue])
+                         for (ep, cluster, *_), want in zip(cases, expected, strict=True)
+                         if attrs[ep][cluster][cluster.Attributes.MeasuredValue] != want]
+                if not wrong:
+                    break
+                await asyncio.sleep(0.05)
+            assert not wrong, wrong
 
+    # An out-of-range humidity (10001) is discarded and keeps any previous
+    # reading (restored after a restart); the spec sentinels clear theirs.
+    hum = C.RelativeHumidityMeasurement.Attributes.MeasuredValue
+    prior = (await controllers[0].ReadAttribute(node, [(3, hum)]))[3][C.RelativeHumidityMeasurement][hum]
     for ep, _, cluster, value, invalid in cases:
         (root / "reports").write_text(f"1 {invalid} {cluster}\n")
         await asyncio.sleep(0.08)
-    await values([NullValue] * len(cases))
+    await values([prior] + [NullValue] * (len(cases) - 1))
     for ep, _, cluster, value, _ in cases:
         (root / "reports").write_text(f"1 {value} {cluster}\n")
         await asyncio.sleep(0.08)
@@ -185,7 +197,8 @@ async def detectors():
                 elif phase is not None:
                     assert r[boolean][boolean.Attributes.StateValue] is (not phase if ep == 7 else phase)
 
-    await check(None)
+    # After a restart the cache restores the last physical (inactive) state.
+    await check(False if sys.argv[1] == "restore" else None)
     subscriptions = []
     queues = []
     loop = asyncio.get_running_loop()

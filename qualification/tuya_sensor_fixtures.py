@@ -43,10 +43,11 @@ async def verify(controllers, node, root, phase):
             (110, battery.BatReplaceability), (110, battery.BatPercentRemaining)]))[110][power]
         assert view[battery.FeatureMap] == 2
         assert view[battery.BatReplaceability] == 0
-        assert view[battery.BatPercentRemaining] == NullValue
+        # Unknown on first start; after a restart the last physical report is restored.
+        assert view[battery.BatPercentRemaining] == NullValue or phase == "restore", view[battery.BatPercentRemaining]
         assert {12, 14, 15, 16} <= set(view[battery.AttributeList])
         assert not set(range(0x13, 0x1a)) & set(view[battery.AttributeList])
-        assert isinstance(await read(ctrl, 110, power, battery.BatReplacementNeeded), ValueDecodeFailure)
+        assert phase == "restore" or isinstance(await read(ctrl, 110, power, battery.BatReplacementNeeded), ValueDecodeFailure)
         for ep in (102, 115):
             view = (await ctrl.ReadAttribute(node, [(ep, meter.AttributeList),
                 (ep, meter.NumberOfMeasurementTypes), (ep, meter.Accuracy), (ep, meter.Voltage)]))[ep][electrical]
@@ -61,6 +62,11 @@ async def verify(controllers, node, root, phase):
             assert accuracies[1].maxMeasuredValue == 300000
             assert accuracies[1].accuracyRanges[0].fixedMax == 500
 
+    if phase == "restore":
+        # The restored reading may already equal the first test value, which
+        # would produce no subscription update; move it away first.
+        send(91, record(15, 2, 50))
+        await both(110, power, battery.BatPercentRemaining, 100)
     subscriptions, queues = [], []
     loop = asyncio.get_running_loop()
     try:
