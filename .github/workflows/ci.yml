@@ -65,17 +65,19 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2.1.4
         with:
           arguments: --workspace --locked --all-features
+      # Inside the workspace: the deny action runs in a container that sees
+      # the workspace but not the runner's temp directory.
       - name: Check out the pinned shared Matter crate
         run: |
           rev=$(sed -n 's/^rs-matter-node-core = { git = "https:\/\/github.com\/Monofin\/matter-bridge-rs", rev = "\([0-9a-f]*\)" }$/\1/p' Cargo.toml)
           test -n "$rev"
-          git clone --quiet https://github.com/Monofin/matter-bridge-rs "$RUNNER_TEMP/matter-bridge-rs"
-          git -C "$RUNNER_TEMP/matter-bridge-rs" checkout --quiet "$rev"
-      - run: cp deny.toml "$RUNNER_TEMP/matter-bridge-rs/vendor/rs-matter-node-core/"
+          git clone --quiet https://github.com/Monofin/matter-bridge-rs pinned-matter-bridge-rs
+          git -C pinned-matter-bridge-rs checkout --quiet "$rev"
+      - run: cp deny.toml pinned-matter-bridge-rs/vendor/rs-matter-node-core/
       - name: Vendored test dependency policy
         uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2.1.4
         with:
-          manifest-path: ${{ runner.temp }}/matter-bridge-rs/vendor/rs-matter-node-core/Cargo.toml
+          manifest-path: pinned-matter-bridge-rs/vendor/rs-matter-node-core/Cargo.toml
           arguments: >-
             --config deny.toml --locked
             --features strict-fabric-storage,groups,max-group-endpoints-per-fabric-128,max-groups-per-fabric-32,max-group-keys-per-fabric-5
