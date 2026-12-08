@@ -1418,7 +1418,10 @@ mod tests {
         check(|_| ()).unwrap();
         for passcode in [0, 99999999, 11111111, 88888888, 12345678, 87654321] {
             let e = check(|c| c["passcode"] = json!(passcode)).unwrap_err();
-            assert!(e.to_string().contains("commissioning parameters"), "{passcode}: {e}");
+            assert!(
+                e.to_string().contains("commissioning parameters"),
+                "{passcode}: {e}"
+            );
         }
         let e = check(|c| c["discriminator"] = json!(4096)).unwrap_err();
         assert!(e.to_string().contains("commissioning parameters"));
@@ -1428,7 +1431,10 @@ mod tests {
             ("matter_port", json!(0)),
         ] {
             let e = check(|c| c[key] = value).unwrap_err();
-            assert!(e.to_string().contains("instance identity or UDP port"), "{key}: {e}");
+            assert!(
+                e.to_string().contains("instance identity or UDP port"),
+                "{key}: {e}"
+            );
         }
         for name in ["", "a bridge name longer than 32 bytes"] {
             let e = check(|c| c["bridge_name"] = json!(name)).unwrap_err();
