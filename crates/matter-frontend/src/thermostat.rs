@@ -367,13 +367,16 @@ impl Thermostat<'_> {
     }
     fn observed(&self, ep: u16, attr: u32) -> Option<i16> {
         let cap = self.capabilities(ep).ok()?;
-        self.input
-            .borrow()
-            .get(&(ep, 0x201, attr))
-            .filter(|s| s.received.elapsed() < self.freshness)
-            .and_then(|s| s.value)
-            .and_then(|v| i16::try_from(v).ok())
-            .filter(|v| cap.valid_value(attr as u16, *v))
+        let path = (ep, 0x201, attr);
+        crate::validity::value(
+            path,
+            &self.input.borrow(),
+            self.kinds,
+            Instant::now(),
+            self.freshness,
+        )
+        .and_then(|v| i16::try_from(v).ok())
+        .filter(|v| cap.valid_value(attr as u16, *v))
     }
     fn value(&self, ctx: impl ReadContext) -> Result<i16, Error> {
         self.observed(ctx.attr().endpoint_id, ctx.attr().attr_id)
@@ -716,21 +719,24 @@ impl th::ClusterAsyncHandler for Thermostat<'_> {
         let mut previous = BTreeMap::new();
         loop {
             let now = Instant::now();
-            let expiry = rx
-                .borrow_and_update()
-                .iter()
-                .filter(|((ep, cl, _), s)| {
-                    *cl == 0x201
-                        && self
-                            .kinds
-                            .get(ep)
-                            .copied()
-                            .and_then(ThermostatCapabilities::from_kind)
-                            .is_some()
-                        && s.received + self.freshness > now
-                })
-                .map(|(_, s)| s.received + self.freshness)
-                .min();
+            let expiry = {
+                let input = rx.borrow_and_update();
+                input
+                    .iter()
+                    .filter(|((ep, cl, _), _)| {
+                        *cl == 0x201
+                            && self
+                                .kinds
+                                .get(ep)
+                                .copied()
+                                .and_then(ThermostatCapabilities::from_kind)
+                                .is_some()
+                    })
+                    .filter_map(|(&path, s)| {
+                        crate::validity::deadline(path, s, &input, self.kinds, now, self.freshness)
+                    })
+                    .min()
+            };
             for (&ep, &kind) in self.kinds {
                 let Some(cap) = ThermostatCapabilities::from_kind(kind) else {
                     continue;

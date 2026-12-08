@@ -104,7 +104,8 @@ async def verify(controllers, node, root):
                     pass
         await asyncio.sleep(4.5)
         for ctrl in controllers:
-            assert await read(ctrl, attr.BatVoltage) == NullValue
+            # Silence does not retire the last physical voltage.
+            assert await read(ctrl, attr.BatVoltage) == 3000
             assert await read(ctrl, attr.BatPercentRemaining) == NullValue
         send(bytes.fromhex("210020c8"))
         for ctrl in controllers:

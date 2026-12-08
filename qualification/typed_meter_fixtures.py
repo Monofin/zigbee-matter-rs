@@ -348,6 +348,7 @@ async def verify(controllers, node, root, run_phase):
     # reading stays until the meter says otherwise or leaves the network.
     save(root, values, drop=[ENERGY])
     trigger(root, values, (ENERGY,))
+    await asyncio.sleep(4.5)  # Past the bench's old four-second freshness.
     await all_values(values)
     update(values)
     await all_values(values)

@@ -146,8 +146,8 @@ async def verify(controllers,node,root,phase):
             else:raise AssertionError('unaccepted cover action succeeded')
             assert len(writes())==before+1
         finally:(root/marker).unlink(missing_ok=True)
-    # Both fabrics receive a diagnostic update and its later unknown value.
-    # Refreshing a sibling property must not keep the old battery reading fresh.
+    # Both fabrics receive a diagnostic update. A sibling property's report
+    # neither renews nor retires the battery reading; it stays as reported.
     loop=asyncio.get_running_loop();queues=[asyncio.Queue(),asyncio.Queue()];subs=[]
     try:
         for ctrl,queue in zip(controllers,queues):
@@ -160,10 +160,11 @@ async def verify(controllers,node,root,phase):
                 while await queue.get()!=88:pass
         await asyncio.sleep(3)
         send(91,[record(9,4,0)])
-        for queue in queues:
-            async with asyncio.timeout(3):
-                while await queue.get()!=NullValue:pass
         await both(121,0,0)
+        await asyncio.sleep(1.5)
+        for queue in queues:
+            while not queue.empty():assert queue.get_nowait()==88
+        await both(121,2,88)
     finally:
         for sub in subs:sub.Shutdown()
     # A malformed aggregate does not partially update settings.

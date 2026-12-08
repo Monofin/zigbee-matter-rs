@@ -23,6 +23,7 @@ pub(crate) enum MutationState {
 pub(crate) struct Mutation {
     state: MutationState,
     admitted_at: Option<Instant>,
+    uncertain_since: Option<Instant>,
     membership: Option<MembershipWindow>,
     permit: Option<matter_frontend::CommandPermit>,
     admission: Option<Box<dyn FnOnce(Instant)>>,
@@ -45,6 +46,7 @@ impl Mutation {
         Self {
             state: MutationState::NotSent,
             admitted_at: None,
+            uncertain_since: None,
             permit,
             admission: None,
             membership: None,
@@ -67,8 +69,16 @@ impl Mutation {
     pub fn on_admission(&mut self, observe: impl FnOnce(Instant) + 'static) {
         self.admission = Some(Box::new(observe));
     }
-    pub(crate) fn preserve_partial_change(&mut self) {
+    /// A refused later step cannot undo an earlier confirmed one. Physical
+    /// state observed before `step` (including that step's predecessors'
+    /// readbacks) is no longer known; reports after it still are.
+    pub(crate) fn preserve_partial_change(&mut self, step: Instant) {
         self.state = MutationState::MayHaveApplied;
+        self.uncertain_since = Some(step);
+    }
+    /// Observations older than this may not describe the device any more.
+    pub fn uncertain_since(&self) -> Option<Instant> {
+        self.uncertain_since.or(self.admitted_at)
     }
     pub(crate) fn admit(&mut self) -> Result<()> {
         if !self.current() || self.permit.as_ref().is_some_and(|p| !p.current()) {

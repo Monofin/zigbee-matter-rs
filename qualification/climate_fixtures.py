@@ -263,7 +263,13 @@ async def verify(controllers,node,root,phase):
         result=await controllers[0].WriteAttribute(node,[(191,ta.OccupiedHeatingSetpoint(2300))])
         assert result[0].Status!=Status.Success,result
         assert len(mutations(27))==before+2
-        await unknown(191,th,ta.OccupiedHeatingSetpoint);await unknown(191,th,ta.OccupiedCoolingSetpoint)
+        # The bridge does not retry or guess: it forgets the coupled values and
+        # re-reads the peer, so both views settle on the partially applied
+        # physical state (first step written, refused second step not).
+        first=bytes.fromhex(mutations(27)[before]["zcl"])
+        moved=int.from_bytes(first[3:5],"little");moved_to=int.from_bytes(first[6:8],"little",signed=True)
+        await both(191,th,by_id[moved],moved_to)
+        await both(191,th,ta.OccupiedHeatingSetpoint,DEFAULTS[2][0x12][1])
         for wire_attr,(_,wire_value) in DEFAULTS[2].items():await report(191,wire_attr,wire_value)
         for action in ("refuse","ignore","readback-refuse"):
             for attr,(_,value) in DEFAULTS[1].items():await report(190,attr,value)
@@ -309,7 +315,7 @@ async def verify(controllers,node,root,phase):
             result=await controllers[1].WriteAttribute(node,[(193,fa.FanMode(3))])
             assert result[0].Status==Status.Success,result
             await both(193,fan,fa.FanMode,3)
-        # A data-version filtered reader must see unsolicited reports and expiry.
+        # A data-version filtered reader must see unsolicited reports.
         from chip.clusters.Attribute import DataVersion
         await report(191,7,31);await both(191,th,ta.PICoolingDemand,31)
         versions=[]
@@ -326,11 +332,13 @@ async def verify(controllers,node,root,phase):
         fan_versions=[(await ctrl.ReadAttribute(node,[(193,fan)]))[193][fan][DataVersion] for ctrl in controllers]
         freshness=json.loads((root/"state"/"bench.json").read_text())["freshness_seconds"]
         await asyncio.sleep(freshness+.5)
+        # Silence is not a network event: the last physical values stay, and a
+        # data-version filtered reader sees no spurious change.
         for ctrl,old,fan_old in zip(controllers,fresh_versions,fan_versions):
-            result=(await ctrl.ReadAttribute(node,[(191,th)],dataVersionFilters=[(191,th,old)]))[191][th]
-            assert isinstance(result[ta.PICoolingDemand],ValueDecodeFailure) and result[DataVersion]!=old
-            result=(await ctrl.ReadAttribute(node,[(193,fan)],dataVersionFilters=[(193,fan,fan_old)]))[193][fan]
-            assert isinstance(result[fa.FanMode],ValueDecodeFailure) and result[DataVersion]!=fan_old
+            result=(await ctrl.ReadAttribute(node,[(191,th)]))[191][th]
+            assert result[ta.PICoolingDemand]==32 and result[DataVersion]==old,result
+            result=(await ctrl.ReadAttribute(node,[(193,fan)]))[193][fan]
+            assert result[fa.FanMode]==1 and result[DataVersion]==fan_old,result
         (root/"reports").write_text("climate-report 28 1 514 187e0a00003003\n")
         await both(193,fan,fa.FanMode,3)
         print(f"PASS {phase} native climate: cooling/auto/heat, occupied/unoccupied setpoints, bounds/calibration, running/demand/occupancy reports, both fabrics and subscriptions, refusals/unconfirmed writes, no replay, unknown recovery and auto fan sequences",flush=True)

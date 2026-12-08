@@ -158,7 +158,8 @@ async def verify(controllers,node,root,phase):
     send(91,record(3,2,46))
     await both(111,C.SoilMeasurement,C.SoilMeasurement.Attributes.SoilMoistureMeasuredValue,46)
     assert await read(controllers[0],110,C.TemperatureMeasurement,C.TemperatureMeasurement.Attributes.MeasuredValue)==-700
-    # Each physical property retains its own age, even on one Tuya MCU.
+    # Each physical property keeps its own last report, even on one Tuya MCU:
+    # a sibling DP's report neither renews nor retires it.
     queue=asyncio.Queue();loop=asyncio.get_running_loop()
     attr=C.SoilMeasurement.Attributes.SoilMoistureMeasuredValue
     sub=await controllers[1].ReadAttribute(node,[(111,attr)],reportInterval=(0,2))
@@ -169,8 +170,9 @@ async def verify(controllers,node,root,phase):
             while await queue.get()!=49:pass
         await asyncio.sleep(3)
         send(91,record(5,2,12))
-        async with asyncio.timeout(3):
-            while await queue.get()!=NullValue:pass
         await both(110,C.TemperatureMeasurement,C.TemperatureMeasurement.Attributes.MeasuredValue,1200)
+        await asyncio.sleep(1.5)  # Past the old four-second freshness of DP3.
+        while not queue.empty():assert queue.get_nowait()==49
+        assert await read(controllers[0],111,C.SoilMeasurement,attr)==49
     finally:sub.Shutdown()
     print(f"PASS {phase} Tuya: independent relays, ON/OFF/Toggle once, missing report failure and recovery, soil/temperature/radar/lux/power/energy, malformed-frame atomicity",flush=True)
