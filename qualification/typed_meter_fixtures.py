@@ -344,11 +344,11 @@ async def verify(controllers, node, root, run_phase):
     values = baseline()
     update(values)
     await all_values(values)
-    # Entire lost responses age out. No old reading is re-stamped as fresh.
+    # An entire lost response is not a network event: the last physical
+    # reading stays until the meter says otherwise or leaves the network.
     save(root, values, drop=[ENERGY])
     trigger(root, values, (ENERGY,))
-    await both((0x91, 1), NullValue)
-    await both((0x91, 2), NullValue)
+    await all_values(values)
     update(values)
     await all_values(values)
     reads = [json.loads(line) for line in (root / "typed-meter-reads.jsonl").read_text().splitlines()]

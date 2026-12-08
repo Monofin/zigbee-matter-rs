@@ -4,9 +4,9 @@ import math
 import time
 
 
-def incoming(short, endpoint, cluster, zcl, destination=1):
+def incoming(short, endpoint, cluster, zcl, destination=1, profile=0x0104):
     header = bytearray(19)
-    header[1:7] = bytes([4, 1]) + cluster.to_bytes(2, "little") + bytes([endpoint, destination])
+    header[1:7] = profile.to_bytes(2, "little") + cluster.to_bytes(2, "little") + bytes([endpoint, destination])
     header[14:16] = short.to_bytes(2, "little")
     header[18] = len(zcl)
     return bytes([0, 0x90, 1, 0x45, 0]) + header + zcl
@@ -103,6 +103,11 @@ class Peers:
         ep = args[8]
         payload = args[16:]
         assert args[15] == len(payload)
+        if int.from_bytes(args[3:5], "little") == 0 and cluster == 0x0002:
+            # Node_Desc_req: every fixture peer is a mains router whose
+            # receiver stays on when idle (MAC capability 0x8e).
+            descriptor = bytes([1, 0x40, 0x8e, 0x02, 0x10, 0x52, 0x80, 0, 0x2c, 0x80, 0, 0, 0])
+            return [incoming(short, 0, 0x8002, bytes([payload[0], 0]) + payload[1:3] + descriptor, 0, 0)]
         control, seq, cmd = payload[:3]
         body = payload[3:]
         with (self.directory / "unicast.jsonl").open("a") as ledger:

@@ -60,6 +60,7 @@ pub struct Alive {
     awaiting_frame: BTreeSet<u64>,
     pinging: BTreeMap<u64, Sent>,
     down: BTreeSet<u64>,
+    acknowledged: BTreeSet<u64>,
 }
 
 impl Alive {
@@ -127,7 +128,11 @@ impl Alive {
             {
                 // Ask again the next time the peer is heard.
                 self.describing.remove(&ieee);
-                self.awaiting_frame.insert(ieee);
+                if self.awaiting_frame.insert(ieee) {
+                    eprintln!(
+                        "Peer {ieee:016x}: Node Descriptor request not delivered; asking again after its next frame"
+                    );
+                }
             }
         }
         let pinged: Vec<_> = self.pinging.iter().map(|(&i, &s)| (i, s)).collect();
@@ -137,6 +142,8 @@ impl Alive {
                 if delivered {
                     if self.down.remove(&ieee) {
                         eprintln!("Peer {ieee:016x} acknowledged a ping; reachable again");
+                    } else if self.acknowledged.insert(ieee) {
+                        eprintln!("Peer {ieee:016x} acknowledged its first ping");
                     }
                     outcomes.push(Outcome::Alive(ieee, sent.at));
                 } else if self.heard.get(&ieee).is_none_or(|&seen| seen <= sent.at) {
