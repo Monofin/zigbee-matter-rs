@@ -85,3 +85,15 @@ with 16 concurrent Matter responders and up to 16 exchanges per session; the
 Zigbee owner serializes radio transactions and keeps a bounded admission queue.
 Those are implementation capacity choices. Measure latency on the real mesh
 before using the bench timings to set a household automation budget.
+
+To measure it, run the bridge with `RUST_LOG=latency=info` (add it to any
+existing `RUST_LOG` filter). Each line on the `latency` target is one hop:
+
+- `change ep/cluster/attr: N us after the radio frame`: from the frame's arrival
+  on the serial port to the attribute being marked changed for subscribers.
+- `report node N sub S: change waited N us, sent and acknowledged in N us`: how
+  long the oldest change in that report waited for a reporter, and how long the
+  report took until the controller acknowledged its last chunk.
+- `command ep Operation: queued N us, sent after N us, done after N us`: time in
+  the admission queue, from dequeue to the first mutating Zigbee frame, and from
+  dequeue to the confirmed result.

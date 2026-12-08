@@ -506,6 +506,8 @@ impl basic::ClusterHandler for Basic<'_> {
         Err(ErrorCode::CommandNotFound.into())
     }
     async fn run(&self, ctx: impl HandlerContext) -> Result<(), Error> {
+        // Samples restored from before this start are not radio latency.
+        let started = Instant::now();
         let mut rx = self.input.clone();
         let mut readiness =
             crate::notifications::Readiness::new(self.kinds.keys().flat_map(|&ep| {
@@ -618,6 +620,15 @@ impl basic::ClusterHandler for Basic<'_> {
                             }
                         {
                             ctx.notify_attr_changed(ep, cluster, attr);
+                            if let (Some(_), Some(sample)) = (value, input.get(&path))
+                                && sample.received >= started
+                            {
+                                log::info!(
+                                    target: "latency",
+                                    "change {ep}/{cluster:#x}/{attr:#x}: {} us after the radio frame",
+                                    sample.received.elapsed().as_micros()
+                                );
+                            }
                         }
                     }
                 }

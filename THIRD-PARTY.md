@@ -27,6 +27,18 @@ failures, stage or roll back mutations, isolate scene bookkeeping by endpoint,
 and verify physically confirmed scene values before declaring a recall valid.
 These adapted files remain Apache-2.0; they are not relicensed under MIT.
 
+## Adapted rs-matter interaction model reporters
+
+`vendor/rs-matter-im` is the Apache-2.0 package from the same pinned
+`caeeff5835ed31af12b36da3146ac55c751535c8` rs-matter revision. Its original
+copyright headers and licence are retained. The standalone manifest expands
+upstream workspace metadata; changed attributes are tracked exactly instead of
+in a fixed table that coarsens to wildcards, reports log their latency, and
+subscription reports go out from several reporters, at
+most one in flight per subscriber, so a slow subscriber does not delay the
+others. See `vendor/rs-matter-im/UPSTREAM.md`. This adaptation remains
+Apache-2.0.
+
 ## Adapted rs-matter node-core capacity
 
 `vendor/rs-matter-node-core` is the Apache-2.0 package from the same pinned
