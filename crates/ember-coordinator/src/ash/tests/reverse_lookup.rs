@@ -271,7 +271,7 @@ async fn a_concurrent_verified_lookup_releases_older_input_before_the_next_frame
     };
     let host = async {
         let mut radio = Ezsp::connect(&mut port, Duration::from_secs(2)).await?;
-        let mut directory = Directory::for_peers([ieee]);
+        let directory = Directory::for_peers([ieee]);
         let Activity::Wake(ready) =
             device_reports::next_or(&mut radio, &directory, |_, _| true, wait).await?
         else {

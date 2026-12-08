@@ -1,5 +1,5 @@
 //! Native standard colour commands and reported state for interviewed Zigbee lights.
-use crate::controls::{command_ack, exchange, read_attr, write_attr};
+use crate::controls::{Link, command_ack_via, read_attr_via, write_attr_via};
 use anyhow::{Result, ensure};
 use ember_coordinator::{
     ash::Ezsp,
@@ -20,6 +20,44 @@ use zigbee_zcl::{
 };
 
 const CLUSTER: u16 = 0x300;
+pub async fn refresh(
+    radio: &mut Ezsp<'_>,
+    dir: &Directory,
+    peer: (u64, u8),
+    features: impl Into<ColorFeatures>,
+    seq: &mut u8,
+    until: Instant,
+    other: &mut impl FnMut(&Report) -> Result<()>,
+) -> Result<Vec<crate::observed::Observation>> {
+    let mut link = crate::controls::Inline {
+        radio,
+        directory: dir,
+        seq,
+        other,
+    };
+    refresh_via(&mut link, peer, features, until).await
+}
+
+pub async fn execute(
+    radio: &mut Ezsp<'_>,
+    dir: &Directory,
+    peer: (u64, u8),
+    features: impl Into<ColorFeatures>,
+    op: ColorCommand,
+    seq: &mut u8,
+    until: Instant,
+    other: &mut impl FnMut(&Report) -> Result<()>,
+    mutation: &mut crate::controls::Mutation,
+) -> Result<Vec<crate::observed::Observation>> {
+    let mut link = crate::controls::Inline {
+        radio,
+        directory: dir,
+        seq,
+        other,
+    };
+    execute_via(&mut link, peer, features, op, until, mutation).await
+}
+
 #[cfg(test)]
 pub fn classify(report: &InterviewReport, ep: &Endpoint<'_>) -> Option<ColorLimits> {
     let features = classify_features(report, ep)?;
@@ -221,15 +259,12 @@ fn normalize_modes(features: ColorFeatures, values: &mut Vec<(AttributePath, i32
 }
 
 async fn collect(
-    radio: &mut Ezsp<'_>,
-    dir: &Directory,
+    link: &mut impl Link,
     member: &Member,
     peer: (u64, u8),
     features: ColorFeatures,
     attrs: &[(u16, u8)],
-    seq: &mut u8,
     until: Instant,
-    other: &mut impl FnMut(&Report) -> Result<()>,
 ) -> Vec<crate::observed::Observation> {
     let mut values = Vec::new();
     // Six scalar attributes keep each secured APS response unfragmented.
@@ -239,9 +274,7 @@ async fn collect(
         if Instant::now() >= until {
             break;
         }
-        if let Ok(observed) =
-            read_batch(radio, dir, member, peer, features, batch, seq, until, other).await
-        {
+        if let Ok(observed) = read_batch(link, member, peer, features, batch, until).await {
             values.extend(observed);
         }
     }
@@ -258,9 +291,7 @@ async fn collect(
             if Instant::now() >= until {
                 break;
             }
-            if let Ok(observed) =
-                read_batch(radio, dir, member, peer, features, batch, seq, until, other).await
-            {
+            if let Ok(observed) = read_batch(link, member, peer, features, batch, until).await {
                 values.extend(observed);
             }
         }
@@ -338,24 +369,20 @@ fn decode_batch(
     Ok(values)
 }
 async fn read_batch(
-    radio: &mut Ezsp<'_>,
-    dir: &Directory,
+    link: &mut impl Link,
     member: &Member,
     peer: (u64, u8),
     features: ColorFeatures,
     attrs: &[(u16, u8)],
-    seq: &mut u8,
     until: Instant,
-    other: &mut impl FnMut(&Report) -> Result<()>,
 ) -> Result<Vec<crate::observed::Observation>> {
     let mut frame = vec![0x10, 0, 0];
     for &(attr, _) in attrs {
         frame.extend(attr.to_le_bytes());
     }
-    let reply = exchange(
-        radio, dir, member, peer, CLUSTER, &mut frame, 1, seq, until, other,
-    )
-    .await?;
+    let reply = link
+        .exchange(member, peer, CLUSTER, &mut frame, 1, until)
+        .await?;
     Ok(decode_batch(features, attrs, &reply.value)?
         .into_iter()
         .map(|(attr, value)| crate::observed::Observation {
@@ -367,40 +394,23 @@ async fn read_batch(
         .collect())
 }
 
-pub async fn refresh(
-    radio: &mut Ezsp<'_>,
-    dir: &mut Directory,
+pub(crate) async fn refresh_via(
+    link: &mut impl Link,
     peer: (u64, u8),
     features: impl Into<ColorFeatures>,
-    seq: &mut u8,
     until: Instant,
-    other: &mut impl FnMut(&Report) -> Result<()>,
 ) -> Result<Vec<crate::observed::Observation>> {
     let features = features.into();
-    let m = dir.resolve(radio, peer.0, seq, until, other).await?;
-    Ok(collect(
-        radio,
-        dir,
-        &m,
-        peer,
-        features,
-        &status(features, true),
-        seq,
-        until,
-        other,
-    )
-    .await)
+    let m = link.resolve(peer.0, until).await?;
+    Ok(collect(link, &m, peer, features, &status(features, true), until).await)
 }
 
-pub async fn execute(
-    radio: &mut Ezsp<'_>,
-    dir: &mut Directory,
+pub(crate) async fn execute_via(
+    link: &mut impl Link,
     peer: (u64, u8),
     features: impl Into<ColorFeatures>,
     op: ColorCommand,
-    seq: &mut u8,
     until: Instant,
-    other: &mut impl FnMut(&Report) -> Result<()>,
     mutation: &mut crate::controls::Mutation,
 ) -> Result<Vec<crate::observed::Observation>> {
     let features = features.into();
@@ -417,7 +427,7 @@ pub async fn execute(
             "invalid startup colour temperature"
         );
     }
-    let member = dir.resolve(radio, peer.0, seq, until, other).await?;
+    let member = link.resolve(peer.0, until).await?;
     let limits = || {
         features
             .temperature
@@ -741,17 +751,7 @@ pub async fn execute(
         ColorCommand::Options(_) | ColorCommand::Startup(_) => {
             let (attr, ty, b) = match op {
                 ColorCommand::Options(value) => {
-                    let b = read_attr(
-                        radio,
-                        dir,
-                        &member,
-                        peer,
-                        (CLUSTER, 15, 0x18),
-                        seq,
-                        until,
-                        other,
-                    )
-                    .await?;
+                    let b = read_attr_via(link, &member, peer, (CLUSTER, 15, 0x18), until).await?;
                     let [old] = b.value.as_slice() else {
                         anyhow::bail!("malformed colour options")
                     };
@@ -762,30 +762,17 @@ pub async fn execute(
                 }
                 _ => unreachable!(),
             };
-            write_attr(
-                radio,
-                dir,
+            write_attr_via(
+                link,
                 &member,
                 peer,
                 (CLUSTER, attr, ty),
                 &b,
-                seq,
                 until,
-                other,
                 mutation,
             )
             .await?;
-            let confirmed = read_attr(
-                radio,
-                dir,
-                &member,
-                peer,
-                (CLUSTER, attr, ty),
-                seq,
-                until,
-                other,
-            )
-            .await?;
+            let confirmed = read_attr_via(link, &member, peer, (CLUSTER, attr, ty), until).await?;
             ensure!(confirmed.value == b, "colour setting did not read back");
             return Ok(vec![crate::observed::Observation::known(
                 u32::from(CLUSTER),
@@ -799,20 +786,14 @@ pub async fn execute(
     let cmd = Command::ColorControl(command);
     let mut frame = vec![1, 0, cmd.key().command];
     frame.extend(cmd.encode()?);
-    command_ack(
-        radio, dir, &member, peer, CLUSTER, &mut frame, seq, until, other, mutation,
-    )
-    .await?;
+    command_ack_via(link, &member, peer, CLUSTER, &mut frame, until, mutation).await?;
     Ok(collect(
-        radio,
-        dir,
+        link,
         &member,
         peer,
         features,
         &status(features, false),
-        seq,
         (Instant::now() + Duration::from_millis(800)).min(until),
-        other,
     )
     .await)
 }

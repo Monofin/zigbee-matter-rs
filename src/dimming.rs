@@ -1,5 +1,5 @@
 //! Preserve level command direction and wait for a response from the bound lamp.
-use crate::controls::{command_ack, read_attr, write_attr};
+use crate::controls::{Link, command_ack_via, read_attr_via, write_attr_via};
 use anyhow::{Result, ensure};
 use ember_coordinator::{
     ash::Ezsp,
@@ -141,31 +141,18 @@ pub fn reports(ep: u16, body: &[u8]) -> Vec<(AttributePath, i32)> {
 }
 
 async fn collect(
-    radio: &mut Ezsp<'_>,
-    directory: &Directory,
+    link: &mut impl Link,
     member: &Member,
     peer: (u64, u8),
     attrs: &[(u16, u8)],
-    seq: &mut u8,
     until: Instant,
-    other: &mut impl FnMut(&Report) -> Result<()>,
 ) -> Vec<crate::observed::Observation> {
     let mut values = Vec::new();
     for &(attr, ty) in attrs {
         if Instant::now() >= until {
             break;
         }
-        if let Ok(bytes) = read_attr(
-            radio,
-            directory,
-            member,
-            peer,
-            (8, attr, ty),
-            seq,
-            until,
-            other,
-        )
-        .await
+        if let Ok(bytes) = read_attr_via(link, member, peer, (8, attr, ty), until).await
             && let Some(v) = decode(attr, ty, &bytes.value)
         {
             values.push(crate::observed::Observation::known(
@@ -186,17 +173,7 @@ async fn collect(
             .any(|value| value.attr == 1 && value.value == Some(0))
     {
         values.retain(|value| value.attr != 0);
-        if let Ok(reply) = read_attr(
-            radio,
-            directory,
-            member,
-            peer,
-            (8, 0, 0x20),
-            seq,
-            until,
-            other,
-        )
-        .await
+        if let Ok(reply) = read_attr_via(link, member, peer, (8, 0, 0x20), until).await
             && let Some(value) = decode(0, 0x20, &reply.value)
         {
             values.push(crate::observed::Observation::known(
@@ -209,19 +186,15 @@ async fn collect(
     }
     values
 }
-pub async fn refresh(
-    radio: &mut Ezsp<'_>,
-    directory: &mut Directory,
+pub(crate) async fn refresh_via(
+    link: &mut impl Link,
     peer: (u64, u8),
     startup: bool,
-    seq: &mut u8,
     until: Instant,
-    other: &mut impl FnMut(&Report) -> Result<()>,
 ) -> Result<Vec<crate::observed::Observation>> {
-    let member = directory.resolve(radio, peer.0, seq, until, other).await?;
+    let member = link.resolve(peer.0, until).await?;
     Ok(collect(
-        radio,
-        directory,
+        link,
         &member,
         peer,
         if startup {
@@ -229,32 +202,17 @@ pub async fn refresh(
         } else {
             &ATTRIBUTES[..4]
         },
-        seq,
         until,
-        other,
     )
     .await)
 }
-pub async fn read_startup(
-    radio: &mut Ezsp<'_>,
-    directory: &mut Directory,
+pub(crate) async fn read_startup_via(
+    link: &mut impl Link,
     peer: (u64, u8),
-    seq: &mut u8,
     until: Instant,
-    other: &mut impl FnMut(&Report) -> Result<()>,
 ) -> Result<Vec<crate::observed::Observation>> {
-    let member = directory.resolve(radio, peer.0, seq, until, other).await?;
-    let reply = read_attr(
-        radio,
-        directory,
-        &member,
-        peer,
-        (8, 0x4000, 0x20),
-        seq,
-        until,
-        other,
-    )
-    .await?;
+    let member = link.resolve(peer.0, until).await?;
+    let reply = read_attr_via(link, &member, peer, (8, 0x4000, 0x20), until).await?;
     let value = decode(0x4000, 0x20, &reply.value)
         .ok_or_else(|| anyhow::anyhow!("invalid physical startup level"))?;
     Ok(vec![crate::observed::Observation::known(
@@ -264,18 +222,15 @@ pub async fn read_startup(
         reply.received,
     )])
 }
-pub async fn execute(
-    radio: &mut Ezsp<'_>,
-    directory: &mut Directory,
+pub(crate) async fn execute_via(
+    link: &mut impl Link,
     peer: (u64, u8),
     quirk: Option<zigbee_devices::lighting::LightingQuirk>,
     op: LevelCommand,
-    seq: &mut u8,
     until: Instant,
-    other: &mut impl FnMut(&Report) -> Result<()>,
     mutation: &mut crate::controls::Mutation,
 ) -> Result<Vec<crate::observed::Observation>> {
-    let member = directory.resolve(radio, peer.0, seq, until, other).await?;
+    let member = link.resolve(peer.0, until).await?;
     if let LevelCommand::Action {
         action,
         with_on_off,
@@ -302,36 +257,13 @@ pub async fn execute(
             _ => action,
         };
         let mut frame = wire(action, with_on_off, mask & 3, overrides & 3)?;
-        command_ack(
-            radio, directory, &member, peer, 8, &mut frame, seq, until, other, mutation,
-        )
-        .await?;
+        command_ack_via(link, &member, peer, 8, &mut frame, until, mutation).await?;
         // Acceptance may precede the final level by minutes. Only publish observations.
         // A slow read after acceptance must not turn an acknowledged mutation into a retryable timeout.
         let read_until = (Instant::now() + std::time::Duration::from_millis(800)).min(until);
-        let mut values = collect(
-            radio,
-            directory,
-            &member,
-            peer,
-            &ATTRIBUTES[..2],
-            seq,
-            read_until,
-            other,
-        )
-        .await;
+        let mut values = collect(link, &member, peer, &ATTRIBUTES[..2], read_until).await;
         if with_on_off
-            && let Ok(b) = read_attr(
-                radio,
-                directory,
-                &member,
-                peer,
-                (6, 0, 0x10),
-                seq,
-                read_until,
-                other,
-            )
-            .await
+            && let Ok(b) = read_attr_via(link, &member, peer, (6, 0, 0x10), read_until).await
             && let [v @ 0..=1] = b.value.as_slice()
         {
             values.push(crate::observed::Observation::known(
@@ -351,17 +283,7 @@ pub async fn execute(
     };
     // Preserve Zigbee-only option flags on this lamp.
     let value = if attr == 15 {
-        let old = read_attr(
-            radio,
-            directory,
-            &member,
-            peer,
-            (8, attr, ty),
-            seq,
-            until,
-            other,
-        )
-        .await?;
+        let old = read_attr_via(link, &member, peer, (8, attr, ty), until).await?;
         let [old] = old.value.as_slice() else {
             anyhow::bail!("malformed level options")
         };
@@ -369,30 +291,17 @@ pub async fn execute(
     } else {
         value
     };
-    write_attr(
-        radio,
-        directory,
+    write_attr_via(
+        link,
         &member,
         peer,
         (8, attr, ty),
         &[value],
-        seq,
         until,
-        other,
         mutation,
     )
     .await?;
-    let b = read_attr(
-        radio,
-        directory,
-        &member,
-        peer,
-        (8, attr, ty),
-        seq,
-        until,
-        other,
-    )
-    .await?;
+    let b = read_attr_via(link, &member, peer, (8, attr, ty), until).await?;
     ensure!(b.value == [value], "lamp did not confirm level setting");
     Ok(vec![crate::observed::Observation::known(
         8,
@@ -400,6 +309,61 @@ pub async fn execute(
         decode(attr, ty, &b.value).ok_or_else(|| anyhow::anyhow!("invalid level setting"))?,
         b.received,
     )])
+}
+
+pub async fn refresh(
+    radio: &mut Ezsp<'_>,
+    directory: &Directory,
+    peer: (u64, u8),
+    startup: bool,
+    seq: &mut u8,
+    until: Instant,
+    other: &mut impl FnMut(&Report) -> Result<()>,
+) -> Result<Vec<crate::observed::Observation>> {
+    let mut link = crate::controls::Inline {
+        radio,
+        directory,
+        seq,
+        other,
+    };
+    refresh_via(&mut link, peer, startup, until).await
+}
+
+pub async fn read_startup(
+    radio: &mut Ezsp<'_>,
+    directory: &Directory,
+    peer: (u64, u8),
+    seq: &mut u8,
+    until: Instant,
+    other: &mut impl FnMut(&Report) -> Result<()>,
+) -> Result<Vec<crate::observed::Observation>> {
+    let mut link = crate::controls::Inline {
+        radio,
+        directory,
+        seq,
+        other,
+    };
+    read_startup_via(&mut link, peer, until).await
+}
+
+pub async fn execute(
+    radio: &mut Ezsp<'_>,
+    directory: &Directory,
+    peer: (u64, u8),
+    quirk: Option<zigbee_devices::lighting::LightingQuirk>,
+    op: LevelCommand,
+    seq: &mut u8,
+    until: Instant,
+    other: &mut impl FnMut(&Report) -> Result<()>,
+    mutation: &mut crate::controls::Mutation,
+) -> Result<Vec<crate::observed::Observation>> {
+    let mut link = crate::controls::Inline {
+        radio,
+        directory,
+        seq,
+        other,
+    };
+    execute_via(&mut link, peer, quirk, op, until, mutation).await
 }
 
 #[cfg(test)]
