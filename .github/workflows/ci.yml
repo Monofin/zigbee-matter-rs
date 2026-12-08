@@ -18,6 +18,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The vendored rs-matter packages live in matter-bridge-rs, at the
+      # revision Cargo.toml pins; their own tests still run here.
+      - name: Check out the pinned shared Matter crate
+        run: |
+          rev=$(sed -n 's/^rs-matter-node-core = { git = "https:\/\/github.com\/Monofin\/matter-bridge-rs", rev = "\([0-9a-f]*\)" }$/\1/p' Cargo.toml)
+          test -n "$rev"
+          git clone --quiet https://github.com/Monofin/matter-bridge-rs "$RUNNER_TEMP/matter-bridge-rs"
+          git -C "$RUNNER_TEMP/matter-bridge-rs" checkout --quiet "$rev"
       - run: python3 -m unittest discover -s qualification -p "test_*.py"
       - run: rustup default stable
       # Caches dependencies only; workspace crates are always rebuilt.
@@ -25,13 +33,14 @@ jobs:
         with:
           workspaces: |
             . -> target
-            vendor/rs-matter-node-core -> target
       - run: cargo test --locked --workspace --all-targets
       - name: Vendored strict fabric persistence and group capacity
         run: >-
-          cargo test --locked --manifest-path vendor/rs-matter-node-core/Cargo.toml
+          cargo test --locked --manifest-path "$RUNNER_TEMP/matter-bridge-rs/vendor/rs-matter-node-core/Cargo.toml"
           --features strict-fabric-storage,groups,max-group-endpoints-per-fabric-128,max-groups-per-fabric-32,max-group-keys-per-fabric-5
           --lib -- --nocapture
+      - name: Vendored exact change tracking and concurrent reporters
+        run: cargo test --locked --manifest-path "$RUNNER_TEMP/matter-bridge-rs/vendor/rs-matter-im/Cargo.toml"
 
   release:
     name: Linux release build
@@ -56,10 +65,17 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2.1.4
         with:
           arguments: --workspace --locked --all-features
+      - name: Check out the pinned shared Matter crate
+        run: |
+          rev=$(sed -n 's/^rs-matter-node-core = { git = "https:\/\/github.com\/Monofin\/matter-bridge-rs", rev = "\([0-9a-f]*\)" }$/\1/p' Cargo.toml)
+          test -n "$rev"
+          git clone --quiet https://github.com/Monofin/matter-bridge-rs "$RUNNER_TEMP/matter-bridge-rs"
+          git -C "$RUNNER_TEMP/matter-bridge-rs" checkout --quiet "$rev"
+      - run: cp deny.toml "$RUNNER_TEMP/matter-bridge-rs/vendor/rs-matter-node-core/"
       - name: Vendored test dependency policy
         uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2.1.4
         with:
-          manifest-path: vendor/rs-matter-node-core/Cargo.toml
+          manifest-path: ${{ runner.temp }}/matter-bridge-rs/vendor/rs-matter-node-core/Cargo.toml
           arguments: >-
             --config deny.toml --locked
             --features strict-fabric-storage,groups,max-group-endpoints-per-fabric-128,max-groups-per-fabric-32,max-group-keys-per-fabric-5
