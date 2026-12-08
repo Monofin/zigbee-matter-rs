@@ -82,8 +82,22 @@ its complete state to a new directory and restarts over that copy. Two existing
 controllers reconnect using their previous credentials. The overload test spans
 two controllers and eight endpoint commands per burst. The Linux bridge builds
 with 16 concurrent Matter responders and up to 16 exchanges per session; the
-Zigbee owner serializes radio transactions and keeps a bounded admission queue.
-Those are implementation capacity choices. Measure latency on the real mesh
+Zigbee owner keeps a bounded admission queue. Those are implementation capacity
+choices.
+
+On/Off, Level Control and Color Control commands to lamps and outlets are
+pipelined: each runs as its own transaction, the radio loop sends its frames as
+soon as they are ready and routes each correlated response back to it, so
+commands to different devices are in flight together. A device still receives
+its commands in the order they arrived: a later request for a device with a
+command in flight waits for it. A controller's own command is answered when the
+device acknowledges it, and the readback that follows is reported as attribute
+state; scene recall keeps waiting for its confirmed readback. Toggle no longer
+reads the state before sending, so it reports whatever state the device reads
+back. Other requests (settings, Tuya datapoints, covers, climate, Identify and
+emulated Lighting) still run one at a time; pipelined commands keep going while
+one of those waits for its device, except during an address discovery. On the
+Garrus bench a Toggle is answered in about 58 ms instead of 160 ms. Measure latency on the real mesh
 before using the bench timings to set a household automation budget.
 
 To measure it, run the bridge with `RUST_LOG=latency=info` (add it to any
@@ -95,5 +109,8 @@ existing `RUST_LOG` filter). Each line on the `latency` target is one hop:
   long the oldest change in that report waited for a reporter, and how long the
   report took until the controller acknowledged its last chunk.
 - `command ep Operation: queued N us, sent after N us, done after N us`: time in
-  the admission queue, from dequeue to the first mutating Zigbee frame, and from
-  dequeue to the confirmed result.
+  the admission queue (including any wait behind an earlier command to the same
+  device), from dequeue to the first mutating Zigbee frame, and from dequeue to
+  the confirmed result.
+- `command ep Operation: acknowledged after N us`: a pipelined controller command,
+  from dequeue to the device's acknowledgement, when the controller is answered.

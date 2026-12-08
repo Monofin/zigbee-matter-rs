@@ -329,7 +329,7 @@ pub async fn execute(
         (Duration::from_secs(1)..=Duration::from_secs(120)).contains(&limit),
         "admin deadline must be 1..120 seconds"
     );
-    let mut directory = Directory::for_peers(inventory.peers.keys().map(|id| id.0));
+    let directory = Directory::for_peers(inventory.peers.keys().map(|id| id.0));
     let mut sequence = 0xc0;
     let until = Instant::now() + limit;
     let ieee = match request {
