@@ -292,6 +292,12 @@ pub trait SceneClusters: MaybeSendSync {
     /// caller is responsible for the trailing array terminator.
     fn capture<P: TLVBuilderParent>(&self, endpoint_id: EndptId, parent: P) -> Result<P, Error>;
 
+    /// Wait until commands already answered for `endpoint_id` have reported
+    /// their outcome, so a capture records the state they left.
+    fn settled(&self, _endpoint_id: EndptId) -> impl Future<Output = ()> + MaybeSend {
+        ready(())
+    }
+
     /// `Some(true)` if `cluster_id` is registered and `attribute_id`
     /// is scenable on it; `Some(false)` if registered but
     /// non-scenable (`AddScene` returns `INVALID_COMMAND`); `None`
@@ -1619,6 +1625,8 @@ where
         // directly (no outer `start_array` byte); we append the
         // trailing array terminator ourselves so the result matches
         // `SceneEntry::extension_fields`'s "contents + 0x18" shape.
+        // A command answered on send may still be waiting for its read-back.
+        self.clusters.settled(endpoint_id).await;
         let mut scratch = [0u8; M];
         let (total_len, data) =
             match capture_scene_fields(&self.clusters, endpoint_id, &mut scratch) {

@@ -244,16 +244,20 @@ async def verify(controllers, node, root, phase):
     await both(COLOR,CC,CC.Attributes.CoupleColorTempToLevelMinMireds,153)
     (root / "reports").write_text("zcl 25 768 18150a0d4021c800\n")
     await both(COLOR,CC,CC.Attributes.CoupleColorTempToLevelMinMireds,200)
-    # A refused command is not retried or optimistically applied.
+    # A controller's command is answered once the radio has sent it, so a later
+    # refusal is not reported to it; the command is still not retried, and the
+    # state stays what the device reports rather than the requested colour.
     (root / "reports").write_text("refuse 25 768 6\n")
     before = len(writes())
-    try:
-        await controllers[1].SendCommand(node, COLOR, CC.Commands.MoveToHueAndSaturation(hue=150, saturation=150, transitionTime=0, **options))
-    except InteractionModelError:
-        pass
-    else:
-        raise AssertionError("peer refusal was ignored")
-    assert len(writes()) == before + 1
+    saturation = await read(controllers[0], COLOR, CC, CC.Attributes.CurrentSaturation)
+    await controllers[1].SendCommand(node, COLOR, CC.Commands.MoveToHueAndSaturation(hue=150, saturation=150, transitionTime=0, **options))
+    # Commands to one device run in turn: this one is sent only after the refused
+    # command has finished with the device.
+    await controllers[1].SendCommand(node, COLOR, CC.Commands.MoveToSaturation(saturation=saturation, transitionTime=0, **options))
+    # Both read-backs are in: the hue shown is the device's, never the refused 150.
+    for ctrl in controllers:
+        assert await read(ctrl, COLOR, CC, CC.Attributes.CurrentHue) != 150
+    assert len(writes()) == before + 2
     # Dimmable Plug-in Unit requires Lighting features, with level1 as minimum.
     # A zero target turns output off while the physical stored level clamps to1.
     for ctrl, level in [(controllers[0], 120), (controllers[1], 0)]:

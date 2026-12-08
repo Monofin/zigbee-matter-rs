@@ -19,7 +19,13 @@ async def verify(controllers, node, root):
                 level=command_value, transitionTime=0, optionsMask=0, optionsOverride=0
             ),
         )
-        assert not trigger.exists(), "serial fixture did not inject the interleaved report"
+        # The command is answered once sent; its read-back follows.
+        try:
+            async with asyncio.timeout(2):
+                while trigger.exists():
+                    await asyncio.sleep(0.025)
+        except TimeoutError:
+            raise AssertionError("serial fixture did not inject the interleaved report")
         level = C.LevelControl.Attributes.CurrentLevel
         preset = C.LevelControl.Attributes.OnLevel
         for controller in controllers:

@@ -30,6 +30,8 @@ impl CommandPermit {
 struct Epochs {
     endpoints: RefCell<BTreeMap<u16, watch::Sender<u64>>>,
     changes: watch::Sender<u64>,
+    /// Commands answered before their read-back, by endpoint.
+    settling: RefCell<BTreeMap<u16, Vec<tokio::sync::oneshot::Receiver<u64>>>>,
 }
 #[derive(Clone)]
 pub struct Commands {
@@ -43,6 +45,7 @@ impl Commands {
             epochs: Rc::new(Epochs {
                 endpoints: RefCell::new(BTreeMap::new()),
                 changes: watch::channel(0).0,
+                settling: RefCell::new(BTreeMap::new()),
             }),
         }
     }
@@ -82,6 +85,30 @@ impl Commands {
         let permit = self.reserve(endpoint);
         *permit.first_slot.borrow_mut() = Some(slot);
         Ok(permit)
+    }
+    /// Track a command on `endpoint` that was answered before its read-back.
+    pub(crate) fn settling(&self, endpoint: u16, settled: tokio::sync::oneshot::Receiver<u64>) {
+        let mut settling = self.epochs.settling.borrow_mut();
+        let pending = settling.entry(endpoint).or_default();
+        pending.retain_mut(|p| {
+            matches!(
+                p.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            )
+        });
+        pending.push(settled);
+    }
+    /// Wait until every command already answered for `endpoint` has its
+    /// read-back in the samples, and return the newest such revision.
+    pub async fn settled(&self, endpoint: u16) -> Option<u64> {
+        let pending = self.epochs.settling.borrow_mut().remove(&endpoint);
+        let mut newest = None;
+        for settled in pending.into_iter().flatten() {
+            if let Ok(revision) = settled.await {
+                newest = newest.max(Some(revision));
+            }
+        }
+        newest
     }
     pub fn changes(&self) -> watch::Receiver<u64> {
         self.epochs.changes.subscribe()
@@ -242,5 +269,23 @@ mod tests {
         commands.reserve(2);
         assert!(accepted.permit.is_none());
         assert!(commands.enqueue(request(2), Some(&scene)).is_err());
+    }
+    #[tokio::test]
+    async fn a_scene_capture_waits_for_commands_answered_before_their_readback() {
+        use std::{pin::pin, task::{Context, Poll, Waker}};
+        let commands = Commands::new(mpsc::channel(1).0);
+        let (first, first_rx) = tokio::sync::oneshot::channel::<u64>();
+        let (second, second_rx) = tokio::sync::oneshot::channel::<u64>();
+        commands.settling(2, first_rx);
+        commands.settling(3, second_rx);
+        let mut settled = pin!(commands.settled(2));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(settled.as_mut().poll(&mut cx).is_pending());
+        second.send(9).unwrap();
+        assert!(settled.as_mut().poll(&mut cx).is_pending());
+        first.send(4).unwrap();
+        assert_eq!(settled.as_mut().poll(&mut cx), Poll::Ready(Some(4)));
+        // Nothing left to wait for.
+        assert_eq!(pin!(commands.settled(2)).poll(&mut cx), Poll::Ready(None));
     }
 }

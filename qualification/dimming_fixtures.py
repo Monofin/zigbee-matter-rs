@@ -279,32 +279,42 @@ async def verify(controllers, node, root):
     assert mutations(frames) == expected, mutations(frames)
     from chip.interaction_model import InteractionModelError
 
-    async def fails(cmd):
-        try:
-            await a.SendCommand(node, EP, cmd, interactionTimeoutMs=15000)
-        except InteractionModelError as error:
-            assert error.status == Status.Failure, error
-        else:
-            raise AssertionError(
-                "Zigbee refusal or unconfirmed delivery appeared successful"
-            )
+    async def answered(cmd):
+        # A controller's command is answered once the radio has sent it: a later
+        # refusal or lost reply is not reported to it, and the state shown stays
+        # what the device reads back.
+        await a.SendCommand(node, EP, cmd, interactionTimeoutMs=15000)
 
     # Start ON: an unchanged matching read is insufficient evidence that ON was accepted.
     await b.SendCommand(node, EP, C.OnOff.Commands.On())
     await both(C.OnOff, switch, True)
     start = len((root / "unicast.jsonl").read_text().splitlines())
     (root / "reports").write_text(f"refuse {EP} 6 1\n")
-    await fails(C.OnOff.Commands.On())
+    await answered(C.OnOff.Commands.On())
     await both(C.OnOff, switch, True)
     # Establish a different baseline in both clusters, then lose the ACK after the peer acted.
     await b.SendCommand(node, EP, C.OnOff.Commands.Off())
     await both(C.OnOff, switch, False)
     (root / "reports").write_text(f"drop_reply {EP} 8 4\n")
-    await fails(
+    await answered(
         cluster.Commands.MoveToLevelWithOnOff(
             level=173, transitionTime=0, optionsMask=0, optionsOverride=0
         )
     )
+    # The bridge gives up on the lost reply at the command's 8 s deadline and then
+    # reads the device back; wait for that read before checking the state.
+    def level_read_back():
+        frames = [
+            bytes.fromhex(f["zcl"])
+            for f in map(json.loads, (root / "unicast.jsonl").read_text().splitlines()[start:])
+            if f["short"] == EP and f["cluster"] == 8
+        ]
+        sent = next(i for i, z in enumerate(frames) if z[0] & 3 == 1 and z[2] == 4)
+        return any(z[0] & 3 == 0 and z[2] == 0 for z in frames[sent + 1 :])
+
+    async with asyncio.timeout(12):
+        while not level_read_back():
+            await asyncio.sleep(0.1)
     await both(cluster, level, 173)
     await both(C.OnOff, switch, True)
     traffic = [
@@ -329,7 +339,7 @@ async def verify(controllers, node, root):
     }
     assert {(EP, 1, 6), (EP, 1, 8)} <= recovered, recovered
     print(
-        "PASS rejected On while already On returns Failure; applied level command with lost reply returns Failure, both fabrics recover level 173 and On from readback, exactly one physical send",
+        "PASS rejected On while already On and applied level command with lost reply are answered on send, both fabrics recover level 173 and On from readback, exactly one physical send",
         flush=True,
     )
     await color(controllers, node, root)
@@ -428,22 +438,22 @@ async def color(controllers, node, root):
         await assert_both(cl.Attributes.StartUpColorTemperatureMireds, val)
     from chip.interaction_model import InteractionModelError
 
+    # Answered on send: a negative Zigbee acknowledgment is not reported to the
+    # controller, and the refused temperature is never shown as state.
     (root / "reports").write_text(f"refuse {ep} 768 10\n")
-    try:
+    for mireds in (333, 153):
+        # Commands to one device run in turn: the second is sent only after the
+        # refused one has finished with the device.
         await b.SendCommand(
             node,
             ep,
             command.MoveToColorTemperature(
-                colorTemperatureMireds=333,
+                colorTemperatureMireds=mireds,
                 transitionTime=0,
                 optionsMask=0,
                 optionsOverride=0,
             ),
         )
-    except InteractionModelError as error:
-        assert error.status == Status.Failure, error
-    else:
-        raise AssertionError("a negative Zigbee acknowledgment was reported as success")
     await assert_both(cl.Attributes.ColorTemperatureMireds, 153)
     from chip.clusters.Attribute import ValueDecodeFailure
 
