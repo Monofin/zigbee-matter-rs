@@ -15,7 +15,7 @@ zigbee-catalogue = { git = "https://github.com/Monofin/zigbee-bridge-rs", rev = 
 
 [dependencies]
 # The shared Matter bridge layer, kept under its old name in this crate.
-matter-frontend = { package = "matter-bridge-host", git = "https://github.com/Monofin/matter-bridge-rs", rev = "8e77a2d4d5a039d4619ea4d794aa12095023b444" }
+matter-frontend = { package = "matter-bridge-host", git = "https://github.com/Monofin/matter-bridge-rs", rev = "82a7c739cbf682ae3f0e3f901b12d63d6edaa2cc" }
 # This bridge's Matter sizing and storage policy. Cargo unifies these features
 # into the shared crate's rs-matter.
 rs-matter = { git = "https://github.com/project-chip/rs-matter", rev = "caeeff5835ed31af12b36da3146ac55c751535c8", features = ["max-fabrics-5", "max-groups-per-fabric-32", "max-group-keys-per-fabric-5", "max-sessions-64", "max-exchanges-per-session-16", "stack-max-responders-16", "stack-max-subscriptions-64", "max-acls-per-fabric-8", "max-subjects-per-acl-16", "persistent-subscriptions"] }
@@ -43,6 +43,6 @@ tempfile = "3"
 # from the root, so each bridge repeats this; the shared crate refuses to
 # build against upstream node-core.
 [patch."https://github.com/project-chip/rs-matter"]
-rs-matter-node-core = { git = "https://github.com/Monofin/matter-bridge-rs", rev = "8e77a2d4d5a039d4619ea4d794aa12095023b444" }
+rs-matter-node-core = { git = "https://github.com/Monofin/matter-bridge-rs", rev = "82a7c739cbf682ae3f0e3f901b12d63d6edaa2cc" }
 # Exact change tracking, concurrent subscription reporters and the latency log.
-rs-matter-im = { git = "https://github.com/Monofin/matter-bridge-rs", rev = "8e77a2d4d5a039d4619ea4d794aa12095023b444" }
+rs-matter-im = { git = "https://github.com/Monofin/matter-bridge-rs", rev = "82a7c739cbf682ae3f0e3f901b12d63d6edaa2cc" }

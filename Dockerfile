@@ -6,7 +6,11 @@ COPY crates crates
 COPY src src
 COPY LICENSE-MIT LICENSE-APACHE THIRD-PARTY.md ./
 COPY notices notices
-RUN cargo build --release --locked
+RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=cargo-target,target=/src/target \
+    cargo build --release --locked \
+    && mkdir -p /out && cp target/release/zigbee-matter /out/zigbee-matter
 
 FROM debian:bookworm-slim AS runtime
 USER 65532:65532
@@ -16,7 +20,7 @@ CMD ["/state"]
 FROM runtime AS bridge
 COPY --from=build /src/notices /usr/share/doc/zigbee-matter/notices
 COPY --from=build /src/LICENSE-MIT /src/LICENSE-APACHE /src/THIRD-PARTY.md /usr/share/doc/zigbee-matter/
-COPY --from=build /src/target/release/zigbee-matter /usr/local/bin/zigbee-matter
+COPY --from=build /out/zigbee-matter /usr/local/bin/zigbee-matter
 
 # Package a separately built native/cross-compiled binary for qualification.
 FROM runtime AS prebuilt

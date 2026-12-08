@@ -114,6 +114,8 @@ pub(crate) struct Outcome {
         >,
     >,
     pub mutation: crate::controls::Mutation,
+    /// Told the samples revision with the outcome, for a command answered early.
+    pub settled: Option<oneshot::Sender<u64>>,
     pub result: Result<Vec<Observation>>,
     pub dequeued: Instant,
     pub ieee: Option<u64>,
