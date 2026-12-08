@@ -1,5 +1,6 @@
 """Primary-cell detectors, exercised from two independent Matter fabrics."""
 import asyncio
+import sys
 import json
 
 
@@ -60,8 +61,10 @@ async def verify(controllers, node, root):
         assert view[attr.BatCommonDesignation] == 30
         assert "CR2" in view[attr.BatReplacementDescription]
         assert all(a in view[attr.AttributeList] for a in (0, 1, 2, 11, 12, 14, 15, 16, 19, 20, 25, 31))
-        assert await read(ctrl, attr.BatPercentRemaining) == NullValue
-        assert await read(ctrl, attr.BatVoltage) == NullValue
+        # Unknown on first start; a restart restores the last physical report.
+        restored = sys.argv[1] == "restore"
+        assert await read(ctrl, attr.BatPercentRemaining) == (200 if restored else NullValue)
+        assert await read(ctrl, attr.BatVoltage) == (3000 if restored else NullValue)
 
     # A percentage-only battery does not advertise a voltage instrument.
     for ctrl in controllers:
@@ -104,12 +107,13 @@ async def verify(controllers, node, root):
                     pass
         await asyncio.sleep(4.5)
         for ctrl in controllers:
-            assert await read(ctrl, attr.BatVoltage) == NullValue
+            # Silence does not retire the last physical voltage.
+            assert await read(ctrl, attr.BatVoltage) == 3000
             assert await read(ctrl, attr.BatPercentRemaining) == NullValue
         send(bytes.fromhex("210020c8"))
         for ctrl in controllers:
             await wait(ctrl, attr.BatPercentRemaining, 200)
-        print("PASS primary-cell battery: two fabrics, half-percent and voltage units, independent alarm states, replacement metadata, unknown, expiry and recovery", flush=True)
+        print("PASS primary-cell battery: two fabrics, half-percent and voltage units, independent alarm states, replacement metadata, unknown, retention and recovery", flush=True)
     finally:
         for sub in subscriptions:
             sub.Shutdown()

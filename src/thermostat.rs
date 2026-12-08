@@ -385,6 +385,7 @@ pub async fn execute(
         } else {
             vec![wanted as u8]
         };
+        let step = Instant::now();
         let changed = write_attr(
             radio,
             directory,
@@ -401,7 +402,7 @@ pub async fn execute(
         if changed.is_err() && confirmed {
             // A refusal applies only to this step. It cannot undo a previous
             // distinct write; the caller must invalidate all coupled old state.
-            mutation.preserve_partial_change();
+            mutation.preserve_partial_change(step);
         }
         changed?;
         let after = read_member(radio, directory, &member, peer, cap, seq, until, other).await?;

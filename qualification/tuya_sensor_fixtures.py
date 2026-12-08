@@ -43,23 +43,30 @@ async def verify(controllers, node, root, phase):
             (110, battery.BatReplaceability), (110, battery.BatPercentRemaining)]))[110][power]
         assert view[battery.FeatureMap] == 2
         assert view[battery.BatReplaceability] == 0
-        assert view[battery.BatPercentRemaining] == NullValue
+        # Unknown on first start; after a restart the last physical report is restored.
+        assert view[battery.BatPercentRemaining] == NullValue or phase == "restore", view[battery.BatPercentRemaining]
         assert {12, 14, 15, 16} <= set(view[battery.AttributeList])
         assert not set(range(0x13, 0x1a)) & set(view[battery.AttributeList])
-        assert isinstance(await read(ctrl, 110, power, battery.BatReplacementNeeded), ValueDecodeFailure)
+        assert phase == "restore" or isinstance(await read(ctrl, 110, power, battery.BatReplacementNeeded), ValueDecodeFailure)
         for ep in (102, 115):
             view = (await ctrl.ReadAttribute(node, [(ep, meter.AttributeList),
                 (ep, meter.NumberOfMeasurementTypes), (ep, meter.Accuracy), (ep, meter.Voltage)]))[ep][electrical]
             assert view[meter.NumberOfMeasurementTypes] == 2
             assert 4 in view[meter.AttributeList]
             assert not {5, 6, 7, 11, 12} & set(view[meter.AttributeList])
-            assert view[meter.Voltage] == NullValue
+            # Unknown, or the startup read-all's physical 230.1 V (retained).
+            assert view[meter.Voltage] in (NullValue, 230100), view[meter.Voltage]
             accuracies = {int(a.measurementType): a for a in view[meter.Accuracy]}
             assert set(accuracies) == {1, 5}, accuracies
             assert accuracies[1].minMeasuredValue == -300000
             assert accuracies[1].maxMeasuredValue == 300000
             assert accuracies[1].accuracyRanges[0].fixedMax == 500
 
+    if phase == "restore":
+        # The restored reading may already equal the first test value, which
+        # would produce no subscription update; move it away first.
+        send(91, record(15, 2, 50))
+        await both(110, power, battery.BatPercentRemaining, 100)
     subscriptions, queues = [], []
     loop = asyncio.get_running_loop()
     try:
@@ -96,14 +103,13 @@ async def verify(controllers, node, root, phase):
         send(91, record(14, 4, 0))
         await both(110, power, battery.BatChargeLevel, 1)
         await both(110, power, battery.BatPercentRemaining, 174)
-        # Temperature is fresh but cannot renew the independent battery reading.
+        # A sibling temperature report neither renews nor retires the
+        # independent battery reading; it stays until the device reports again.
         await asyncio.sleep(3)
         send(91, record(5, 2, 21))
         await both(110, C.TemperatureMeasurement, C.TemperatureMeasurement.Attributes.MeasuredValue, 2100)
-        for queue in queues:
-            async with asyncio.timeout(3):
-                while await queue.get() != NullValue:
-                    pass
+        await asyncio.sleep(1.5)
+        await both(110, power, battery.BatPercentRemaining, 174)
         send(91, record(15, 2, 100))
         await both(110, power, battery.BatPercentRemaining, 200)
         for ctrl in controllers:

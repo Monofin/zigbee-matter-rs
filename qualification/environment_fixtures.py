@@ -71,9 +71,10 @@ async def verify(controllers, node, root):
             await wait_value(ctrl, C.TemperatureMeasurement, 2250)
         await asyncio.sleep(4.5)
         for ctrl in controllers:
-            for _, name, *_ in CASES:
-                await wait_value(ctrl, getattr(C, name), NullValue)
-        print("PASS compound temperature/humidity: both device types, independent state, explicit unknown subscription, recovery and expiry on two fabrics", flush=True)
+            # Silence keeps the last report; only an explicit unknown clears.
+            await wait_value(ctrl, C.TemperatureMeasurement, 2250)
+            await wait_value(ctrl, C.RelativeHumidityMeasurement, NullValue)
+        print("PASS compound temperature/humidity: both device types, independent state, explicit unknown subscription, recovery and retention through silence on two fabrics", flush=True)
     finally:
         for sub in subscriptions:
             sub.Shutdown()

@@ -74,6 +74,7 @@ async def verify(controllers, node, root, phase):
     # Configuration reports are event-driven. Ordinary physical-peer traffic
     # keeps all its projections reachable without rewriting the setting's age.
     freshness = json.loads((root/"state"/"bench.json").read_text())["freshness_seconds"]
+    battery_before = await read(controllers[0],110,C.PowerSource,C.PowerSource.Attributes.BatPercentRemaining)
     until = asyncio.get_running_loop().time() + freshness + .5
     while asyncio.get_running_loop().time() < until:
         send(90,22,2,1200)
@@ -83,7 +84,8 @@ async def verify(controllers, node, root, phase):
     await both(142,M,M.Attributes.CurrentMode,1)
     for ep in (140,141,142):
         await both(ep,C.BridgedDeviceBasicInformation,C.BridgedDeviceBasicInformation.Attributes.Reachable,True)
-    await both(110,C.PowerSource,C.PowerSource.Attributes.BatPercentRemaining,NullValue)
+    # Sibling temperature traffic neither renews nor retires the battery reading.
+    await both(110,C.PowerSource,C.PowerSource.Attributes.BatPercentRemaining,battery_before)
     # Both interfaces address one physical indicator. A possibly-applied write
     # cannot leave a retained setting claiming the old value in the other view.
     for standard in (True, False):

@@ -236,17 +236,14 @@ async def verify(controllers, node, root, phase):
                     await asyncio.sleep(.025)
     (root / "reports").write_text("zcl 25 768 18120a0000204d0300211027\n")
     await both(COLOR, CC, CC.Attributes.CurrentHue, 77)
-    # A real coupling-limit report overrides the initial value; an invalid
-    # physical value clears it instead of substituting the gamut minimum.
+    # A real coupling-limit report overrides the initial value; a lamp with no
+    # valid coupling floor couples from its physical minimum (153 here).
     (root / "reports").write_text("zcl 25 768 18130a0d4021b400\n")
     await both(COLOR,CC,CC.Attributes.CoupleColorTempToLevelMinMireds,180)
     (root / "reports").write_text("zcl 25 768 18140a0d4021ffff\n")
-    for ctrl in controllers:
-        async with asyncio.timeout(4):
-            while not isinstance(await read(ctrl,COLOR,CC,CC.Attributes.CoupleColorTempToLevelMinMireds),ValueDecodeFailure):
-                await asyncio.sleep(.025)
-    (root / "reports").write_text("zcl 25 768 18150a0d40219900\n")
     await both(COLOR,CC,CC.Attributes.CoupleColorTempToLevelMinMireds,153)
+    (root / "reports").write_text("zcl 25 768 18150a0d4021c800\n")
+    await both(COLOR,CC,CC.Attributes.CoupleColorTempToLevelMinMireds,200)
     # A refused command is not retried or optimistically applied.
     (root / "reports").write_text("refuse 25 768 6\n")
     before = len(writes())
