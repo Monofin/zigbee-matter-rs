@@ -1,4 +1,4 @@
-# Modified for zigbee-matter-rs: standalone package metadata, changed-attribute capacity and concurrent subscription reporters.
+# Modified for zigbee-matter-rs: standalone package metadata, exact changed-attribute tracking and concurrent subscription reporters.
 [package]
 name = "rs-matter-im"
 version = "0.5.0"

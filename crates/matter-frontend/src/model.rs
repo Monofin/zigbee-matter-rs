@@ -618,6 +618,13 @@ impl basic::ClusterHandler for Basic<'_> {
                             }
                         {
                             ctx.notify_attr_changed(ep, cluster, attr);
+                            if let (Some(_), Some(sample)) = (value, input.get(&path)) {
+                                log::info!(
+                                    target: "latency",
+                                    "change {ep}/{cluster:#x}/{attr:#x}: {} us after the radio frame",
+                                    sample.received.elapsed().as_micros()
+                                );
+                            }
                         }
                     }
                 }

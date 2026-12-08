@@ -15,6 +15,7 @@ rand = { version = "0.10", features = ["std", "std_rng", "sys_rng", "thread_rng"
 embassy-time = { version = "0.5", features = ["std"] }
 embassy-time-queue-utils = { version = "0.3", features = ["generic-queue-64"] }
 serde = {version="1", features=["derive"]}
+log = "0.4"
 
 libc = "0.2"
 

@@ -1369,9 +1369,27 @@ where
 
                 let send_if_empty = report_all || rctx.should_send_if_empty(keep_alive);
 
+                let started = Instant::now();
+
                 let result = self
                     .process_subscription(matter, &mut rctx, send_if_empty)
                     .await;
+
+                // Modified for zigbee-matter-rs: how long the oldest change this
+                // report carried waited for a reporter, and how long the report
+                // took until the subscriber acknowledged its last chunk.
+                #[cfg(feature = "log")]
+                if let Some(oldest) = rctx.oldest_change() {
+                    ::log::info!(
+                        target: "latency",
+                        "report node {:x} sub {}: change waited {} us, sent and acknowledged in {} us{}",
+                        rctx.subscription().ids().peer_node_id,
+                        rctx.subscription().ids().id,
+                        (started - oldest).as_micros(),
+                        (Instant::now() - started).as_micros(),
+                        if result.is_err() { " (failed)" } else { "" }
+                    );
+                }
 
                 match result {
                     Ok(true) => rctx.set_keep(),

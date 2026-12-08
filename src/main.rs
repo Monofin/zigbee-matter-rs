@@ -748,6 +748,7 @@ async fn main() -> Result<()> {
                     device_reports::Activity::Wake(None) => retire(),
                     device_reports::Activity::Wake(Some(refresh::Work::Request(Some(request)))) => {
                         let q: matter_frontend::Request = request;
+                        let dequeued = Instant::now();
                         if q.reply.is_closed()
                             || q.deadline <= Instant::now()
                             || q.permit.as_ref().is_some_and(|p| !p.current())
@@ -1174,6 +1175,18 @@ async fn main() -> Result<()> {
                                     .copied()
                                     .unwrap_or(matter_frontend::CommandError::Failure)
                             });
+                        log::info!(
+                            target: "latency",
+                            "command {} {:?}: queued {} us, sent after {} us, done after {} us{}",
+                            q.endpoint,
+                            q.operation,
+                            dequeued.saturating_duration_since(q.submitted).as_micros(),
+                            mutation
+                                .admitted_at()
+                                .map_or(0, |at| at.saturating_duration_since(dequeued).as_micros()),
+                            dequeued.elapsed().as_micros(),
+                            if receipt.is_err() { " (failed)" } else { "" }
+                        );
                         let _ = q.reply.send(receipt);
                     }
                     device_reports::Activity::Wake(Some(refresh::Work::Request(None))) => return Ok(()),

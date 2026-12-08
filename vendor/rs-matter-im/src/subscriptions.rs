@@ -17,6 +17,8 @@
 
 use core::num::NonZeroU8;
 
+use alloc::collections::BTreeMap;
+
 use crate::basic_info::SUBSCRIPTION_BUFFER_SIZE;
 use crate::dm::DeviceLoad;
 #[cfg(feature = "persistent-subscriptions")]
@@ -42,20 +44,6 @@ use crate::{AttrId, ClusterId, EndptId, EventId, EventNumber, NodeId, SubscribeR
 ///
 /// According to the Matter spec, at least 3 subscriptions per fabric should be supported.
 pub const DEFAULT_MAX_SUBSCRIPTIONS: usize = MAX_FABRICS * 3;
-
-/// The maximum number of changed-attribute entries tracked simultaneously.
-///
-/// When the table is full, entries are coalesced ("promoted") to coarser-grained
-/// wildcards so that new changes can always be recorded.
-///
-/// Modified for zigbee-matter-rs (upstream: 16). A bridge has many endpoints
-/// whose attributes change independently. With 16 entries, changes on more than
-/// 16 endpoints between two reports collapsed the table into a global wildcard,
-/// so every wildcard subscriber was sent the whole data model (over 200 KB to
-/// Home Assistant, taking about 5 s), while further changes overflowed the table
-/// again. Holding one entry per endpoint keeps a full table at endpoint-level
-/// wildcards: the bridge serves fewer than 256 endpoints.
-pub const MAX_CHANGED_ATTRS: usize = 256;
 
 /// How long before the max interval runs out a non-ICD subscription's report,
 /// held back by the subscriber's min interval floor, goes out: time for waiting
@@ -393,6 +381,7 @@ impl<const N: usize> Subscriptions<N> {
             // on the first incremental report).
             Some((sub, buf, state.changed_attrs.watermark()))
         })?;
+        let oldest_change = None;
 
         Some(ReportContext {
             subscriptions: self,
@@ -401,6 +390,7 @@ impl<const N: usize> Subscriptions<N> {
             subscription_buffer: Some(buf),
             next_max_seen_attr_change_id,
             next_max_seen_event_number: event_numbers_watermark,
+            oldest_change,
             next_reported_at: now,
             next_retry_at: Instant::MIN,
             next_fail_count: 0,
@@ -495,14 +485,16 @@ impl<const N: usize> Subscriptions<N> {
         all: bool,
         buffers: &'s SubscriptionsBuffers<'a, N>,
     ) -> Option<ReportContext<'a, 's, N>> {
-        let (sub, buf, next_max_seen_attr_change_id) = self.with(buffers, |state, buffers| {
+        let (sub, buf, next_max_seen_attr_change_id, oldest_change) = self.with(buffers, |state, buffers| {
             let (sub, buf) =
                 state.report(now, event_numbers_watermark, keep_alive, all, buffers)?;
             let attr_change_ids_watermark = state.changed_attrs.watermark();
 
             debug!("About to report on subscription {:?}, details: max_seen_attr_change_id: {}, max_seen_event_number: {}, attr_change_ids_watermark: {}, event_numbers_watermark: {}", sub.ids(), sub.max_seen_attr_change_id, sub.max_seen_event_number, attr_change_ids_watermark, event_numbers_watermark);
 
-            Some((sub, buf, attr_change_ids_watermark))
+            let oldest_change = state.changed_attrs.oldest_since(sub.max_seen_attr_change_id);
+
+            Some((sub, buf, attr_change_ids_watermark, oldest_change))
         })?;
 
         Some(ReportContext {
@@ -512,6 +504,7 @@ impl<const N: usize> Subscriptions<N> {
             subscription_buffer: Some(buf),
             next_max_seen_attr_change_id,
             next_max_seen_event_number: event_numbers_watermark,
+            oldest_change,
             next_reported_at: now,
             next_retry_at: Instant::MIN,
             next_fail_count: 0,
@@ -1379,29 +1372,34 @@ impl Subscription {
     }
 }
 
-/// A table of recently-changed attribute triples, each tagged with an
-/// ever-increasing `change_id`.
+/// A concrete attribute path `(endpoint, cluster, attr)`, or a wildcard one
+/// when a field holds its `WILDCARD_*` sentinel.
+type ChangedPath = (EndptId, ClusterId, AttrId);
+
+/// The recently-changed attribute paths, each tagged with an ever-increasing
+/// `change_id`.
 ///
 /// Subscriptions consult this table to decide which attributes they should
 /// re-emit on their next report: only attributes with a matching entry whose
 /// `change_id` is strictly greater than the subscription's own watermark
 /// (`last_change_id`) need to be reported.
 ///
-/// The table has a fixed capacity of [`MAX_CHANGED_ATTRS`] entries. When it
-/// fills up, existing entries are coalesced to coarser-grained wildcards
-/// (`(endpoint, cluster, *)` → `(endpoint, *, *)` → `(*, *, *)`) so that a new change can always
-/// be recorded. A wildcard entry over-covers and will therefore cause the
-/// affected subscriptions to emit a slightly wider set of attributes on their
-/// next report, but this is a bounded loss of precision that preserves
-/// correctness.
+/// Modified for zigbee-matter-rs. Upstream holds 16 entries and, when full,
+/// coalesces them into coarser wildcards and finally into a global one, which
+/// sends the whole data model to every wildcard subscriber. A bridge with many
+/// endpoints filled the table between two reports, so Home Assistant was sent
+/// over 200 KB every few seconds and sensor reports waited behind those dumps.
+/// This table tracks every changed path exactly. It holds at most one entry per
+/// attribute of the node and shrinks as subscribers catch up (`purge_up_to`).
+/// Wildcards appear only when a change is recorded as one (an endpoint or
+/// cluster added or removed, or every attribute dirtied at once).
 pub(crate) struct ChangedAttrs {
     /// Monotonically increasing ID assigned to every recorded change.
     /// The first assigned ID is 1; `0` is reserved as the "no change seen yet"
     /// sentinel used by fresh subscriptions.
     next_change_id: u64,
-    /// The actual table of recent changes, ordered from oldest to newest.
-    /// The newest change has `change_id == next_change_id - 1`.
-    entries: Vec<ChangedAttr, MAX_CHANGED_ATTRS>,
+    /// The latest change ID of each changed path, and when it was recorded.
+    entries: BTreeMap<ChangedPath, (u64, Instant)>,
 }
 
 impl ChangedAttrs {
@@ -1410,7 +1408,7 @@ impl ChangedAttrs {
     const fn new() -> Self {
         Self {
             next_change_id: 1,
-            entries: Vec::new(),
+            entries: BTreeMap::new(),
         }
     }
 
@@ -1418,7 +1416,7 @@ impl ChangedAttrs {
     fn init() -> impl Init<Self> {
         init!(Self {
             next_change_id: 1,
-            entries <- Vec::init(),
+            entries: BTreeMap::new(),
         })
     }
 
@@ -1432,49 +1430,38 @@ impl ChangedAttrs {
     /// Record a change to the attribute triple `(endpoint, cluster, attr)`.
     /// Returns the newly assigned change ID.
     fn record(&mut self, endpoint: EndptId, cluster: ClusterId, attr: AttrId) -> u64 {
-        self.record_raw(ChangedAttr::concrete(endpoint, cluster, attr, 0))
+        self.record_path((endpoint, cluster, attr))
     }
 
     /// Record a cluster- or endpoint-wide wildcard change. `endpoint == None`
     /// together with `cluster == None` represents a global wildcard.
     /// Returns the newly assigned change ID.
     fn record_wildcard(&mut self, endpoint: Option<EndptId>, cluster: Option<ClusterId>) -> u64 {
-        self.record_raw(ChangedAttr {
-            endpoint: endpoint.unwrap_or(WILDCARD_ENDPOINT),
-            cluster: cluster.unwrap_or(WILDCARD_CLUSTER),
-            attr: WILDCARD_ATTR,
-            change_id: 0,
-        })
+        self.record_path((
+            endpoint.unwrap_or(WILDCARD_ENDPOINT),
+            cluster.unwrap_or(WILDCARD_CLUSTER),
+            WILDCARD_ATTR,
+        ))
     }
 
-    /// Insert `new` into the table. The caller is expected to leave `new.change_id`
-    /// at any value - it is overwritten by a freshly-assigned ID.
-    fn record_raw(&mut self, mut new: ChangedAttr) -> u64 {
+    /// Record a change to `path` under a freshly assigned ID.
+    fn record_path(&mut self, path: ChangedPath) -> u64 {
         let change_id = self.next_change_id;
         self.next_change_id = self.next_change_id.wrapping_add(1).max(1);
-        new.change_id = change_id;
 
-        // If an existing entry already covers `new`, just refresh its change ID.
-        if let Some(existing) = self.entries.iter_mut().find(|x| x.covers(&new)) {
-            existing.change_id = change_id;
+        // A recorded wildcard that already covers `path` takes the new ID.
+        let recorded = Instant::now();
+        if let Some(cover) = covering(path).find(|key| self.entries.contains_key(key)) {
+            self.entries.insert(cover, (change_id, recorded));
             return change_id;
         }
 
-        // `new` may itself subsume existing concrete entries - drop those to
-        // keep the table compact and avoid wasting slots on redundant paths.
-        let mut i = 0;
-        while i < self.entries.len() {
-            if new.covers(&self.entries[i]) {
-                self.entries.swap_remove(i);
-            } else {
-                i += 1;
-            }
+        // A wildcard subsumes the entries it covers.
+        if is_wildcard(path) {
+            self.entries.retain(|key, _| !covers(path, *key));
         }
 
-        if let Err(new) = self.entries.push(new) {
-            // The table is full - promote entries to coarser wildcards to free a slot.
-            self.promote_and_insert(new);
-        }
+        self.entries.insert(path, (change_id, recorded));
 
         change_id
     }
@@ -1488,15 +1475,16 @@ impl ChangedAttrs {
         attr: AttrId,
         since: u64,
     ) -> bool {
-        self.entries
-            .iter()
-            .any(|x| x.change_id > since && x.matches(endpoint, cluster, attr))
+        covering((endpoint, cluster, attr))
+            .any(|key| self.entries.get(&key).is_some_and(|(id, _)| *id > since))
     }
 
     /// Returns `true` if the table contains at least one entry with
     /// `change_id > since` (of any path).
     fn any_since(&self, since: u64) -> bool {
-        self.entries.iter().any(|x| x.change_id > since)
+        // The newest change always has an entry until a purge or a clear
+        // removes every entry.
+        !self.entries.is_empty() && self.watermark() > since
     }
 
     /// Drop all entries with `change_id <= threshold`.
@@ -1505,112 +1493,26 @@ impl ChangedAttrs {
             return;
         }
 
-        let mut i = 0;
-        while i < self.entries.len() {
-            if self.entries[i].change_id <= threshold {
-                self.entries.swap_remove(i);
-            } else {
-                i += 1;
-            }
-        }
+        self.entries.retain(|_, (id, _)| *id > threshold);
+    }
+
+    /// When the oldest change with `change_id > since` that is still recorded
+    /// was recorded, for measuring how long changes wait to be reported.
+    fn oldest_since(&self, since: u64) -> Option<Instant> {
+        self.entries
+            .values()
+            .filter(|(id, _)| *id > since)
+            .map(|(_, recorded)| *recorded)
+            .min()
     }
 
     /// Drop every recorded change. Used when no subscriptions exist.
     fn clear(&mut self) {
         self.entries.clear();
     }
-
-    /// Coalesce existing entries to coarser wildcards so that `new` can be inserted.
-    ///
-    /// The strategy is to promote as little as possible: on each iteration we
-    /// collapse the single largest collapsible group at the finest available
-    /// level into one coarser wildcard entry, freeing at least one slot. Only
-    /// once no fine-grained group of two or more entries exists do we escalate
-    /// to the next level, and finally to a global wildcard as a last resort.
-    fn promote_and_insert(&mut self, new: ChangedAttr) {
-        loop {
-            // If an existing (possibly just-promoted) entry already covers `new`,
-            // refresh its change ID and we're done.
-            if let Some(existing) = self.entries.iter_mut().find(|x| x.covers(&new)) {
-                existing.change_id = new.change_id;
-                return;
-            }
-
-            if self.entries.push(new.clone()).is_ok() {
-                return;
-            }
-
-            // Full - promote exactly one group at the finest granularity that
-            // actually yields compaction. Levels:
-            // - 1: (endpoint, cluster, *)
-            // - 2: (endpoint, *, *)
-            if !self.promote_largest_group(1) && !self.promote_largest_group(2) {
-                // No collapsible group at either level - last-ditch fallback:
-                // collapse the whole table into a single global wildcard entry.
-                self.entries.clear();
-
-                unwrap!(self.entries.push(ChangedAttr {
-                    endpoint: WILDCARD_ENDPOINT,
-                    cluster: WILDCARD_CLUSTER,
-                    attr: WILDCARD_ATTR,
-                    change_id: new.change_id,
-                }));
-
-                return;
-            }
-        }
-    }
-
-    /// Find the largest group of entries (>= 2) that share the same key at the
-    /// given promotion level, and collapse it into one coarser wildcard entry.
-    ///
-    /// Returns `true` if any promotion happened.
-    fn promote_largest_group(&mut self, level: u8) -> bool {
-        // Pick a pivot whose group is largest.
-        let mut best_pivot: Option<ChangedAttr> = None;
-        let mut best_count = 1usize;
-
-        for i in 0..self.entries.len() {
-            let pivot = &self.entries[i];
-            let Some(coarsened) = pivot.coarsen(level) else {
-                continue;
-            };
-
-            let count = self.entries.iter().filter(|e| coarsened.covers(e)).count();
-            if count > best_count {
-                best_count = count;
-                best_pivot = Some(pivot.clone());
-            }
-        }
-
-        let Some(pivot) = best_pivot else {
-            return false;
-        };
-        // `coarsen` already returned `Some` above for this pivot.
-        let mut coarsened = pivot.coarsen(level).unwrap();
-
-        // Remove all entries covered by `coarsened`, keeping the largest
-        // change_id to preserve recency.
-        let mut max_change_id = 0u64;
-        let mut i = 0;
-        while i < self.entries.len() {
-            if coarsened.covers(&self.entries[i]) {
-                if self.entries[i].change_id > max_change_id {
-                    max_change_id = self.entries[i].change_id;
-                }
-                self.entries.swap_remove(i);
-            } else {
-                i += 1;
-            }
-        }
-        coarsened.change_id = max_change_id;
-        // Safe: we just removed `best_count >= 2` entries, so there is room.
-        unwrap!(self.entries.push(coarsened));
-        true
-    }
 }
 
-/// Sentinel value for "any endpoint" inside a [`ChangedAttr`] entry.
+/// Sentinel value for "any endpoint" inside a [`ChangedPath`].
 ///
 /// Matter endpoint ids are `u16`; the Matter Core Specification caps practical
 /// endpoint numbering well below `0xFFFF`, and the CHIP reference SDK
@@ -1618,7 +1520,7 @@ impl ChangedAttrs {
 /// convention, so we can repurpose `u16::MAX` as an internal "wildcard" marker.
 const WILDCARD_ENDPOINT: EndptId = EndptId::MAX;
 
-/// Sentinel value for "any cluster" inside a [`ChangedAttr`] entry.
+/// Sentinel value for "any cluster" inside a [`ChangedPath`].
 ///
 /// Matter cluster ids are Manufacturer Extensible Identifiers (MEIs, Core Spec):
 /// `(vendor_prefix << 16) | suffix` with `0xFFFF` reserved as an
@@ -1627,132 +1529,37 @@ const WILDCARD_ENDPOINT: EndptId = EndptId::MAX;
 /// reference SDK uses the same value as `kInvalidClusterId`.
 const WILDCARD_CLUSTER: ClusterId = ClusterId::MAX;
 
-/// Sentinel value for "any attribute" inside a [`ChangedAttr`] entry.
+/// Sentinel value for "any attribute" inside a [`ChangedPath`].
 ///
 /// Same MEI argument as [`WILDCARD_CLUSTER`]: `0xFFFF_FFFF` cannot be a
 /// legitimate attribute id and matches CHIP's `kInvalidAttributeId`.
 const WILDCARD_ATTR: AttrId = AttrId::MAX;
 
-/// A record of one recently changed attribute.
-///
-/// A field holding its corresponding `WILDCARD_*` sentinel acts as a wildcard
-/// on that axis. Wildcards appear only as a result of "promotion" when the
-/// `changed_attrs` table becomes full and several concrete entries need to be
-/// coalesced into a coarser one.
-///
-/// Rust is free to reorder these fields under the default `repr(Rust)`, and
-/// it does so to minimize size: on 64-bit targets `size_of::<ChangedAttr>()`
-/// is 24 bytes (the `u64` change_id forces 8-byte alignment; the rest packs
-/// into the remaining 16 bytes). The previous `Option<u16> / Option<u32> /
-/// Option<u32>` encoding took 32 bytes per entry because `u16` / `u32` have
-/// no niche for `Option`. See `changed_attr_size_is_compact`.
-#[derive(Clone, Debug)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
-struct ChangedAttr {
-    endpoint: EndptId,
-    cluster: ClusterId,
-    attr: AttrId,
-    change_id: u64,
+/// Whether `path` is a wildcard on any axis.
+fn is_wildcard((endpoint, cluster, attr): ChangedPath) -> bool {
+    endpoint == WILDCARD_ENDPOINT || cluster == WILDCARD_CLUSTER || attr == WILDCARD_ATTR
 }
 
-impl ChangedAttr {
-    /// Create a concrete (non-wildcard) entry with the given parameters and change ID.
-    const fn concrete(endpoint: EndptId, cluster: ClusterId, attr: AttrId, change_id: u64) -> Self {
-        Self {
-            endpoint,
-            cluster,
-            attr,
-            change_id,
-        }
-    }
+/// Whether `outer` is as coarse as or coarser than `inner` on every axis.
+fn covers(outer: ChangedPath, inner: ChangedPath) -> bool {
+    (outer.0 == WILDCARD_ENDPOINT || outer.0 == inner.0)
+        && (outer.1 == WILDCARD_CLUSTER || outer.1 == inner.1)
+        && (outer.2 == WILDCARD_ATTR || outer.2 == inner.2)
+}
 
-    /// Return `true` if this entry is a wildcard on the endpoint axis, or `false` if it is concrete.
-    #[inline]
-    const fn is_endpoint_wildcard(&self) -> bool {
-        self.endpoint == WILDCARD_ENDPOINT
-    }
-
-    /// Return `true` if this entry is a wildcard on the cluster axis, or `false` if it is concrete.
-    #[inline]
-    const fn is_cluster_wildcard(&self) -> bool {
-        self.cluster == WILDCARD_CLUSTER
-    }
-
-    /// Return `true` if this entry is a wildcard on the attribute axis, or `false` if it is concrete.
-    #[inline]
-    const fn is_attr_wildcard(&self) -> bool {
-        self.attr == WILDCARD_ATTR
-    }
-
-    /// Whether this record covers the concrete attribute triple
-    /// `(endpoint, cluster, attr)`.
-    fn matches(&self, endpoint: EndptId, cluster: ClusterId, attr: AttrId) -> bool {
-        (self.is_endpoint_wildcard() || self.endpoint == endpoint)
-            && (self.is_cluster_wildcard() || self.cluster == cluster)
-            && (self.is_attr_wildcard() || self.attr == attr)
-    }
-
-    /// Whether `other` is semantically covered by `self` (i.e. `self` is as
-    /// coarse as or coarser than `other` on every axis).
-    fn covers(&self, other: &ChangedAttr) -> bool {
-        #[inline]
-        fn cov<T: Eq>(a: T, a_wild: bool, b: T, b_wild: bool) -> bool {
-            if a_wild {
-                true // self wildcard covers anything
-            } else if b_wild {
-                false // concrete doesn't cover wildcard
-            } else {
-                a == b
-            }
-        }
-        cov(
-            self.endpoint,
-            self.is_endpoint_wildcard(),
-            other.endpoint,
-            other.is_endpoint_wildcard(),
-        ) && cov(
-            self.cluster,
-            self.is_cluster_wildcard(),
-            other.cluster,
-            other.is_cluster_wildcard(),
-        ) && cov(
-            self.attr,
-            self.is_attr_wildcard(),
-            other.attr,
-            other.is_attr_wildcard(),
-        )
-    }
-
-    /// Build the coarsened wildcard entry representing `pivot`'s group at the
-    /// given level. Returns `None` if `pivot` cannot be promoted at that level
-    /// (e.g. its endpoint is already a wildcard for level 1 or 2).
-    fn coarsen(&self, level: u8) -> Option<Self> {
-        match level {
-            1 => {
-                if self.is_endpoint_wildcard() || self.is_cluster_wildcard() {
-                    return None;
-                }
-                Some(Self {
-                    change_id: 0,
-                    cluster: self.cluster,
-                    attr: WILDCARD_ATTR,
-                    endpoint: self.endpoint,
-                })
-            }
-            2 => {
-                if self.is_endpoint_wildcard() {
-                    return None;
-                }
-                Some(Self {
-                    change_id: 0,
-                    cluster: WILDCARD_CLUSTER,
-                    attr: WILDCARD_ATTR,
-                    endpoint: self.endpoint,
-                })
-            }
-            _ => unreachable!(),
-        }
-    }
+/// Every key that covers `path`: `path` itself and each of its coarsenings
+/// (`(e, c, *)`, `(e, *, *)`, `(*, c, *)` and `(*, *, *)`), finest first.
+/// Keys may repeat when `path` is itself a wildcard.
+fn covering((endpoint, cluster, attr): ChangedPath) -> impl Iterator<Item = ChangedPath> {
+    [
+        (endpoint, cluster, attr),
+        (endpoint, cluster, WILDCARD_ATTR),
+        (endpoint, WILDCARD_CLUSTER, WILDCARD_ATTR),
+        (WILDCARD_ENDPOINT, cluster, WILDCARD_ATTR),
+        (WILDCARD_ENDPOINT, WILDCARD_CLUSTER, WILDCARD_ATTR),
+    ]
+    .into_iter()
+    .filter(move |key| covers(*key, (endpoint, cluster, attr)))
 }
 
 /// Per-subscription context for an in-progress report.
@@ -1779,6 +1586,9 @@ pub struct ReportContext<'a, 's, const N: usize> {
     /// This is captured here because the subscription's own `max_seen_event_number`
     /// is not updated until the report completes as it is until then still used.
     next_max_seen_event_number: EventNumber,
+    /// When the oldest attribute change this report carries was recorded, if it
+    /// carries any. Added for zigbee-matter-rs latency measurement.
+    oldest_change: Option<Instant>,
     /// The next reported timestamp for the subscription,
     /// to be updated into it upon returning the subscription to the table.
     ///
@@ -1801,6 +1611,12 @@ impl<'a, 's, const N: usize> ReportContext<'a, 's, N> {
     /// Return a reference to the subscription being reported on.
     pub fn subscription(&self) -> &Subscription {
         unwrap!(self.subscription.as_ref())
+    }
+
+    /// When the oldest attribute change this report carries was recorded, if
+    /// it carries any.
+    pub fn oldest_change(&self) -> Option<Instant> {
+        self.oldest_change
     }
 
     /// Return the request of the subscription being reported on.
@@ -2176,10 +1992,7 @@ mod tests {
         attrs.record_wildcard(Some(1), Some(2));
 
         assert_eq!(attrs.entries.len(), 2);
-        assert!(attrs
-            .entries
-            .iter()
-            .any(|e| e.endpoint == 1 && e.cluster == 2 && e.is_attr_wildcard()));
+        assert!(attrs.entries.contains_key(&(1, 2, WILDCARD_ATTR)));
         assert!(attrs.contains_since(1, 3, 20, 0));
     }
 
@@ -2231,447 +2044,90 @@ mod tests {
     }
 
     #[test]
-    fn changes_on_every_bridged_endpoint_stay_endpoint_scoped() {
-        // Modified for zigbee-matter-rs: a full table must not report the whole
-        // data model while the changes span fewer endpoints than its capacity.
+    fn changes_on_every_bridged_endpoint_stay_exact() {
+        // Modified for zigbee-matter-rs: however many paths change between two
+        // reports, each stays its own entry and nothing else is reported.
         let mut attrs = ChangedAttrs::new();
-        for endpoint in 0..(MAX_CHANGED_ATTRS as u16 - 1) {
+        for endpoint in 1..=300u16 {
             for attr in 0..4 {
                 attrs.record(endpoint, 0x0402, attr);
                 attrs.record(endpoint, 0x0006, attr);
             }
         }
-        assert!(attrs.entries.len() <= MAX_CHANGED_ATTRS);
-        assert!(attrs.entries.iter().all(|e| !e.is_endpoint_wildcard()));
+        assert_eq!(attrs.entries.len(), 300 * 8);
+        assert!(attrs.entries.keys().all(|path| !is_wildcard(*path)));
         assert!(attrs.contains_since(7, 0x0402, 3, 0));
-        assert!(!attrs.contains_since(MAX_CHANGED_ATTRS as u16, 0x0402, 0, 0));
+        assert!(!attrs.contains_since(7, 0x0402, 4, 0));
+        assert!(!attrs.contains_since(7, 0x0008, 0, 0));
+        assert!(!attrs.contains_since(301, 0x0402, 0, 0));
     }
 
     #[test]
-    fn changed_attrs_promotion_on_overflow_same_cluster() {
+    fn a_subscriber_sees_only_the_paths_changed_since_its_watermark() {
         let mut attrs = ChangedAttrs::new();
-        // Fill the table with distinct concrete entries on the same (endpoint, cluster).
-        for attr in 0..MAX_CHANGED_ATTRS as u32 {
-            attrs.record(1, 2, attr);
+        for endpoint in 1..=100u16 {
+            attrs.record(endpoint, 0x0406, 0);
         }
-        assert_eq!(attrs.entries.len(), MAX_CHANGED_ATTRS);
+        let seen = attrs.watermark();
+        attrs.record(42, 0x0406, 0);
 
-        // One more record must still succeed - the existing entries get promoted.
-        let overflow_id = attrs.record(1, 2, 9999);
-        assert_eq!(overflow_id as usize, MAX_CHANGED_ATTRS + 1);
-
-        // The table must never overflow its capacity.
-        assert!(attrs.entries.len() <= MAX_CHANGED_ATTRS);
-
-        // Every originally-recorded concrete attribute must still be reported as
-        // "changed" when queried from since=0 (possibly via a coarser wildcard).
-        for attr in 0..MAX_CHANGED_ATTRS as u32 {
-            assert!(
-                attrs.contains_since(1, 2, attr, 0),
-                "attr {} lost after promotion",
-                attr
-            );
-        }
-        assert!(attrs.contains_since(1, 2, 9999, 0));
-
-        // The new overflow entry is visible from the previous watermark.
-        assert!(attrs.contains_since(1, 2, 9999, MAX_CHANGED_ATTRS as u64));
+        assert!(attrs.any_since(seen));
+        assert!(attrs.contains_since(42, 0x0406, 0, seen));
+        assert!(!attrs.contains_since(41, 0x0406, 0, seen));
+        assert!(!attrs.contains_since(43, 0x0406, 0, seen));
     }
 
     #[test]
-    fn changed_attrs_promotion_to_global_wildcard() {
+    fn purging_up_to_the_slowest_subscriber_keeps_newer_changes() {
         let mut attrs = ChangedAttrs::new();
-        // Entries spread across many endpoints/clusters/attrs to force promotion
-        // past the (endpoint, cluster, *) and (endpoint, *, *) levels.
-        for i in 0..(MAX_CHANGED_ATTRS as u16 + 5) {
-            attrs.record(i, i as u32, i as u32);
+        for endpoint in 1..=100u16 {
+            attrs.record(endpoint, 0x0006, 0);
         }
-        assert!(attrs.entries.len() <= MAX_CHANGED_ATTRS);
-        // All previously-recorded triples must still report as changed.
-        for i in 0..(MAX_CHANGED_ATTRS as u16 + 5) {
-            assert!(attrs.contains_since(i, i as u32, i as u32, 0));
-        }
-        // And an arbitrary never-recorded triple may or may not be covered
-        // (over-reporting is allowed), but `any_since(0)` must be true.
-        assert!(attrs.any_since(0));
-    }
+        let slowest = attrs.watermark();
+        attrs.record(5, 0x0006, 0);
+        attrs.purge_up_to(slowest);
 
-    /// These promotion tests were written for upstream's 16-entry table. Fill
-    /// the rest of the larger table with entries that form no group at either
-    /// promotion level, so the tests exercise the same promotions.
-    fn pad_to_upstream_capacity(attrs: &mut ChangedAttrs) {
-        for i in 0..(MAX_CHANGED_ATTRS - 16) {
-            attrs.record(1000 + i as u16, 0x1000 + i as u32, 0);
-        }
-    }
-
-    #[test]
-    fn promotion_prefers_largest_level_1_group() {
-        // 10 entries on (1, 1, *) and 5 singletons on (1, k, 0) for k=2..=6
-        // (= 15 entries total). One extra record fills the table, then an
-        // overflowing record forces exactly ONE level-1 promotion which must
-        // collapse the big (1, 1, *) group while leaving singletons concrete.
-        let mut attrs = ChangedAttrs::new();
-        pad_to_upstream_capacity(&mut attrs);
-        for attr in 0..10u32 {
-            attrs.record(1, 1, attr);
-        }
-        for cluster in 2..=6u32 {
-            attrs.record(1, cluster, 0);
-        }
-        // Fill exactly to capacity without overflow.
-        attrs.record(1, 1, 100);
-        assert_eq!(attrs.entries.len(), MAX_CHANGED_ATTRS);
-
-        // Now overflow to trigger promotion.
-        attrs.record(2, 2, 2);
-        assert!(attrs.entries.len() <= MAX_CHANGED_ATTRS);
-
-        // The big (1, 1, *) group became exactly one wildcard entry.
-        let wild_11 = attrs
-            .entries
-            .iter()
-            .filter(|e| e.endpoint == 1 && e.cluster == 1 && e.is_attr_wildcard())
-            .count();
-        assert_eq!(wild_11, 1);
-        // No concrete (1, 1, _) entries survived.
-        let concrete_11 = attrs
-            .entries
-            .iter()
-            .filter(|e| e.endpoint == 1 && e.cluster == 1 && !e.is_attr_wildcard())
-            .count();
-        assert_eq!(concrete_11, 0);
-        // Singletons on (1, k, 0) for k=2..=6 remain concrete.
-        for cluster in 2..=6u32 {
-            let n = attrs
-                .entries
-                .iter()
-                .filter(|e| e.endpoint == 1 && e.cluster == cluster && e.attr == 0)
-                .count();
-            assert_eq!(n, 1, "singleton (1, {}, 0) should remain concrete", cluster);
-        }
-        // The new (2, 2, 2) entry is present as a concrete entry.
-        assert!(attrs
-            .entries
-            .iter()
-            .any(|e| e.endpoint == 2 && e.cluster == 2 && e.attr == 2));
-
-        // All original triples still report as changed.
-        for attr in 0..10u32 {
-            assert!(attrs.contains_since(1, 1, attr, 0));
-        }
-        for cluster in 2..=6u32 {
-            assert!(attrs.contains_since(1, cluster, 0, 0));
-        }
-        assert!(attrs.contains_since(1, 1, 100, 0));
-        assert!(attrs.contains_since(2, 2, 2, 0));
-    }
-
-    #[test]
-    fn promotion_is_minimal_only_one_group_collapsed_per_overflow() {
-        // Two big level-1 groups of equal size. A single overflow must collapse
-        // only ONE of them, not both (minimal promotion).
-        let mut attrs = ChangedAttrs::new();
-        pad_to_upstream_capacity(&mut attrs);
-        // Group A: (1, 1, 0..8) = 8 entries
-        for attr in 0..8u32 {
-            attrs.record(1, 1, attr);
-        }
-        // Group B: (2, 2, 0..8) = 8 entries
-        for attr in 0..8u32 {
-            attrs.record(2, 2, attr);
-        }
-        assert_eq!(attrs.entries.len(), MAX_CHANGED_ATTRS);
-
-        // Overflow with an unrelated entry.
-        attrs.record(9, 9, 9);
-
-        // Exactly one of the groups got collapsed into a wildcard.
-        let a_wild = attrs
-            .entries
-            .iter()
-            .any(|e| e.endpoint == 1 && e.cluster == 1 && e.is_attr_wildcard());
-        let b_wild = attrs
-            .entries
-            .iter()
-            .any(|e| e.endpoint == 2 && e.cluster == 2 && e.is_attr_wildcard());
-        assert!(
-            a_wild ^ b_wild,
-            "expected exactly one of the groups to be collapsed (A: {}, B: {})",
-            a_wild,
-            b_wild
-        );
-        // The un-collapsed group still has all 8 concrete entries.
-        let a_concrete = attrs
-            .entries
-            .iter()
-            .filter(|e| e.endpoint == 1 && e.cluster == 1 && !e.is_attr_wildcard())
-            .count();
-        let b_concrete = attrs
-            .entries
-            .iter()
-            .filter(|e| e.endpoint == 2 && e.cluster == 2 && !e.is_attr_wildcard())
-            .count();
-        assert!(
-            (a_wild && a_concrete == 0 && b_concrete == 8)
-                || (b_wild && b_concrete == 0 && a_concrete == 8)
-        );
-    }
-
-    #[test]
-    fn promotion_falls_back_to_level_2_when_no_level_1_group() {
-        // All (endpoint, cluster) pairs are unique (level-1 groups are all
-        // singletons) but endpoints repeat, so level-2 groups are non-trivial.
-        let mut attrs = ChangedAttrs::new();
-        pad_to_upstream_capacity(&mut attrs);
-        for cluster in 0..8u32 {
-            attrs.record(1, cluster, 0);
-        }
-        for cluster in 0..8u32 {
-            attrs.record(2, cluster, 0);
-        }
-        assert_eq!(attrs.entries.len(), MAX_CHANGED_ATTRS);
-
-        attrs.record(3, 9, 9);
-        assert!(attrs.entries.len() <= MAX_CHANGED_ATTRS);
-
-        // No level-1 wildcard (endpoint, cluster, *) was produced.
-        let lvl1_wild = attrs
-            .entries
-            .iter()
-            .filter(|e| {
-                !e.is_endpoint_wildcard() && !e.is_cluster_wildcard() && e.is_attr_wildcard()
-            })
-            .count();
-        assert_eq!(lvl1_wild, 0);
-        // Exactly one level-2 wildcard on endpoint 1 or 2 was produced.
-        let ep1_wild = attrs
-            .entries
-            .iter()
-            .any(|e| e.endpoint == 1 && e.is_cluster_wildcard() && e.is_attr_wildcard());
-        let ep2_wild = attrs
-            .entries
-            .iter()
-            .any(|e| e.endpoint == 2 && e.is_cluster_wildcard() && e.is_attr_wildcard());
-        assert!(ep1_wild ^ ep2_wild);
-        // No global wildcard was produced either.
-        assert!(!attrs
-            .entries
-            .iter()
-            .any(|e| e.is_endpoint_wildcard() && e.is_cluster_wildcard() && e.is_attr_wildcard()));
-
-        // All originals still visible.
-        for cluster in 0..8u32 {
-            assert!(attrs.contains_since(1, cluster, 0, 0));
-            assert!(attrs.contains_since(2, cluster, 0, 0));
-        }
-        assert!(attrs.contains_since(3, 9, 9, 0));
-    }
-
-    #[test]
-    fn promotion_falls_back_to_global_only_when_no_lower_group() {
-        // All-distinct endpoints AND (endpoint, cluster) pairs: no level-1 or
-        // level-2 group has >=2 entries. Overflow must collapse everything to
-        // a single global wildcard.
-        let mut attrs = ChangedAttrs::new();
-        for i in 0..MAX_CHANGED_ATTRS as u16 {
-            attrs.record(i, i as u32, i as u32);
-        }
-        assert_eq!(attrs.entries.len(), MAX_CHANGED_ATTRS);
-
-        attrs.record(100, 200, 300);
         assert_eq!(attrs.entries.len(), 1);
-        let only = &attrs.entries[0];
-        assert!(
-            only.is_endpoint_wildcard() && only.is_cluster_wildcard() && only.is_attr_wildcard()
+        assert!(attrs.any_since(slowest));
+        assert!(attrs.contains_since(5, 0x0006, 0, slowest));
+
+        attrs.purge_up_to(attrs.watermark());
+        assert!(attrs.entries.is_empty());
+        assert!(!attrs.any_since(0));
+    }
+
+    #[test]
+    fn a_concrete_change_under_a_recorded_wildcard_refreshes_it() {
+        let mut attrs = ChangedAttrs::new();
+        attrs.record_wildcard(Some(1), Some(2));
+        let id = attrs.record(1, 2, 7);
+
+        assert_eq!(attrs.entries.len(), 1);
+        assert_eq!(
+            attrs.entries.get(&(1, 2, WILDCARD_ATTR)).map(|e| e.0),
+            Some(id)
         );
-
-        // Every previously-recorded triple is still covered.
-        for i in 0..MAX_CHANGED_ATTRS as u16 {
-            assert!(attrs.contains_since(i, i as u32, i as u32, 0));
-        }
-        assert!(attrs.contains_since(100, 200, 300, 0));
     }
 
     #[test]
-    fn promotion_preserves_max_change_id_in_coarsened_entry() {
-        // After collapsing a (1, 1, *) group, the resulting wildcard's
-        // change_id must equal the max change_id of the collapsed entries.
+    fn a_global_wildcard_covers_every_path() {
         let mut attrs = ChangedAttrs::new();
-        for attr in 0..MAX_CHANGED_ATTRS as u32 {
-            attrs.record(1, 1, attr);
-        }
-        let max_before = attrs.watermark();
+        attrs.record(1, 2, 3);
+        attrs.record_wildcard(Some(4), None);
+        attrs.record_wildcard(None, None);
 
-        attrs.record(2, 2, 2);
-        let wild = attrs
-            .entries
-            .iter()
-            .find(|e| e.endpoint == 1 && e.cluster == 1 && e.is_attr_wildcard())
-            .expect("(1, 1, *) wildcard was produced");
-        assert_eq!(wild.change_id, max_before);
-
-        // contains_since respects that watermark exactly.
-        assert!(attrs.contains_since(1, 1, 0, max_before - 1));
-        assert!(!attrs.contains_since(1, 1, 0, max_before));
+        assert_eq!(attrs.entries.len(), 1);
+        assert!(attrs.contains_since(99, 99, 99, 0));
     }
 
     #[test]
-    fn promotion_with_existing_wildcard_refreshes_instead_of_promoting_again() {
-        // Build a state where (1, 1, *) wildcard already exists via a forced
-        // promotion. Recording another (1, 1, k) must refresh that wildcard's
-        // change_id without producing any new entry.
-        let mut attrs = ChangedAttrs::new();
-        for attr in 0..MAX_CHANGED_ATTRS as u32 {
-            attrs.record(1, 1, attr);
-        }
-        attrs.record(2, 2, 2); // forces (1, 1, *) promotion
-
-        // Now the table has 2 entries: (1, 1, *) and (2, 2, 2).
-        assert_eq!(attrs.entries.len(), 2);
-        let wm_after_promo = attrs.watermark();
-
-        let new_id = attrs.record(1, 1, 42);
-        // No new entry: still 2 entries. Wildcard's change_id advanced.
-        assert_eq!(attrs.entries.len(), 2);
-        assert_eq!(new_id, wm_after_promo + 1);
-        let wild = attrs
-            .entries
-            .iter()
-            .find(|e| e.endpoint == 1 && e.cluster == 1 && e.is_attr_wildcard())
-            .unwrap();
-        assert_eq!(wild.change_id, new_id);
-    }
-
-    #[test]
-    fn promotion_capacity_invariant_under_sustained_churn() {
-        // Sustained mixed churn must never let the table exceed its capacity,
-        // and every freshly-recorded triple must remain visible immediately
-        // after recording.
-        let mut attrs = ChangedAttrs::new();
-        for i in 0..1000u32 {
-            let endpoint = (i % 7) as u16;
-            let cluster = i % 13;
-            let attr = i;
-            attrs.record(endpoint, cluster, attr);
-            assert!(
-                attrs.entries.len() <= MAX_CHANGED_ATTRS,
-                "capacity exceeded at i={}",
-                i
-            );
-            assert!(
-                attrs.contains_since(endpoint, cluster, attr, 0),
-                "just-recorded triple lost at i={}",
-                i
-            );
-        }
-    }
-
-    #[test]
-    fn promotion_iterated_into_same_existing_wildcard() {
-        // Once (1, 1, *) exists, repeated inserts on that group must never
-        // grow the table, and never trigger further promotion.
-        let mut attrs = ChangedAttrs::new();
-        for attr in 0..MAX_CHANGED_ATTRS as u32 {
-            attrs.record(1, 1, attr);
-        }
-        attrs.record(2, 2, 2); // -> [(1,1,*), (2,2,2)]
-        assert_eq!(attrs.entries.len(), 2);
-
-        for attr in 100..200u32 {
-            attrs.record(1, 1, attr);
-            assert_eq!(attrs.entries.len(), 2);
-        }
-    }
-
-    #[test]
-    fn promotion_escalates_when_level_1_group_still_insufficient() {
-        // Pathological case: a single level-1 group of size 2 exists, the rest
-        // are singletons. After the first overflow, that group collapses
-        // (freeing 1 slot), but the table is still full once the new record
-        // tries to be inserted on a fresh singleton location. Subsequent
-        // overflows must escalate to level-2 / global.
-        let mut attrs = ChangedAttrs::new();
-        // 2 entries sharing (1, 1, *) -- a single level-1 group of size 2.
-        attrs.record(1, 1, 0);
-        attrs.record(1, 1, 1);
-        // Fill the rest with unique (endpoint, cluster) pairs.
-        for i in 0..(MAX_CHANGED_ATTRS as u16 - 2) {
-            attrs.record(10 + i, 100 + i as u32, i as u32);
-        }
-        assert_eq!(attrs.entries.len(), MAX_CHANGED_ATTRS);
-
-        // First overflow: the only level-1 group collapses; then the new entry
-        // gets inserted.
-        attrs.record(50, 50, 50);
-        assert!(attrs.entries.len() <= MAX_CHANGED_ATTRS);
-        // The (1, 1, *) wildcard is present.
-        assert!(attrs
-            .entries
-            .iter()
-            .any(|e| e.endpoint == 1 && e.cluster == 1 && e.is_attr_wildcard()));
-
-        // Keep feeding: eventually we must fall back to level-2 or global
-        // without breaking correctness.
-        for i in 0..200u32 {
-            let endpoint = 200 + (i % 5) as u16;
-            let cluster = 300 + (i % 3);
-            let attr = i;
-            attrs.record(endpoint, cluster, attr);
-            assert!(attrs.entries.len() <= MAX_CHANGED_ATTRS);
-            assert!(attrs.contains_since(endpoint, cluster, attr, 0));
-        }
-        // Historical triples still covered.
-        assert!(attrs.contains_since(1, 1, 0, 0));
-        assert!(attrs.contains_since(1, 1, 1, 0));
-        assert!(attrs.contains_since(50, 50, 50, 0));
-    }
-
-    #[test]
-    fn changed_attr_covers_wildcards() {
-        let concrete = ChangedAttr::concrete(1, 2, 3, 1);
-        let any_attr = ChangedAttr {
-            endpoint: 1,
-            cluster: 2,
-            attr: WILDCARD_ATTR,
-            change_id: 1,
-        };
-        let any_cluster = ChangedAttr {
-            endpoint: 1,
-            cluster: WILDCARD_CLUSTER,
-            attr: WILDCARD_ATTR,
-            change_id: 1,
-        };
-        let global = ChangedAttr {
-            endpoint: WILDCARD_ENDPOINT,
-            cluster: WILDCARD_CLUSTER,
-            attr: WILDCARD_ATTR,
-            change_id: 1,
-        };
-
-        assert!(any_attr.covers(&concrete));
-        assert!(any_cluster.covers(&concrete));
-        assert!(global.covers(&concrete));
-        // Concrete does not cover wildcards.
-        assert!(!concrete.covers(&any_attr));
-        assert!(!concrete.covers(&global));
-        // Concrete matches itself.
-        assert!(concrete.matches(1, 2, 3));
-        assert!(!concrete.matches(1, 2, 4));
-        // Wildcards match any concrete triple on the wildcarded axis.
-        assert!(any_attr.matches(1, 2, 99));
-        assert!(!any_attr.matches(1, 9, 99));
-        assert!(global.matches(99, 99, 99));
-    }
-
-    #[test]
-    fn changed_attr_size_is_compact() {
-        // `ChangedAttr` must stay at 24 bytes on 64-bit targets: `u64` change_id
-        // forces 8-byte alignment, and the `(u32, u32, u16)` path tuple fits in
-        // the remaining 16 bytes (4 + 4 + 2 + 6 padding). Regressing back to an
-        // `Option<u16> / Option<u32> / Option<u32>` encoding would bump this to
-        // 32 bytes per entry, i.e. +128 bytes per `Subscriptions` table.
-        assert_eq!(core::mem::size_of::<ChangedAttr>(), 24);
+    fn covering_keys_cover_the_path() {
+        let keys: std::vec::Vec<_> = covering((1, 2, 3)).collect();
+        assert_eq!(keys.len(), 5);
+        assert!(keys.iter().all(|key| covers(*key, (1, 2, 3))));
+        assert!(!covers((1, 2, 3), (1, 2, WILDCARD_ATTR)));
+        assert!(covers((WILDCARD_ENDPOINT, 2, WILDCARD_ATTR), (9, 2, 3)));
+        assert!(!covers((WILDCARD_ENDPOINT, 2, WILDCARD_ATTR), (9, 3, 3)));
     }
 
     // ---------- Subscriptions ----------
