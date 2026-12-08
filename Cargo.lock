@@ -1154,12 +1154,13 @@ dependencies = [
 [[package]]
 name = "matter-bridge"
 version = "0.1.0"
-source = "git+https://github.com/Monofin/matter-bridge-rs?rev=00505b1bd58c287322c2a9f772230c1e1e83146f#00505b1bd58c287322c2a9f772230c1e1e83146f"
+source = "git+https://github.com/Monofin/matter-bridge-rs?rev=10559af8515d958f34ed5dbd587376deeb098322#10559af8515d958f34ed5dbd587376deeb098322"
 dependencies = [
  "anyhow",
  "embassy-futures",
  "embassy-time",
  "embassy-time-queue-utils",
+ "log",
  "rand",
  "rs-matter",
  "rs-matter-node-core",
@@ -1170,7 +1171,7 @@ dependencies = [
 [[package]]
 name = "matter-bridge-host"
 version = "0.1.0"
-source = "git+https://github.com/Monofin/matter-bridge-rs?rev=00505b1bd58c287322c2a9f772230c1e1e83146f#00505b1bd58c287322c2a9f772230c1e1e83146f"
+source = "git+https://github.com/Monofin/matter-bridge-rs?rev=10559af8515d958f34ed5dbd587376deeb098322#10559af8515d958f34ed5dbd587376deeb098322"
 dependencies = [
  "anyhow",
  "libc",
@@ -1903,7 +1904,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-im"
 version = "0.5.0"
-source = "git+https://github.com/project-chip/rs-matter?rev=caeeff5835ed31af12b36da3146ac55c751535c8#caeeff5835ed31af12b36da3146ac55c751535c8"
+source = "git+https://github.com/Monofin/matter-bridge-rs?rev=10559af8515d958f34ed5dbd587376deeb098322#10559af8515d958f34ed5dbd587376deeb098322"
 dependencies = [
  "defmt",
  "log",
@@ -1966,7 +1967,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-node-core"
 version = "0.5.0"
-source = "git+https://github.com/Monofin/matter-bridge-rs?rev=00505b1bd58c287322c2a9f772230c1e1e83146f#00505b1bd58c287322c2a9f772230c1e1e83146f"
+source = "git+https://github.com/Monofin/matter-bridge-rs?rev=10559af8515d958f34ed5dbd587376deeb098322#10559af8515d958f34ed5dbd587376deeb098322"
 dependencies = [
  "bitflags 2.13.2",
  "cfg-if",
@@ -3007,9 +3008,11 @@ dependencies = [
  "ember-coordinator",
  "env_logger",
  "libc",
+ "log",
  "matter-bridge-host",
  "rs-matter",
  "rs-matter-node-core",
+ "rs-matter-stack",
  "serde",
  "serde_json",
  "tempfile",

@@ -29,11 +29,20 @@ pub struct Source {
     /// The physical key of a reviewed multi-key remote, such as "on" or "left".
     #[serde(default)]
     pub button: Option<String>,
+    /// Let the bridge own the Matter Lighting services (timers, global scene,
+    /// power-on settings, Identify effects) that this lamp's interview did not
+    /// establish. See CONFIGURATION.md.
+    #[serde(default)]
+    pub emulate_lighting: bool,
 }
 pub struct Routes {
     pub motion: crate::motion::Motion,
     pub tuya: crate::tuya::Routes,
     pub lighting: BTreeMap<u16, (u64, u8)>,
+    /// Lighting parts the bridge owns, for endpoints in `lighting`.
+    pub emulated: BTreeMap<u16, crate::emulation::Parts>,
+    /// Endpoints whose Identify TriggerEffect the bridge plays as timed Identify.
+    pub emulated_effects: BTreeSet<u16>,
     pub thermostats: BTreeMap<u16, ((u64, u8), matter_frontend::ThermostatCapabilities)>,
     pub fans: BTreeMap<u16, ((u64, u8), matter_frontend::FanSequence)>,
     pub meters: BTreeMap<(u16, u32, u32), crate::meter::Probe>,
@@ -53,6 +62,8 @@ impl Routes {
         let mut motion = crate::motion::Motion::default();
         let mut tuya = crate::tuya::Routes::default();
         let mut lighting = BTreeMap::new();
+        let mut emulated = BTreeMap::new();
+        let mut emulated_effects = BTreeSet::new();
         let mut thermostats = BTreeMap::new();
         let mut fans = BTreeMap::new();
         let mut features = matter_frontend::EndpointFeatures::default();
@@ -80,6 +91,10 @@ impl Routes {
                     && (2..=0xfffe).contains(&s.matter_endpoint),
                 "invalid source or endpoint"
             );
+            features
+                .serials
+                .entry(s.matter_endpoint)
+                .or_insert_with(|| format!("{ieee:016x}-{:02x}", s.endpoint));
             ensure!(
                 !matches!(
                     s.kind,
@@ -99,6 +114,7 @@ impl Routes {
                 "\"button\" selects a key of a button source"
             );
             let mut motion_cluster = None;
+            let mut lux_cluster = None;
             let mut button_cluster = None;
             let mut profile = 0x0104;
             let cluster = if s.tuya.is_some()
@@ -125,7 +141,9 @@ impl Routes {
                         | Kind::Contact
                         | Kind::WaterLeak
                         | Kind::Occupancy(_)
-                ) {
+                )
+                || (s.kind == Kind::Illuminance && s.interview.is_some())
+            {
                 let name = s
                     .interview
                     .as_ref()
@@ -195,8 +213,14 @@ impl Routes {
                         matches!(&entry.observation,
                         Observation::CommandsReceived {endpoint,cluster:3,commands}
                         if *endpoint==s.endpoint && commands.contains(&0x40))
-                    }) {
+                    }) || crate::lighting::silent_discovery(&report, s.endpoint)
+                    {
                         features.identification_effects.insert(s.matter_endpoint);
+                    } else if s.emulate_lighting
+                        && method == matter_frontend::Presentation::LightOutput
+                    {
+                        features.identification_effects.insert(s.matter_endpoint);
+                        emulated_effects.insert(s.matter_endpoint);
                     }
                     wanted.insert((s.endpoint, 3));
                 }
@@ -423,11 +447,31 @@ impl Routes {
                                 "not an interviewed light"
                             );
                             if let Some(limits) = s.kind.color() {
+                                let physical = crate::color::classify_features(&report, &ep);
+                                // The lamp's own startup colour temperature, or
+                                // the bridge's when the source asks for it.
+                                let own = physical.is_some_and(|p| colour_subset(limits, p));
+                                let emulated_startup = !own
+                                    && s.emulate_lighting
+                                    && physical.is_some_and(|p| {
+                                        colour_subset(
+                                            limits,
+                                            matter_frontend::ColorFeatures {
+                                                startup_temperature: p.temperature.is_some(),
+                                                ..p
+                                            },
+                                        )
+                                    });
                                 ensure!(
-                                    crate::color::classify_features(&report, &ep)
-                                        .is_some_and(|physical| colour_subset(limits, physical)),
+                                    own || emulated_startup,
                                     "selected colour capabilities or physical startup setting were not established by interview"
                                 );
+                                if emulated_startup {
+                                    emulated
+                                        .entry(s.matter_endpoint)
+                                        .or_insert_with(crate::emulation::Parts::default)
+                                        .startup_temperature = true;
+                                }
                                 ensure!(
                                     routes
                                         .insert((ieee, s.endpoint, 0x300), s.matter_endpoint)
@@ -459,9 +503,24 @@ impl Routes {
                                     level_quirks.insert(s.matter_endpoint, quirk);
                                 }
                             }
-                            if crate::lighting::classify(&report, &ep) {
+                            let physical = crate::lighting::physical(&report, &ep);
+                            if physical.all() {
                                 lighting.insert(s.matter_endpoint, (ieee, s.endpoint));
                                 features.lighting.insert(s.matter_endpoint);
+                            } else if s.emulate_lighting {
+                                ensure!(
+                                    physical.base,
+                                    "emulated Lighting needs an interviewed typed OnOff value"
+                                );
+                                lighting.insert(s.matter_endpoint, (ieee, s.endpoint));
+                                features.lighting.insert(s.matter_endpoint);
+                                let parts = emulated
+                                    .entry(s.matter_endpoint)
+                                    .or_insert_with(crate::emulation::Parts::default);
+                                *parts = crate::emulation::Parts {
+                                    startup_temperature: parts.startup_temperature,
+                                    ..physical.missing(s.kind.dimmable())
+                                };
                             }
                             power.insert(s.matter_endpoint, (ieee, s.endpoint));
                         }
@@ -484,6 +543,12 @@ impl Routes {
                                     "dimmable outlet requires Level Control"
                                 );
                                 ensure!(
+                                    zigbee_devices::outlet::Outlets::builtin()?
+                                        .resolve(maker, model, &ep, device_type)
+                                        .is_none(),
+                                    "this product's reviewed profile is a plain outlet: it advertises Level Control but does not dim"
+                                );
+                                ensure!(
                                     routes
                                         .insert((ieee, s.endpoint, 8), s.matter_endpoint)
                                         .is_none(),
@@ -499,6 +564,29 @@ impl Routes {
                                 features.lighting.insert(s.matter_endpoint);
                             }
                             power.insert(s.matter_endpoint, (ieee, s.endpoint));
+                        }
+                        // A standard server keeps the standard path. Without one,
+                        // only a reviewed motion profile that reports light level
+                        // elsewhere (Aqara P1 in its Lumi cluster, VALLHORN on an
+                        // endpoint whose descriptor omits the server) qualifies.
+                        Kind::Illuminance if !servers.contains(&0x0400) => {
+                            let input = zigbee_devices::input::Inputs::builtin()?
+                                .resolve(maker, model, &ep, device_type)
+                                .filter(|input| input.publishes("illuminance"))
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!("missing interviewed measurement server")
+                                })?;
+                            let cluster = [0x0400, 0xfcc0]
+                                .into_iter()
+                                .find(|&cluster| input.handles(cluster))
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!("reviewed profile reports no light level")
+                                })?;
+                            lux_cluster = Some(cluster);
+                            motion.add_lux(
+                                (ieee, s.endpoint),
+                                crate::motion::Lux::new(s.matter_endpoint, input, cluster),
+                            )?;
                         }
                         _ => ensure!(
                             servers.contains(&u16::try_from(s.kind.cluster())?),
@@ -519,6 +607,7 @@ impl Routes {
                         Kind::Air(substance) => substance.cluster() as u16,
                         Kind::Contact | Kind::WaterLeak => zigbee_devices::ias::CLUSTER,
                         Kind::Occupancy(_) => motion_cluster.unwrap_or(0x0406),
+                        Kind::Illuminance => lux_cluster.unwrap_or(0x0400),
                         Kind::PositionAwareCover(_) => 0x0102,
                         Kind::Button => button_cluster.expect("validated button"),
                         Kind::OnOffLight
@@ -624,7 +713,9 @@ impl Routes {
                 );
             }
             // The keys of one remote share its command clusters.
-            if s.tuya.is_none() && s.button.is_none() {
+            // Profile light level is decoded by the motion module, not by
+            // attribute routes, and the bridge never reads or binds it.
+            if s.tuya.is_none() && s.button.is_none() && lux_cluster.is_none() {
                 ensure!(
                     routes
                         .insert((ieee, s.endpoint, cluster), s.matter_endpoint)
@@ -640,10 +731,34 @@ impl Routes {
                 .all(|id| !routes.values().any(|other| other == id)),
             "cannot mix standard and Tuya observations on one Matter endpoint"
         );
+        // Several Matter endpoints can come from one Zigbee endpoint, such as one switch per
+        // remote key. Those also carry their Matter endpoint so each bridged identity is unique.
+        let mut uses = BTreeMap::<String, usize>::new();
+        for serial in features.serials.values() {
+            *uses.entry(serial.clone()).or_default() += 1;
+        }
+        for (ep, serial) in features.serials.iter_mut() {
+            if uses[serial.as_str()] > 1 {
+                serial.push_str(&format!("-{ep:x}"));
+            }
+        }
+        ensure!(
+            sources.iter().all(|s| !s.emulate_lighting
+                || matches!(
+                    s.kind,
+                    Kind::OnOffLight
+                        | Kind::DimmableLight
+                        | Kind::ColorTemperatureLight(_)
+                        | Kind::ExtendedColorLight(_)
+                )),
+            "\"emulate_lighting\" applies to lights"
+        );
         Ok(Self {
             motion,
             tuya,
             lighting,
+            emulated,
+            emulated_effects,
             thermostats,
             fans,
             meters,
@@ -724,7 +839,11 @@ impl Routes {
             && let Some(&id) = self.routes.get(&(ieee, ep, cl))
             && self.lighting.contains_key(&id)
         {
-            return crate::lighting::reports(id, body);
+            return crate::lighting::reports(
+                id,
+                self.emulated.get(&id).copied().unwrap_or_default(),
+                body,
+            );
         }
         if cl == 1
             && let Some(&id) = self.routes.get(&(ieee, ep, cl))
@@ -975,6 +1094,7 @@ mod tests {
         Source {
             motion_hold_seconds: None,
             button: None,
+            emulate_lighting: false,
             phase: crate::meter::Phase::A,
             tuya: None,
             ieee: ieee.into(),

@@ -67,6 +67,12 @@ report is required after restart. Choose instance freshness long enough to cover
 the intended hold. These mappings expose occupancy. IKEA’s brightness-threshold
 flag is a separate function.
 
+## Thermostats reading sensors directly
+
+A Matter thermostat can take its room temperature straight from a bridged sensor: an administrator gives the thermostat a Binding entry for the sensor's Temperature Measurement endpoint, turns on its remote sensing, and grants it View access to that cluster on the bridge. The thermostat then subscribes to the bridge itself, with no controller in the path. When a sensor misses its freshness window the bridge reports the measurement as null, so the thermostat never keeps a stale reading.
+
+Each such thermostat holds its own session and subscription. The bridge is built for 64 sessions, 64 subscriptions and 8 access control entries per fabric with up to 16 subjects each, which leaves room for a house of thermostats next to the usual controllers. The Thread border routers must advertise a route to the thermostats' prefix and the bridge host must accept it.
+
 ## Interviewing a new device
 
 With an existing valid instance manifest and the Compose environment set, stop the running instance, perform one admission interview, then resume it.
@@ -108,6 +114,10 @@ docker run --rm --network none --read-only --user "$MATTER_UID:$MATTER_GID" \
 The check takes shared locks and validates every active endpoint against the identity ledger. It checks IAS allocations against the configured network and decodes Matter credentials, root settings, the saved clock, fan settings, endpoint labels and active scene tables. Startup reconciliation runs in memory so the backup stays read-only. The command reports the number of recovered fabrics. Compare the count to the controllers commissioned before backup. To prove that each controller still holds the matching credentials, reconnect each one and read an existing endpoint after the controlled restart.
 
 A migration from the Rust MQTT bridge can preserve the existing IAS zone numbers. Stop the previous radio owner and take its backup first. Run `zigbee-matter --import-ias /backup/ias-zones.redb /private/matter-state` against that quiescent source. This reserves existing IDs by IEEE address and endpoint. The running coordinator still verifies CIE identity, sensor type and membership before enrollment. A conflicting allocation aborts the whole import. Rollback uses the previous bridge and its own complete state directory.
+
+The same migration can reuse the previous bridge's device records. `zigbee-matter --adopt /backup/state /private/matter-state` copies each finished `members/*.member` record without using the radio. A light or plug record from the Rust MQTT bridge lacks the writable-access and received-command evidence that Lighting and Identify need, so adoption interviews those devices by radio instead. Joining stays closed. Adoption starts from the record's last short address and also broadcasts a network address request, so mains devices answer without a button press. Battery devices are interviewed when they next wake, within the 10-minute adoption window. To limit a run to mains devices, pass a JSON list such as `[{"ieee":"14b457fffef69b75","short":62375,"awake":true}]` instead of the directory. Give each dimmable light an `identify` presentation such as `"light_output"`. `--check-config` reports any light or dimmable plug that still lacks evidence before the radio is handed over. A lamp that genuinely lacks the Matter Lighting services (most Tuya lamps, some IKEA and GLEDOPTO lamps) needs `"emulate_lighting": true` on its source, so the bridge provides only the missing ones; see [emulated Lighting](EMULATED-LIGHTING.md).
+
+A new instance advertises for commissioning for 15 minutes after its first start. Have the controller ready before starting it, or restart the bridge to open the window again.
 
 Set `endpoint_labels` in the manifest to an object such as `{"2":"Hall motion","3":"Kitchen socket"}`. Each key must be a configured Matter endpoint. Labels allow 32 UTF-8 bytes. Both fabrics see a controller's saved name, including an intentionally empty name. Controller interfaces can also maintain their own display names.
 

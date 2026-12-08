@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+release=$(cd -- "$(dirname -- "$0")" && pwd -P)
+case "${1:-check}" in
+  check) exec /usr/bin/python3 -I "$release/pilot-support.py" pilot check "$release" ;;
+  start)
+    expected=$(sha256sum -- "$release/pilot-support.py" | cut -d ' ' -f 1)
+    digest=$(/usr/bin/python3 -I -c 'import hashlib,sys; from pathlib import Path; p=Path(sys.argv[1]); print(hashlib.sha256(str(p).encode()+p.joinpath("pilot-support.py").read_bytes()).hexdigest())' "$release")
+    privileged=/run/zigbee-matter-pilot-$digest
+    sudo -n /usr/bin/install -d -o root -g root -m 0755 "$privileged"
+    if [[ ! -e $privileged/pilot-support.py ]]; then
+      sudo -n /usr/bin/install -o root -g root -m 0555 "$release/pilot-support.py" "$privileged/pilot-support.py"
+    fi
+    cmp -- "$release/pilot-support.py" "$privileged/pilot-support.py"
+    actual=$(sha256sum -- "$privileged/pilot-support.py" | cut -d ' ' -f 1)
+    [[ $actual == "$expected" ]] || { echo 'Installed helper hash differs; refusing privileged execution.' >&2; exit 1; }
+    pointer=$(mktemp "$release/.privileged-helper.XXXXXXXX")
+    printf '%s\n' "$privileged/pilot-support.py" >"$pointer"
+    mv -- "$pointer" "$release/privileged-helper"
+    exec sudo -n /usr/bin/python3 -I "$privileged/pilot-support.py" pilot start "$release" ;;
+  return)
+    helper=$(cat -- "$release/privileged-helper")
+    [[ $helper =~ ^/run/zigbee-matter-pilot-[a-f0-9]{64}/pilot-support.py$ ]] || exit 1
+    exec sudo -n /usr/bin/python3 -I "$helper" pilot return "$release" ;;
+  *) echo 'usage: pilot check|start|return' >&2; exit 2 ;;
+esac

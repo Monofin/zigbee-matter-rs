@@ -68,7 +68,7 @@ The full-capacity serialization test fills every group and key set across all
 five fabrics: each fabric requires 15,021 bytes, within the 32 KiB persistence
 buffer. The complete fixed-size fabric allocation is 60,408 bytes. The test
 also rejects endpoint 129 and group 33 and checks a persisted round trip.
-See `vendor/rs-matter-node-core/UPSTREAM.md` for the exact pinned adaptation.
+See `vendor/rs-matter-node-core/UPSTREAM.md` in matter-bridge-rs for the exact pinned adaptation.
 Scenes have no SceneNames feature. The physical scene projection covers OnOff,
 level, ordinary/native-enhanced hue, XY and colour temperature. Ordinary hue is
 retained privately with the standard scene tuple; it is not invented as a new

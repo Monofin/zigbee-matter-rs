@@ -268,6 +268,40 @@ fn complete(report: &InterviewReport) -> Option<u64> {
         .flatten()
 }
 
+/// An On/Off server endpoint whose record lacks the attribute-access and
+/// received-command discovery that a native interview performs. Lights and
+/// plugs need that evidence before they can serve Lighting and Identify, so
+/// such a record is interviewed by radio instead of copied.
+fn lacks_switch_evidence(report: &InterviewReport) -> Option<u8> {
+    let mut switching = BTreeSet::new();
+    let mut evidenced = BTreeSet::new();
+    for e in &report.entries {
+        match &e.observation {
+            Observation::SimpleDescriptor {
+                endpoint,
+                descriptor,
+                ..
+            } if descriptor.servers.contains(&6) => {
+                switching.insert(*endpoint);
+            }
+            Observation::AttributeAccess {
+                endpoint,
+                cluster: 6,
+                ..
+            }
+            | Observation::CommandsReceived {
+                endpoint,
+                cluster: 6,
+                ..
+            } => {
+                evidenced.insert(*endpoint);
+            }
+            _ => {}
+        }
+    }
+    switching.difference(&evidenced).next().copied()
+}
+
 /// Devices with a complete interview already in this state directory.
 pub fn interviewed(dir: &Path) -> Result<BTreeSet<u64>> {
     let mut done = BTreeSet::new();
@@ -337,6 +371,17 @@ pub fn import_records(source: &Path, store: &Interviews) -> Result<Imported> {
             imported.unusable.push((file, why.into()));
             continue;
         };
+        if let Some(endpoint) = lacks_switch_evidence(&report) {
+            imported.unusable.push((
+                file,
+                format!(
+                    "endpoint {endpoint} switches power but the record has no writable-access or \
+                     received-command evidence (a record copied from another bridge); it needs a \
+                     radio interview"
+                ),
+            ));
+            continue;
+        }
         let at = report.entries.first().map_or(0, |e| e.unix_ms);
         if best.get(&ieee).is_none_or(|(t, _, _)| at >= *t) {
             best.insert(ieee, (at, file, report));
@@ -366,9 +411,36 @@ pub fn import_records(source: &Path, store: &Interviews) -> Result<Imported> {
     Ok(imported)
 }
 
+/// A NWK_addr_rsp to one of this run's requests: the device and its address.
+fn address_reply(payload: &[u8], asked: &BTreeSet<u8>) -> Option<(u64, u16)> {
+    let msg = incoming(payload).ok()?;
+    let [token, 0, rest @ ..] = msg.body else {
+        return None;
+    };
+    let ieee = u64::from_le_bytes(rest.get(..8)?.try_into().ok()?);
+    asked.contains(token).then_some(())?;
+    crate::device_reports::confirmed_node(&msg, None, ieee, *token).map(|node| (ieee, node))
+}
+
 struct Pending {
     candidate: Candidate,
     attempts: u8,
+}
+
+/// Ask the network for an awake device's current short address. Routers and
+/// mains devices answer a broadcast ZDO NWK_addr_req at once; the reply is
+/// matched in the waiting loop. A recorded short address may be stale.
+async fn ask_address(link: &mut Ezsp<'_>, ieee: u64, seq: u8) -> Result<()> {
+    let mut args = 0xfffd_u16.to_le_bytes().to_vec();
+    args.extend([0; 12]); // ZDO network address request, default radius
+    args.extend([0xff, 11, seq]);
+    args.extend(ieee.to_le_bytes());
+    args.extend([0, 0]);
+    ensure!(
+        matches!(request(link, 0x36, &args).await?.as_slice(), [0, _]),
+        "address request rejected"
+    );
+    Ok(())
 }
 
 /// Interview one candidate into a fresh record. Returns whether it is complete.
@@ -453,6 +525,20 @@ pub async fn run(
             pending.remove(&ieee);
         }
     }
+    let mut asked = BTreeSet::new();
+    let mut seq = 0x80u8;
+    for p in pending
+        .values()
+        .filter(|p| p.candidate.awake != Some(false))
+    {
+        seq = seq.wrapping_add(1);
+        // The adapter has a small broadcast table: when it is full, ask again at the next reminder.
+        if let Err(e) = ask_address(link, p.candidate.ieee, seq).await {
+            println!("ADOPT address requests deferred: {e}");
+            break;
+        }
+        asked.insert(seq);
+    }
     let mut gave_up = Vec::new();
     let deadline = Instant::now() + window;
     let mut reminder = Instant::now();
@@ -472,6 +558,17 @@ pub async fn run(
                     .join(", ")
             );
             reminder = now + Duration::from_secs(60);
+            for p in pending
+                .values()
+                .filter(|p| p.candidate.awake != Some(false))
+            {
+                seq = seq.wrapping_add(1);
+                if let Err(e) = ask_address(link, p.candidate.ieee, seq).await {
+                    println!("ADOPT address requests deferred: {e}");
+                    break;
+                }
+                asked.insert(seq);
+            }
         }
         let Some(cb) = interview::next(link, deadline.min(reminder)).await? else {
             continue;
@@ -481,6 +578,14 @@ pub async fn run(
                 p.candidate.short = Some(short);
                 ieee
             })
+        } else if cb.id == 0x45
+            && let Some((ieee, short)) = address_reply(&cb.payload, &asked)
+            && pending.contains_key(&ieee)
+        {
+            let p = pending.get_mut(&ieee).expect("matched");
+            println!("ADOPT {ieee:016x}: answered at {short:#06x}");
+            p.candidate.short = Some(short);
+            Some(ieee)
         } else if cb.id == 0x45 {
             let sender = incoming(&cb.payload)?.sender;
             let known = pending
@@ -747,6 +852,47 @@ mod tests {
             import_records(state.path(), &interviews)?,
             Imported::default()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_copied_light_record_without_switch_evidence_needs_a_radio_interview() -> Result<()> {
+        let light = |extra: &str| {
+            format!(
+                "{}\n{}\n{}\n{extra}{}\n",
+                r#"{"unix_ms":1,"event":"target","ieee":"14b457fffef69b75","short":62375,"identity_source":"z2m_database"}"#,
+                r#"{"unix_ms":2,"event":"active_endpoints","sequence":1,"endpoints":[1]}"#,
+                r#"{"unix_ms":3,"event":"simple_descriptor","sequence":2,"endpoint":1,"descriptor":{"profile":260,"device":269,"version":1,"servers":[0,3,4,5,6,8,768],"clients":[]}}"#,
+                r#"{"unix_ms":5,"event":"finished"}"#,
+            )
+        };
+        let source = tempfile::tempdir()?;
+        std::fs::write(source.path().join("14b457fffef69b75.member"), light(""))?;
+        let state = tempfile::tempdir()?;
+        let store = Store::open(state.path())?;
+        let imported = import_records(source.path(), &store.interviews())?;
+        assert!(imported.copied.is_empty());
+        assert!(imported.unusable[0].1.contains("needs a radio interview"));
+        // The member record still names the device and its last address.
+        assert_eq!(
+            load_candidates(source.path())?,
+            [Candidate {
+                ieee: 0x14b457fffef69b75,
+                short: Some(62375),
+                awake: None
+            }]
+        );
+
+        let evidenced = concat!(
+            r#"{"unix_ms":4,"event":"commands_received","endpoint":1,"cluster":6,"commands":[0,1,2]}"#,
+            "\n"
+        );
+        std::fs::write(
+            source.path().join("14b457fffef69b75.member"),
+            light(evidenced),
+        )?;
+        let imported = import_records(source.path(), &store.interviews())?;
+        assert_eq!(imported.copied, [0x14b457fffef69b75]);
         Ok(())
     }
 }

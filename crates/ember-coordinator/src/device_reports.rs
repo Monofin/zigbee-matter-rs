@@ -55,7 +55,11 @@ pub struct Directory {
     peers: Arc<Mutex<BTreeSet<u64>>>,
     fixed_inventory: bool,
     reverse: RefCell<reverse::Reverse>,
+    announced: Announcements,
 }
+/// Device announcements from configured peers, oldest first, for the
+/// application to act on (for example a lamp's power-on settings).
+pub type Announcements = Arc<Mutex<Vec<(u64, Instant)>>>;
 impl Default for Directory {
     fn default() -> Self {
         Self {
@@ -65,6 +69,7 @@ impl Default for Directory {
             peers: Arc::default(),
             fixed_inventory: false,
             reverse: RefCell::default(),
+            announced: Arc::default(),
         }
     }
 }
@@ -93,6 +98,15 @@ pub(crate) async fn decode(
         return Ok(None);
     };
     if msg.aps.profile == 0 {
+        if let Some(ieee) = announcement(&msg)
+            && directory.accepts(ieee)
+        {
+            let mut queue = directory.announced.lock().unwrap();
+            // Bounded: a consumer that stops draining cannot grow it forever.
+            if queue.len() < 256 {
+                queue.push((ieee, cb.received));
+            }
+        }
         radio
             .dispatch_services(&cb, source)
             .await
@@ -177,6 +191,19 @@ pub(crate) async fn decode(
     directory.deliver(radio, cb, ieee, &interested).await
 }
 
+/// A ZDO Device_annce (0x0013) sent by the device it names.
+fn announcement(msg: &crate::received_frame::Incoming<'_>) -> Option<u64> {
+    if (msg.aps.profile, msg.aps.cluster, msg.aps.src, msg.aps.dst) != (0, 0x0013, 0, 0) {
+        return None;
+    }
+    let [_, lo, hi, ieee @ .., _capability] = msg.body else {
+        return None;
+    };
+    let node = u16::from_le_bytes([*lo, *hi]);
+    let ieee = u64::from_le_bytes(ieee.try_into().ok()?);
+    (node == msg.sender && crate::ash::valid_pair(ieee, node)).then_some(ieee)
+}
+
 fn application_input(msg: &crate::received_frame::Incoming<'_>) -> bool {
     matches!(msg.aps.profile, 0x0104 | 0xc05e)
         && (1..=240).contains(&msg.aps.src)
@@ -247,7 +274,7 @@ pub async fn next_or<T>(
 
 /// Accept a correlated single-device response, including a router answering
 /// about a sleeping neighbor. The subject is the body, not the APS sender.
-fn confirmed_node(
+pub(crate) fn confirmed_node(
     msg: &crate::received_frame::Incoming<'_>,
     source: Option<u64>,
     ieee: u64,
@@ -353,6 +380,11 @@ impl Directory {
     /// wake on `changed()` so a quiet leave also retires presentation state.
     pub fn subscribe_invalidations(&self) -> watch::Receiver<BTreeMap<u64, Instant>> {
         self.invalidations.subscribe()
+    }
+
+    /// The queue that device announcements are added to; drain it with `take`.
+    pub fn announcements(&self) -> Announcements {
+        self.announced.clone()
     }
 
     fn retired(&self, peers: impl IntoIterator<Item = (u64, Instant)>) {
@@ -699,6 +731,44 @@ mod tests {
                 id,
                 5
             ),
+            None
+        );
+    }
+
+    fn zdo(cluster: u16, sender: u16, body: &[u8]) -> Vec<u8> {
+        let mut raw = vec![0, 0, 0];
+        raw.extend(cluster.to_le_bytes());
+        raw.extend([0, 0, 0, 0, 0, 0, 0, 0xff, 0]);
+        raw.extend(sender.to_le_bytes());
+        raw.extend([0xff, 0xff, u8::try_from(body.len()).unwrap()]);
+        raw.extend(body);
+        raw
+    }
+
+    #[test]
+    fn only_a_device_announcing_itself_is_queued() {
+        let ieee: u64 = 0xccccccfffe2c4376;
+        let mut body = vec![7];
+        body.extend(0x5205u16.to_le_bytes());
+        body.extend(ieee.to_le_bytes());
+        body.push(0x8e);
+        let raw = zdo(0x0013, 0x5205, &body);
+        let msg = crate::received_frame::incoming(&raw).unwrap();
+        assert_eq!(super::announcement(&msg), Some(ieee));
+        // Relayed or mismatched addresses, other ZDO clusters, short bodies.
+        let raw = zdo(0x0013, 0x1234, &body);
+        assert_eq!(
+            super::announcement(&crate::received_frame::incoming(&raw).unwrap()),
+            None
+        );
+        let raw = zdo(0x8000, 0x5205, &body);
+        assert_eq!(
+            super::announcement(&crate::received_frame::incoming(&raw).unwrap()),
+            None
+        );
+        let raw = zdo(0x0013, 0x5205, &body[..10]);
+        assert_eq!(
+            super::announcement(&crate::received_frame::incoming(&raw).unwrap()),
             None
         );
     }

@@ -18,6 +18,8 @@ pub enum Function {
     Color,
     Meter(u32, u32),
     TuyaQuery,
+    /// Bridge-owned Lighting work: timers, power-on settings, republishing.
+    Emulation,
 }
 
 pub fn startup(routes: &Routes) -> Vec<(u16, Function)> {
@@ -65,14 +67,24 @@ pub async fn read(
     other: &mut impl FnMut(&Report) -> anyhow::Result<()>,
 ) -> anyhow::Result<Vec<Observation>> {
     match function {
+        // The receive loop runs emulation work itself.
+        Function::Emulation => Ok(Vec::new()),
         Function::TuyaQuery => {
             crate::tuya_startup::query(ep, &routes.tuya, radio, directory, seq, until, other)
                 .await?;
             Ok(Vec::new())
         }
         Function::Lighting => {
-            crate::lighting::refresh(radio, directory, routes.lighting[&ep], seq, until, other)
-                .await
+            crate::lighting::refresh(
+                radio,
+                directory,
+                routes.lighting[&ep],
+                routes.emulated.get(&ep).copied().unwrap_or_default(),
+                seq,
+                until,
+                other,
+            )
+            .await
         }
         Function::Heat => {
             let (peer, limits) = routes.thermostats[&ep];
@@ -113,7 +125,8 @@ pub async fn read(
                 radio,
                 directory,
                 routes.power[&ep],
-                routes.lighting.contains_key(&ep),
+                routes.lighting.contains_key(&ep)
+                    && !routes.emulated.get(&ep).is_some_and(|p| p.startup_level),
                 seq,
                 until,
                 other,
@@ -121,9 +134,17 @@ pub async fn read(
             .await
         }
         Function::Color => {
-            let Some(limits) = routes.kinds[&ep].color() else {
+            let Some(mut limits) = routes.kinds[&ep].color() else {
                 anyhow::bail!("endpoint has no color temperature control")
             };
+            // A bridge-owned startup setting is not read from the lamp.
+            if routes
+                .emulated
+                .get(&ep)
+                .is_some_and(|p| p.startup_temperature)
+            {
+                limits.startup_temperature = false;
+            }
             crate::color::refresh(
                 radio,
                 directory,
@@ -536,6 +557,10 @@ pub fn affected(
         Operation::Lighting(LightingCommand::Startup(_)) => add(6, &[0x4003]),
         Operation::Lighting(LightingCommand::OnTime(_)) => add(6, &[0x4001]),
         Operation::Lighting(LightingCommand::OffWaitTime(_)) => add(6, &[0x4002]),
+        // The bridge sends only On or Off for these on an emulated lamp.
+        Operation::Lighting(
+            LightingCommand::TimedOff { .. } | LightingCommand::OffWithEffect { .. },
+        ) if routes.emulated.get(&endpoint).is_some_and(|p| p.timers) => add(6, &[0]),
         Operation::Lighting(_) => {
             add(6, &[0, 0x4000, 0x4001, 0x4002]);
             if routes.kinds[&endpoint].dimmable() {

@@ -12,8 +12,8 @@ use std::{collections::BTreeSet, time::Instant};
 use zigbee_devices::tuya::household::CLUSTER;
 
 fn supported(projection: &Projection) -> bool {
-    // The reviewed service owns eligibility: currently MeteredSwitch and
-    // DoubleSocket. Never turn this into a generic query for sleepy sensors.
+    // The reviewed service owns eligibility: currently MeteredSwitch,
+    // DoubleSocket and Cover. Never turn this into a generic query for sleepy sensors.
     datapoint_query(projection.device, 0).is_some()
 }
 
@@ -139,7 +139,8 @@ mod tests {
         ] {
             routes.insert(ep, p).unwrap();
         }
-        assert_eq!(endpoints(&routes), vec![10, 20, 21]);
+        // The curtain motor (peer 6) is mains powered and answers a read-all.
+        assert_eq!(endpoints(&routes), vec![10, 20, 21, 32]);
         assert_eq!(endpoints(&Routes::default()), Vec::<u16>::new());
     }
 }
