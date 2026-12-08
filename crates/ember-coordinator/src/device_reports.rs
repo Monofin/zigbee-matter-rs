@@ -440,7 +440,7 @@ impl Directory {
     }
 
     pub async fn resolve(
-        &mut self,
+        &self,
         radio: &mut Ezsp<'_>,
         ieee: u64,
         sequence: &mut u8,

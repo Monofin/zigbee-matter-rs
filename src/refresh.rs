@@ -247,6 +247,8 @@ pub enum Work {
     Request(Option<matter_frontend::Request>),
     Refresh((u16, Function)),
     Reconcile((u16, Function)),
+    /// A pipelined command needs the radio, or has finished.
+    Pipeline,
 }
 
 type Key = (u16, Function);

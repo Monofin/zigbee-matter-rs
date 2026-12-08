@@ -1,4 +1,4 @@
-//! Read a member back before reporting command success. Never replay a mutation.
+//! Read a member back after each command. Never replay a mutation.
 use crate::observed::Reply;
 use anyhow::{Result, bail, ensure};
 use ember_coordinator::{
@@ -26,6 +26,7 @@ pub(crate) struct Mutation {
     membership: Option<MembershipWindow>,
     permit: Option<matter_frontend::CommandPermit>,
     admission: Option<Box<dyn FnOnce(Instant)>>,
+    acknowledgement: Option<Box<dyn FnOnce()>>,
 }
 pub(crate) struct MembershipWindow {
     pub ieee: u64,
@@ -47,6 +48,7 @@ impl Mutation {
             admitted_at: None,
             permit,
             admission: None,
+            acknowledgement: None,
             membership: None,
         }
     }
@@ -67,6 +69,16 @@ impl Mutation {
     pub fn on_admission(&mut self, observe: impl FnOnce(Instant) + 'static) {
         self.admission = Some(Box::new(observe));
     }
+    /// Run `observe` once, when the device first acknowledges a command of
+    /// this mutation as accepted.
+    pub fn on_acknowledgement(&mut self, observe: impl FnOnce() + 'static) {
+        self.acknowledgement = Some(Box::new(observe));
+    }
+    pub(crate) fn acknowledged(&mut self) {
+        if let Some(observe) = self.acknowledgement.take() {
+            observe();
+        }
+    }
     pub(crate) fn preserve_partial_change(&mut self) {
         self.state = MutationState::MayHaveApplied;
     }
@@ -80,6 +92,92 @@ impl Mutation {
             observe(self.admitted_at.unwrap());
         }
         Ok(())
+    }
+}
+
+/// One device transaction at a time, as seen by a command: address resolution
+/// and a correlated request and response.
+///
+/// [`Inline`] drives the radio itself and routes unrelated reports while it
+/// waits. [`crate::pipeline::Pipelined`] hands each request to the radio loop
+/// and waits for the loop to route the response back, so commands to different
+/// devices are in flight together.
+pub(crate) trait Link {
+    async fn resolve(&mut self, ieee: u64, until: Instant) -> Result<Member>;
+    /// Send a ZCL frame (its sequence number is assigned on send) and wait for
+    /// the response command `response` with the same sequence number.
+    async fn exchange(
+        &mut self,
+        member: &Member,
+        peer: (u64, u8),
+        cluster: u16,
+        frame: &mut [u8],
+        response: u8,
+        until: Instant,
+    ) -> Result<Reply<Vec<u8>>>;
+}
+
+/// A [`Link`] that owns the radio for the whole transaction.
+pub(crate) struct Inline<'a, 'r, F> {
+    pub radio: &'a mut Ezsp<'r>,
+    pub directory: &'a Directory,
+    pub seq: &'a mut u8,
+    pub other: &'a mut F,
+}
+
+impl<F: FnMut(&Report) -> Result<()>> Link for Inline<'_, '_, F> {
+    async fn resolve(&mut self, ieee: u64, until: Instant) -> Result<Member> {
+        self.directory
+            .resolve(self.radio, ieee, self.seq, until, self.other)
+            .await
+    }
+    async fn exchange(
+        &mut self,
+        member: &Member,
+        peer: (u64, u8),
+        cluster: u16,
+        frame: &mut [u8],
+        response: u8,
+        until: Instant,
+    ) -> Result<Reply<Vec<u8>>> {
+        exchange(
+            self.radio,
+            self.directory,
+            member,
+            peer,
+            cluster,
+            frame,
+            response,
+            self.seq,
+            until,
+            self.other,
+        )
+        .await
+    }
+}
+
+/// Whether `r` is the ZCL response `response` to the frame sent to `peer` on
+/// `cluster` with sequence number `token`.
+pub(crate) fn answers(
+    r: &Report,
+    peer: (u64, u8),
+    cluster: u16,
+    token: u8,
+    response: u8,
+) -> Option<&[u8]> {
+    if r.ieee == peer.0
+        && r.endpoint == peer.1
+        && r.destination == 1
+        && r.profile == 0x0104
+        && r.cluster == cluster
+        && let [control, tsn, cmd, payload @ ..] = r.body.as_slice()
+        && control & 0xef == 0x08
+        && *tsn == token
+        && *cmd == response
+    {
+        Some(payload)
+    } else {
+        None
     }
 }
 
@@ -103,31 +201,32 @@ pub(crate) async fn exchange(
     let token = member.send(radio, peer.1, cluster, frame, seq).await?;
     loop {
         ensure!(Instant::now() < until, "Zigbee response timed out");
-        let Activity::Report(r) = device_reports::next_or(
-            radio,
-            directory,
-            |_, _| true,
-            tokio::time::sleep_until(until.into()),
-        )
-        .await?
-        else {
-            bail!("Zigbee response timed out")
+        // Pipelined commands keep going while this transaction waits.
+        let wake = async {
+            tokio::select! {
+                _ = tokio::time::sleep_until(until.into()) => false,
+                _ = crate::pipeline::ready(crate::pipeline::Scope::Sends) => true,
+            }
+        };
+        let r = match device_reports::next_or(radio, directory, |_, _| true, wake).await? {
+            Activity::Report(r) => r,
+            Activity::Wake(true) => {
+                let scope = crate::pipeline::Scope::Sends;
+                crate::pipeline::serve(scope, radio, directory, seq, other).await;
+                crate::pipeline::sweep(radio);
+                continue;
+            }
+            Activity::Wake(false) => bail!("Zigbee response timed out"),
         };
         ensure!(member.current(radio), "device rejoined during transaction");
-        if r.ieee == peer.0
-            && r.endpoint == peer.1
-            && r.destination == 1
-            && r.profile == 0x0104
-            && r.cluster == cluster
-            && let [control, tsn, cmd, payload @ ..] = r.body.as_slice()
-            && control & 0xef == 0x08
-            && *tsn == token
-            && *cmd == response
-        {
+        if let Some(payload) = answers(&r, peer, cluster, token, response) {
             return Ok(Reply {
                 value: payload.to_vec(),
                 received: r.received,
             });
+        }
+        if crate::pipeline::deliver(&r) {
+            continue;
         }
         other(&r)?;
     }
@@ -138,25 +237,31 @@ pub(crate) async fn read_attr(
     directory: &Directory,
     member: &Member,
     peer: (u64, u8),
-    (cluster, attr, ty): (u16, u16, u8),
+    attr: (u16, u16, u8),
     seq: &mut u8,
     until: Instant,
     other: &mut impl FnMut(&Report) -> Result<()>,
 ) -> Result<Reply<Vec<u8>>> {
-    let [lo, hi] = attr.to_le_bytes();
-    let reply = exchange(
+    let mut link = Inline {
         radio,
         directory,
-        member,
-        peer,
-        cluster,
-        &mut [0x10, 0, 0, lo, hi],
-        1,
         seq,
-        until,
         other,
-    )
-    .await?;
+    };
+    read_attr_via(&mut link, member, peer, attr, until).await
+}
+
+pub(crate) async fn read_attr_via(
+    link: &mut impl Link,
+    member: &Member,
+    peer: (u64, u8),
+    (cluster, attr, ty): (u16, u16, u8),
+    until: Instant,
+) -> Result<Reply<Vec<u8>>> {
+    let [lo, hi] = attr.to_le_bytes();
+    let reply = link
+        .exchange(member, peer, cluster, &mut [0x10, 0, 0, lo, hi], 1, until)
+        .await?;
     ensure!(
         reply.value.starts_with(&[lo, hi, 0, ty]),
         "attribute read failed or returned an unexpected type"
@@ -169,25 +274,40 @@ pub(crate) async fn write_attr(
     directory: &Directory,
     member: &Member,
     peer: (u64, u8),
-    (cluster, attr, ty): (u16, u16, u8),
+    attr: (u16, u16, u8),
     value: &[u8],
     seq: &mut u8,
     until: Instant,
     other: &mut impl FnMut(&Report) -> Result<()>,
     mutation: &mut crate::controls::Mutation,
 ) -> Result<()> {
+    ensure!(member.current(radio), "write expired before send");
+    let mut link = Inline {
+        radio,
+        directory,
+        seq,
+        other,
+    };
+    write_attr_via(&mut link, member, peer, attr, value, until, mutation).await
+}
+
+pub(crate) async fn write_attr_via(
+    link: &mut impl Link,
+    member: &Member,
+    peer: (u64, u8),
+    (cluster, attr, ty): (u16, u16, u8),
+    value: &[u8],
+    until: Instant,
+    mutation: &mut crate::controls::Mutation,
+) -> Result<()> {
     let [lo, hi] = attr.to_le_bytes();
     let mut frame = vec![0x10, 0, 2, lo, hi, ty];
     frame.extend(value);
-    ensure!(
-        Instant::now() < until && member.current(radio),
-        "write expired before send"
-    );
+    ensure!(Instant::now() < until, "write expired before send");
     mutation.admit()?;
-    let reply = exchange(
-        radio, directory, member, peer, cluster, &mut frame, 4, seq, until, other,
-    )
-    .await?;
+    let reply = link
+        .exchange(member, peer, cluster, &mut frame, 4, until)
+        .await?;
     if matches!(reply.value.as_slice(), [status, a, b] if *status!=0 && [*a,*b]==[lo,hi]) {
         mutation.state = MutationState::Refused;
     }
@@ -207,41 +327,45 @@ pub(crate) async fn command_ack(
     other: &mut impl FnMut(&Report) -> Result<()>,
     mutation: &mut crate::controls::Mutation,
 ) -> Result<Instant> {
-    ensure!(
-        Instant::now() < until && member.current(radio),
-        "command expired before send"
-    );
+    ensure!(member.current(radio), "command expired before send");
+    let mut link = Inline {
+        radio,
+        directory,
+        seq,
+        other,
+    };
+    command_ack_via(&mut link, member, peer, cluster, frame, until, mutation).await
+}
+
+pub(crate) async fn command_ack_via(
+    link: &mut impl Link,
+    member: &Member,
+    peer: (u64, u8),
+    cluster: u16,
+    frame: &mut [u8],
+    until: Instant,
+    mutation: &mut crate::controls::Mutation,
+) -> Result<Instant> {
+    ensure!(Instant::now() < until, "command expired before send");
     mutation.admit()?;
-    let reply = exchange(
-        radio, directory, member, peer, cluster, frame, 0x0b, seq, until, other,
-    )
-    .await?;
+    let reply = link
+        .exchange(member, peer, cluster, frame, 0x0b, until)
+        .await?;
     if matches!(reply.value.as_slice(), [cmd,status] if *cmd==frame[2] && *status!=0) {
         mutation.state = MutationState::Refused;
     }
     ensure!(reply.value == [frame[2], 0], "device rejected command");
+    mutation.acknowledged();
     Ok(reply.received)
 }
+
 async fn read_member(
-    radio: &mut Ezsp<'_>,
-    directory: &Directory,
+    link: &mut impl Link,
     member: &Member,
     peer: (u64, u8),
-    seq: &mut u8,
     until: Instant,
-    other: &mut impl FnMut(&Report) -> Result<()>,
 ) -> Result<Reply<bool>> {
-    let raw = read_attr(
-        radio,
-        directory,
-        member,
-        peer,
-        (6, 0, 0x10),
-        seq,
-        until,
-        other,
-    )
-    .await?;
+    let raw = read_attr_via(link, member, peer, (6, 0, 0x10), until).await?;
     match raw.value.as_slice() {
         [v @ 0..=1] => Ok(Reply {
             value: *v == 1,
@@ -253,18 +377,25 @@ async fn read_member(
 
 pub async fn read(
     radio: &mut Ezsp<'_>,
-    directory: &mut Directory,
+    directory: &Directory,
     peer: (u64, u8),
     seq: &mut u8,
     until: Instant,
     other: &mut impl FnMut(&Report) -> Result<()>,
 ) -> Result<Reply<bool>> {
-    let member = directory.resolve(radio, peer.0, seq, until, other).await?;
-    read_member(radio, directory, &member, peer, seq, until, other).await
+    let mut link = Inline {
+        radio,
+        directory,
+        seq,
+        other,
+    };
+    let member = link.resolve(peer.0, until).await?;
+    read_member(&mut link, &member, peer, until).await
 }
+
 pub async fn execute(
     radio: &mut Ezsp<'_>,
-    directory: &mut Directory,
+    directory: &Directory,
     peer: (u64, u8),
     op: PowerCommand,
     seq: &mut u8,
@@ -272,34 +403,44 @@ pub async fn execute(
     other: &mut impl FnMut(&Report) -> Result<()>,
     mutation: &mut crate::controls::Mutation,
 ) -> Result<Reply<bool>> {
-    let member = directory.resolve(radio, peer.0, seq, until, other).await?;
-    let (command, want) = match op {
-        PowerCommand::Off => (0, false),
-        PowerCommand::On => (1, true),
-        PowerCommand::Toggle => (
-            2,
-            !read_member(radio, directory, &member, peer, seq, until, other)
-                .await?
-                .value,
-        ),
-    };
-    ensure!(Instant::now() < until, "command expired before send");
-    command_ack(
+    let mut link = Inline {
         radio,
         directory,
+        seq,
+        other,
+    };
+    execute_via(&mut link, peer, op, until, mutation).await
+}
+
+/// Send the command, then read the state back. Toggle reports whatever state
+/// the device reads back after acknowledging it: reading first as well would
+/// add a radio round trip before the command is even sent.
+pub(crate) async fn execute_via(
+    link: &mut impl Link,
+    peer: (u64, u8),
+    op: PowerCommand,
+    until: Instant,
+    mutation: &mut crate::controls::Mutation,
+) -> Result<Reply<bool>> {
+    let member = link.resolve(peer.0, until).await?;
+    let (command, want) = match op {
+        PowerCommand::Off => (0, Some(false)),
+        PowerCommand::On => (1, Some(true)),
+        PowerCommand::Toggle => (2, None),
+    };
+    command_ack_via(
+        link,
         &member,
         peer,
         6,
         &mut [1, 0, command],
-        seq,
         until,
-        other,
         mutation,
     )
     .await?;
-    let confirmed = read_member(radio, directory, &member, peer, seq, until, other).await?;
+    let confirmed = read_member(link, &member, peer, until).await?;
     ensure!(
-        confirmed.value == want,
+        want.is_none_or(|want| confirmed.value == want),
         "device did not confirm requested state"
     );
     Ok(confirmed)
@@ -308,6 +449,47 @@ pub async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn report(body: &[u8]) -> Report {
+        Report {
+            received: Instant::now(),
+            ieee: 7,
+            profile: 0x0104,
+            destination: 1,
+            endpoint: 2,
+            cluster: 6,
+            body: body.to_vec(),
+        }
+    }
+
+    #[test]
+    fn only_the_correlated_response_answers_a_transaction() {
+        // Default response to command 1 with status 0, sequence 9.
+        let r = report(&[0x18, 9, 0x0b, 1, 0]);
+        assert_eq!(answers(&r, (7, 2), 6, 9, 0x0b), Some(&[1, 0][..]));
+        // Another sequence number, response command, cluster, endpoint or device.
+        assert_eq!(answers(&r, (7, 2), 6, 8, 0x0b), None);
+        assert_eq!(answers(&r, (7, 2), 6, 9, 0x01), None);
+        assert_eq!(answers(&r, (7, 2), 8, 9, 0x0b), None);
+        assert_eq!(answers(&r, (7, 3), 6, 9, 0x0b), None);
+        assert_eq!(answers(&r, (8, 2), 6, 9, 0x0b), None);
+        // A client-to-server frame with the same sequence is not a response.
+        assert_eq!(
+            answers(&report(&[0x10, 9, 0x0b, 1, 0]), (7, 2), 6, 9, 0x0b),
+            None
+        );
+    }
+
+    #[test]
+    fn acknowledgement_observer_runs_once() {
+        let seen = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut mutation = Mutation::new(None);
+        let counter = seen.clone();
+        mutation.on_acknowledgement(move || counter.set(counter.get() + 1));
+        mutation.acknowledged();
+        mutation.acknowledged();
+        assert_eq!(seen.get(), 1);
+    }
 
     #[test]
     fn superseded_scene_cannot_admit_its_next_mutation() {
