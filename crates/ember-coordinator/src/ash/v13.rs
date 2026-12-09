@@ -33,6 +33,8 @@ pub struct Ezsp<'a> {
     /// Captured callbacks handed back to the application, oldest first,
     /// ahead of anything the adapter delivered later.
     replay: VecDeque<(Callback, Option<u64>)>,
+    /// This host opened joining and has not finished closing it.
+    joining: bool,
 }
 
 impl<'a> Ezsp<'a> {
@@ -68,6 +70,7 @@ impl<'a> Ezsp<'a> {
             tap: None,
             capture: None,
             replay: VecDeque::new(),
+            joining: false,
         };
         if version.protocol != Self::PROTOCOL {
             let remaining = end.saturating_duration_since(tokio::time::Instant::now());
@@ -175,6 +178,15 @@ impl<'a> Ezsp<'a> {
     /// Callbacks received while waiting for an earlier command's reply.
     pub(crate) fn has_buffered_callbacks(&self) -> bool {
         !self.link.callbacks.is_empty() || !self.replay.is_empty()
+    }
+
+    /// Whether this host opened joining and has not finished closing it.
+    pub fn joining_opened(&self) -> bool {
+        self.joining
+    }
+
+    pub(crate) fn set_joining_opened(&mut self, opened: bool) {
+        self.joining = opened;
     }
 
     /// Start or stop copying every callback the application reads.

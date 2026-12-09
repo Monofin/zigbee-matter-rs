@@ -127,7 +127,7 @@ pub(crate) async fn decode(
             .dispatch_services(&cb, source)
             .await
             .map_err(|e| anyhow::anyhow!("protocol service: {e:?}"))?;
-        crate::coordinator::observe(cb)?;
+        crate::coordinator::observe(cb, radio.joining_opened())?;
         return Ok(None);
     }
     let Ok(msg) = incoming(&cb.payload) else {

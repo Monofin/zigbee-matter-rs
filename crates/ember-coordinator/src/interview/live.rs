@@ -36,10 +36,12 @@ impl LivePairing {
     pub async fn open(link: &mut Ezsp<'_>) -> Result<(Self, Vec<Event>)> {
         counters(link).await?;
         link.set_tap(true);
+        link.set_joining_opened(true);
         let mut keys = Commissioning::opened();
         if let Err(error) = open(link, WINDOW).await {
             link.set_tap(false);
             close(link).await?;
+            link.set_joining_opened(false);
             keys.admissions_closed(None, Instant::now());
             clear_transient_keys(link).await?;
             return Err(error);
@@ -141,6 +143,8 @@ impl LivePairing {
             return Ok(events);
         }
         link.set_tap(false);
+        // The stack's NETWORK_OPENED for this session has been read by now.
+        link.set_joining_opened(false);
         let finished = match self.outcome.take() {
             Some(Ok(receipt)) if link.current(&receipt.0) => {
                 let log = self.log.as_mut().expect("an interview has its log");

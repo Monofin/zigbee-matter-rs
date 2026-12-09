@@ -370,15 +370,16 @@ pub async fn verify(link: &mut Ezsp<'_>, expected: Network) -> Result<()> {
 }
 
 /// A loss of stack state invalidates readiness until a fresh startup verifies it.
-pub fn observe(callback: Callback) -> Result<()> {
+/// `joining` is whether this host has opened joining (a live pairing session):
+/// only then is NETWORK_OPENED expected rather than a loss of readiness.
+pub fn observe(callback: Callback, joining: bool) -> Result<()> {
     if callback.id == STACK_STATUS {
         let [s] = callback.payload[..] else {
             bail!("malformed stack status")
         };
-        // NETWORK_OPENED and NETWORK_CLOSED follow enabling and disabling
-        // permit joining, which live pairing does while the bridge runs.
+        // NETWORK_CLOSED is expected after disabling permit joining.
         ensure!(
-            matches!(s, NETWORK_UP | 0x9c | 0x9d),
+            matches!(s, NETWORK_UP | 0x9d) || s == 0x9c && joining,
             "coordinator stack state changed: {s:#04x}"
         );
     }
@@ -390,17 +391,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn permit_joining_status_changes_keep_the_bridge_running() {
+    fn network_opened_is_expected_only_while_this_host_opened_joining() {
         let status = |s: u8| Callback {
             received: std::time::Instant::now(),
             id: STACK_STATUS,
             payload: vec![s],
         };
         for s in [NETWORK_UP, 0x9c, 0x9d] {
-            assert!(observe(status(s)).is_ok());
+            assert!(observe(status(s), true).is_ok());
         }
-        // NETWORK_DOWN still stops the bridge.
-        assert!(observe(status(0x91)).is_err());
+        assert!(observe(status(0x91), true).is_err());
+        assert!(observe(status(0x9c), false).is_err());
     }
 
     #[test]
@@ -443,11 +444,14 @@ mod tests {
     fn network_closed_is_benign_and_network_opened_invalidates_readiness() {
         for (status, ok) in [(0x90, true), (0x9d, true), (0x91, false), (0x9c, false)] {
             assert_eq!(
-                observe(Callback {
-                    received: std::time::Instant::now(),
-                    id: STACK_STATUS,
-                    payload: vec![status]
-                })
+                observe(
+                    Callback {
+                        received: std::time::Instant::now(),
+                        id: STACK_STATUS,
+                        payload: vec![status]
+                    },
+                    false
+                )
                 .is_ok(),
                 ok
             );
