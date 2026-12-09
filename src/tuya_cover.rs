@@ -140,20 +140,19 @@ impl Reports {
                 ] {
                     result.push(Observation::known(MATTER, attr, value, at));
                 }
+            } else if self.arrival == Some(closed) {
+                // A target equal to the position the motor last arrived at
+                // needs no travel. The motor stays put and will not send an
+                // arrival, so it is stationary at that position.
+                result.push(Observation::known(MATTER, 11, closed, at));
+                result.push(Observation::known(MATTER, 10, 0, at));
             } else {
                 let motion = self
                     .arrival
                     .take()
                     .and_then(|origin| {
-                        // A repeated target equal to a stationary position does not
-                        // establish motion or prove that the motor has stopped.
-                        if closed < origin {
-                            Some(5)
-                        } else if closed > origin {
-                            Some(10)
-                        } else {
-                            None
-                        }
+                        // A target equal to the origin was handled above.
+                        if closed < origin { Some(5) } else { Some(10) }
                     })
                     .or_else(|| {
                         self.moving
@@ -227,7 +226,7 @@ impl Reports {
         if self.received.is_some_and(|seen| seen >= receipt.sent) {
             return vec![];
         }
-        self.arrival = None;
+        let origin = self.arrival.take();
         self.moving = None;
         let target = match command {
             CoverCommand::Open => Some(0),
@@ -250,8 +249,18 @@ impl Reports {
                 ];
             }
         };
+        let target = target.unwrap();
+        if origin == Some(target) {
+            // Commanded to where it already stopped: the motor does not move
+            // and sends no arrival. Keep the origin and report it stationary.
+            self.arrival = origin;
+            return vec![
+                Observation::known(MATTER, 11, target, at),
+                Observation::known(MATTER, 10, 0, at),
+            ];
+        }
         vec![
-            Observation::known(MATTER, 11, target.unwrap(), at),
+            Observation::known(MATTER, 11, target, at),
             Observation {
                 cluster: MATTER,
                 attr: 10,
@@ -674,6 +683,74 @@ mod tests {
         );
         assert!(state.arrival.is_none());
         assert_eq!(state.moving, Some((1000, 5)));
+    }
+    #[test]
+    fn a_command_to_the_stopped_position_reports_stationary() {
+        // 2026-12-09: Close sent to closed AM43 motors left OperationalStatus
+        // unknown (Apple Home "Updating…"); the motor never sends an arrival.
+        let d = device("_TZE200_rddyvrci");
+        let now = Instant::now();
+        let mut state = Reports::default();
+        state
+            .observe(d, Frame::decode(&frame(3, 0)).unwrap(), now)
+            .unwrap();
+        assert_eq!(
+            values(&state.accepted(
+                CoverCommand::Close,
+                Acceptance {
+                    sent: now + Duration::from_secs(1),
+                    received: now + Duration::from_secs(2)
+                }
+            )),
+            vec![(11, Some(10000)), (10, Some(0))]
+        );
+        // The target echo for the same position stays stationary.
+        assert_eq!(
+            values(
+                &state
+                    .observe(
+                        d,
+                        Frame::decode(&frame(2, 0)).unwrap(),
+                        now + Duration::from_secs(3)
+                    )
+                    .unwrap()
+            ),
+            vec![(11, Some(10000)), (10, Some(0))]
+        );
+        // A real move from that origin still infers direction.
+        assert_eq!(
+            values(
+                &state
+                    .observe(
+                        d,
+                        Frame::decode(&frame(2, 40)).unwrap(),
+                        now + Duration::from_secs(4)
+                    )
+                    .unwrap()
+            ),
+            vec![(11, Some(6000)), (10, Some(5))]
+        );
+    }
+    #[test]
+    fn a_target_report_equal_to_the_arrival_is_stationary_without_a_command() {
+        let d = device("_TZE200_cowvfni3");
+        let now = Instant::now();
+        let mut state = Reports::default();
+        state
+            .observe(d, Frame::decode(&frame(3, 75)).unwrap(), now)
+            .unwrap();
+        assert_eq!(
+            values(
+                &state
+                    .observe(
+                        d,
+                        Frame::decode(&frame(2, 75)).unwrap(),
+                        now + Duration::from_secs(1)
+                    )
+                    .unwrap()
+            ),
+            vec![(11, Some(2500)), (10, Some(0))]
+        );
     }
     #[test]
     fn configuration_aliases_target_only_the_same_physical_cover() {
