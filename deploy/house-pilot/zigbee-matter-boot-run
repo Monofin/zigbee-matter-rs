@@ -1,0 +1,17 @@
+#!/bin/sh
+# ExecStart of zigbee-matter-boot.service: start the house bridge container on
+# the image named in the release's pilot-settings.json (same container as
+# ./pilot start). Install as /usr/local/sbin/zigbee-matter-boot-run (root, 0755).
+set -eu
+rel=$1
+image=$(/usr/bin/python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["image"])' "$rel/pilot-settings.json")
+case $image in
+  sha256:*) ;;
+  *) echo "pilot-settings.json image is not a sha256 image ID: $image" >&2; exit 1 ;;
+esac
+exec /usr/bin/docker run --pull=never --restart=no --rm --name zigbee-matter-house-pilot \
+  --read-only --cap-drop ALL --security-opt no-new-privileges --user 1000:1000 \
+  --network host --group-add 20 \
+  --device /dev/serial/by-id/usb-Nabu_Casa_ESP_Bridge_DCB4D90BB064-if00:/dev/zigbee:rw \
+  --mount "type=bind,src=$rel/instance,dst=/state" \
+  "$image" /state
