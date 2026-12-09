@@ -250,6 +250,11 @@ def prepare(plan):
     if owner["ActiveState"] not in ("inactive", "failed"):
         raise RuntimeError("original owner has not completed shutdown")
     require_free_radio(plan)
+    if (Path(plan["snapshot"]) / "original-state.tar").exists():
+        # Restart=on-failure of the same plan: the snapshot and IAS import were
+        # done on its first start, and the candidate state is now the live state.
+        print("Restart of the same pilot plan: original state already saved; IAS import skipped.", flush=True)
+        return
     source = Path(plan["source"])
     # Same lock inode and exclusive/nonblocking discipline as the production CLI.
     # User-owned state is accessed as its owner, even though /proc evidence and
@@ -317,6 +322,10 @@ def launch(plan, path):
             exec_property("ExecStartPre", "/usr/bin/python3", "-I", HERE / "pilot-support.py", "prepare", path, root=True),
             exec_property("ExecStop", "/usr/bin/python3", "-I", HERE / "pilot-support.py", "stop", path, root=True),
             exec_property("ExecStopPost", "/usr/bin/python3", "-I", HERE / "pilot-support.py", "stopped", path, root=True)]
+    if plan.get("manual_handback") and not plan.get("rehearsal"):
+        # A long-running bridge comes back after a crash. A stop through systemd
+        # (./pilot start, ./pilot return, shutdown) is never restarted.
+        args.append("--property=Restart=on-failure")
     # A zero status means ExecStart succeeded; it is not proof of bridge readiness.
     return run(args + runtime_args(plan), timeout=100)
 

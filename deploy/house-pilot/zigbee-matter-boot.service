@@ -1,5 +1,5 @@
 [Unit]
-Description=Zigbee Matter bridge at boot (same container as ./pilot start; stays down after a crash)
+Description=Zigbee Matter bridge at boot (same container as ./pilot start; restarted after a crash)
 Requires=docker.service
 After=docker.service network-online.target
 Wants=network-online.target
@@ -12,9 +12,10 @@ Group=1000
 UMask=0077
 Environment=REL=/home/ebeasant/zigbee-matter-staged/releases/house-b4489b303751
 ExecStartPre=-/usr/bin/docker rm -f zigbee-matter-house-pilot
-ExecStart=/bin/sh -c 'exec /usr/bin/docker run --pull=never --restart=no --rm --name zigbee-matter-house-pilot --read-only --cap-drop ALL --security-opt no-new-privileges --user 1000:1000 --network host --group-add 20 --device /dev/serial/by-id/usb-Nabu_Casa_ESP_Bridge_DCB4D90BB064-if00:/dev/zigbee:rw --mount type=bind,src=$REL/instance,dst=/state "$(/usr/bin/python3 -I -c "import json,sys;print(json.load(open(sys.argv[1]))[\"image\"])" $REL/pilot-settings.json)" /state'
+ExecStart=/usr/local/sbin/zigbee-matter-boot-run ${REL}
 ExecStop=/usr/bin/docker stop -t 60 zigbee-matter-house-pilot
-Restart=no
+# Restarted after a crash; a stop through systemd (./pilot, shutdown) stays stopped.
+Restart=on-failure
 TimeoutStopSec=75
 
 [Install]
