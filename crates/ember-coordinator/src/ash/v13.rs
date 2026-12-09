@@ -25,6 +25,16 @@ pub struct Ezsp<'a> {
     usable: bool,
     pub version: Version,
     pub(super) protocol: u8,
+    /// Copies of every callback the application reads, for an observer that
+    /// must see traffic without consuming it (live pairing's join watch).
+    tap: Option<Vec<Callback>>,
+    /// Callbacks a nested reader (a live interview) read but did not own.
+    capture: Option<Vec<(Callback, Option<u64>)>>,
+    /// Captured callbacks handed back to the application, oldest first,
+    /// ahead of anything the adapter delivered later.
+    replay: VecDeque<(Callback, Option<u64>)>,
+    /// This host opened joining and has not finished closing it.
+    joining: bool,
 }
 
 impl<'a> Ezsp<'a> {
@@ -57,6 +67,10 @@ impl<'a> Ezsp<'a> {
             usable: true,
             protocol: version.protocol,
             version,
+            tap: None,
+            capture: None,
+            replay: VecDeque::new(),
+            joining: false,
         };
         if version.protocol != Self::PROTOCOL {
             let remaining = end.saturating_duration_since(tokio::time::Instant::now());
@@ -163,7 +177,40 @@ impl<'a> Ezsp<'a> {
 
     /// Callbacks received while waiting for an earlier command's reply.
     pub(crate) fn has_buffered_callbacks(&self) -> bool {
-        !self.link.callbacks.is_empty()
+        !self.link.callbacks.is_empty() || !self.replay.is_empty()
+    }
+
+    /// Whether this host opened joining and has not finished closing it.
+    pub fn joining_opened(&self) -> bool {
+        self.joining
+    }
+
+    pub(crate) fn set_joining_opened(&mut self, opened: bool) {
+        self.joining = opened;
+    }
+
+    /// Start or stop copying every callback the application reads.
+    pub(crate) fn set_tap(&mut self, on: bool) {
+        self.tap = on.then(Vec::new);
+    }
+
+    /// Callbacks copied since the last call.
+    pub(crate) fn tapped(&mut self) -> Vec<Callback> {
+        self.tap.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// Keep a copy of every callback a nested reader receives, so the
+    /// application can still process it afterwards.
+    pub(crate) fn begin_capture(&mut self) {
+        self.capture.get_or_insert_with(Vec::new);
+    }
+
+    /// Hand captured callbacks back to the application's reader, in order.
+    pub(crate) fn end_capture(&mut self) -> usize {
+        let captured = self.capture.take().unwrap_or_default();
+        let count = captured.len();
+        self.replay.extend(captured);
+        count
     }
 
     /// A short-only report predates these queued callbacks. The command reader
@@ -177,6 +224,7 @@ impl<'a> Ezsp<'a> {
                 .link
                 .callbacks
                 .iter()
+                .chain(self.replay.iter().map(|(cb, _)| cb))
                 .all(|later| ordinary_peer_activity(later, self.protocol, short, candidate))
     }
 
@@ -241,6 +289,9 @@ impl<'a> Ezsp<'a> {
             {
                 continue;
             }
+            if let (Next::Callback(cb), Some(capture)) = (&next, self.capture.as_mut()) {
+                capture.push((cb.clone(), source));
+            }
             return Ok((next, source));
         }
     }
@@ -248,6 +299,27 @@ impl<'a> Ezsp<'a> {
     /// Directory consumers own attribution and deferred FIFO recovery before
     /// services run. Other consumers retain immediate service dispatch above.
     pub(crate) async fn input_or<T>(
+        &mut self,
+        wake: impl std::future::Future<Output = T>,
+    ) -> Result<(Next<T>, Option<u64>), Failure> {
+        tokio::pin!(wake);
+        if self.capture.is_none()
+            && let Some((cb, source)) = self.replay.pop_front()
+        {
+            if let Some(tap) = self.tap.as_mut() {
+                tap.push(cb.clone());
+            }
+            return Ok((Next::Callback(cb), source));
+        }
+        let (next, source) = self.native_input_or(wake).await?;
+        // A capture is replayed through here later; copy it once, then.
+        if let (Next::Callback(cb), Some(tap), None) = (&next, self.tap.as_mut(), &self.capture) {
+            tap.push(cb.clone());
+        }
+        Ok((next, source))
+    }
+
+    async fn native_input_or<T>(
         &mut self,
         wake: impl std::future::Future<Output = T>,
     ) -> Result<(Next<T>, Option<u64>), Failure> {

@@ -21,6 +21,7 @@ mod motion;
 mod observed;
 mod operator;
 mod ota_admin;
+mod pairing;
 mod pipeline;
 mod refresh;
 mod sources;
@@ -247,6 +248,7 @@ fn read_manifest(dir: &std::path::Path) -> Result<Vec<u8>> {
 const USAGE: &str = "\
 Usage: zigbee-matter STATE_DIR
        zigbee-matter --interview STATE_DIR
+       zigbee-matter --pair STATE_DIR
        zigbee-matter --adopt CANDIDATES STATE_DIR
        zigbee-matter --check-config STATE_DIR
        zigbee-matter --check-restore BACKUP_DIR
@@ -265,6 +267,12 @@ Usage: zigbee-matter STATE_DIR
 async fn main() -> Result<()> {
     env_logger::init();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [flag, dir] = args.as_slice()
+        && flag == "--pair"
+    {
+        // The running bridge owns the radio and the instance lock.
+        return pairing::cli(std::path::Path::new(dir));
+    }
     if ota_admin::cli(&args)? || inventory::cli(&args, validate_manifest)? {
         return Ok(());
     }
@@ -401,6 +409,7 @@ async fn main() -> Result<()> {
         None => None,
     };
     let enrollment = store.ias()?;
+    let pairing_records = store.interviews();
     let mut startup = Startup::new(store);
     let flow = if config.hardware_flow {
         tokio_serial::FlowControl::Hardware
@@ -462,6 +471,8 @@ async fn main() -> Result<()> {
             operator::run(&mut radio, inventory, plan).await?;
             return Ok(());
         }
+        let mut pair_requests = pairing::listen(&dir)?;
+        eprintln!("Live pairing: run `zigbee-matter --pair {}` to pair a device", dir.display());
         let (tx, rx) = watch::channel(Default::default());
         let (gesture_tx, gesture_rx) = tokio::sync::mpsc::channel(128);
         let (request_tx, mut requests) = tokio::sync::mpsc::channel(32);
@@ -745,9 +756,57 @@ async fn main() -> Result<()> {
             // a device sees its commands in the order they arrived.
             let mut busy = std::collections::BTreeSet::<u64>::new();
             let mut deferred = std::collections::VecDeque::<matter_frontend::Request>::new();
+            // One live pairing session at a time, and who asked for it.
+            let mut pairing: Option<(interview::live::LivePairing, pairing::Request)> = None;
+            let mut pair_asked: Option<pairing::Request> = None;
+            let mut pair_listening = true;
             loop {
                 pipeline::sweep(&radio, &directory);
                 retire();
+                if let Some(asker) = pair_asked.take() {
+                    if pairing.is_some() {
+                        asker.say("FAILED another pairing session is running");
+                    } else {
+                        let (session, events) = interview::live::LivePairing::open(&mut radio).await?;
+                        for event in events {
+                            if let interview::live::Event::Note(line) = event { asker.say(line); }
+                        }
+                        pairing = Some((session, asker));
+                    }
+                }
+                if let Some((session, asker)) = pairing.as_mut() {
+                    let mut finished = false;
+                    for event in session.advance(&mut radio, &pairing_records).await? {
+                        match event {
+                            interview::live::Event::Note(line) => asker.say(line),
+                            interview::live::Event::Finished(Err(why)) => {
+                                asker.say(format!("FAILED {why}; joining is closed"));
+                                finished = true;
+                            }
+                            interview::live::Event::Finished(Ok(paired)) => {
+                                let file = paired.interview.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                                let mine: Vec<_> = sources.iter().filter(|s| u64::from_str_radix(&s.ieee, 16).is_ok_and(|i| i == paired.ieee)).collect();
+                                let mut summary = format!("{:016x} at {:#06x}; interview record {file}", paired.ieee, paired.short);
+                                if mine.is_empty() {
+                                    summary.push_str(". It is not in bench.json yet: add it with --inventory-preview/--inventory-apply, then restart the bridge to bridge it");
+                                } else {
+                                    let endpoints: std::collections::BTreeSet<_> = mine.iter().map(|s| s.matter_endpoint).collect();
+                                    let older: std::collections::BTreeSet<_> = mine.iter().filter_map(|s| s.interview.as_deref()).filter(|old| *old != file).collect();
+                                    summary.push_str(&format!(". Already bridged as Matter endpoints {endpoints:?}; it keeps working now"));
+                                    if !older.is_empty() {
+                                        summary.push_str(&format!(". bench.json still names {older:?} for it: point those \"interview\" fields at {file} when convenient"));
+                                    }
+                                }
+                                asker.paired(summary);
+                                finished = true;
+                            }
+                        }
+                    }
+                    if finished {
+                        pairing = None;
+                    }
+                }
+                let pair_deadline = pairing.as_ref().and_then(|(session, _)| session.deadline());
                 let expired = std::mem::take(&mut *retired_refresh.borrow_mut());
                 if !expired.is_empty() {
                     transitions.retain(|(ep, _), _| !expired.contains(ep));
@@ -812,6 +871,19 @@ async fn main() -> Result<()> {
                                 result=work=>Some(result),
                                 _=lifecycle_wake.changed()=>None,
                                 _=delivery_progress.changed()=>None,
+                                _ = async {
+                                    match pair_deadline {
+                                        Some(at) => tokio::time::sleep_until(at).await,
+                                        None => std::future::pending().await,
+                                    }
+                                } => None,
+                                asked = pair_requests.recv(), if pair_listening => {
+                                    match asked {
+                                        Some(asker) => pair_asked = Some(asker),
+                                        None => pair_listening = false,
+                                    }
+                                    None
+                                },
                             }
                         },
                     )
