@@ -75,7 +75,15 @@ Each such thermostat holds its own session and subscription. The bridge is built
 
 ## Interviewing a new device
 
-With an existing valid instance manifest and the Compose environment set, stop the running instance, perform one admission interview, then resume it.
+Pair a new or factory-reset device while the bridge keeps running:
+
+```sh
+docker compose exec matter zigbee-matter --pair /state
+```
+
+The running bridge opens joining for the Zigbee permit-join window (180 s), on the coordinator and on every router, and prints its progress. Put the device into pairing mode during this window. Once a newly admitted device announces itself, joining closes and the bridge interviews that device, configures its reporting and bindings, and writes an `interview-v1-*.jsonl` record. Every other device keeps working: reports that arrive during the interview are processed straight after it, and Matter commands wait for it. The command succeeds when it prints a `PAIRED` line. A device already in the manifest (same IEEE) keeps its Matter endpoints and works at once; point its `interview` fields at the new record when convenient. A device that is new to the manifest needs the inventory steps below and a restart. Only one session runs at a time; the socket `pairing.sock` in the private state directory is reachable only by the directory's owner.
+
+Without a running bridge, stop the instance, perform one admission interview, then resume it.
 
 ```sh
 docker compose stop matter

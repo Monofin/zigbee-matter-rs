@@ -26,7 +26,7 @@ rs-matter-node-core = { git = "https://github.com/project-chip/rs-matter", rev =
 rs-matter-stack = { git = "https://github.com/project-chip/rs-matter", rev = "caeeff5835ed31af12b36da3146ac55c751535c8", default-features = false, features = ["max-im-buffers-64"] }
 ember-coordinator = { path = "crates/ember-coordinator" }
 anyhow = "1"
-tokio = { version = "1", features = ["rt", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "net", "rt", "signal", "sync", "time"] }
 tokio-serial = { version = "5.5", default-features = false }
 env_logger = "0.11"
 log = "0.4"

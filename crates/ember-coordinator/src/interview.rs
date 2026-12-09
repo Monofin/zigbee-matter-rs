@@ -14,6 +14,7 @@ use zigbee_zcl::{
 };
 
 pub(crate) mod commissioning;
+pub mod live;
 pub(crate) mod reporting;
 use commissioning::Commissioning;
 

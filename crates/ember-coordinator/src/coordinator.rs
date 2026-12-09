@@ -375,9 +375,10 @@ pub fn observe(callback: Callback) -> Result<()> {
         let [s] = callback.payload[..] else {
             bail!("malformed stack status")
         };
-        // NETWORK_CLOSED is expected after disabling permit joining.
+        // NETWORK_OPENED and NETWORK_CLOSED follow enabling and disabling
+        // permit joining, which live pairing does while the bridge runs.
         ensure!(
-            matches!(s, NETWORK_UP | 0x9d),
+            matches!(s, NETWORK_UP | 0x9c | 0x9d),
             "coordinator stack state changed: {s:#04x}"
         );
     }
@@ -387,6 +388,20 @@ pub fn observe(callback: Callback) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permit_joining_status_changes_keep_the_bridge_running() {
+        let status = |s: u8| Callback {
+            received: std::time::Instant::now(),
+            id: STACK_STATUS,
+            payload: vec![s],
+        };
+        for s in [NETWORK_UP, 0x9c, 0x9d] {
+            assert!(observe(status(s)).is_ok());
+        }
+        // NETWORK_DOWN still stops the bridge.
+        assert!(observe(status(0x91)).is_err());
+    }
 
     #[test]
     fn startup_verifies_the_saved_network_before_formation_or_resume() {
