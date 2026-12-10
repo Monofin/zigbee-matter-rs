@@ -44,7 +44,9 @@ async def verify(controllers,node,root,phase):
     send(94,record(3,2,20))
     await both(160,cover,cover.Attributes.OperationalStatus,0)
     member(94,2,3)  # No subsequent application report is needed to clear state.
-    await both(160,cover,cover.Attributes.CurrentPositionLiftPercent100ths,NullValue)
+    # The last position is kept (a cover does not move because it left); motion is not.
+    await both(160,cover,cover.Attributes.OperationalStatus,ValueDecodeFailure)
+    await both(160,cover,cover.Attributes.CurrentPositionLiftPercent100ths,8000)
     await both(160,basic,basic.Attributes.Reachable,False)
     member(94,0,3)
     send(94,record(2,2,80))
@@ -53,4 +55,4 @@ async def verify(controllers,node,root,phase):
     send(94,record(3,2,80))
     await both(160,cover,cover.Attributes.CurrentPositionLiftPercent100ths,2000)
     await both(160,cover,cover.Attributes.OperationalStatus,0)
-    print(f"PASS {phase} membership: denied admission preserved, same-address rejoin and quiet leave retire all projections, sibling liveness cannot revive settings or cover origin",flush=True)
+    print(f"PASS {phase} membership: denied admission preserved, same-address rejoin and quiet leave retire all projections but cover positions, sibling liveness cannot revive settings or cover origin",flush=True)

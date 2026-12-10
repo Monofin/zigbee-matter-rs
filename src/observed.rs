@@ -15,6 +15,17 @@ impl<T> Reply<T> {
     }
 }
 
+/// Physical state kept through a membership change: a curtain or blind does not
+/// move because its address changed, and an unknown position makes controllers
+/// show the cover as unavailable until it next travels. Only the current
+/// positions are kept, never targets, motion or settings.
+const CARRIED: [(u32, u32); 4] = [
+    (0x0102, 0x0008), // CurrentPositionLiftPercentage
+    (0x0102, 0x0009), // CurrentPositionTiltPercentage
+    (0x0102, 0x000e), // CurrentPositionLiftPercent100ths
+    (0x0102, 0x000f), // CurrentPositionTiltPercent100ths
+];
+
 #[derive(Clone, Copy)]
 pub struct Observation {
     pub cluster: u32,
@@ -65,12 +76,26 @@ impl Latest {
         at: Instant,
     ) {
         for ep in endpoints {
+            let carried: Vec<_> = CARRIED
+                .iter()
+                .filter_map(|&(cluster, attr)| {
+                    let value = samples.get(&(ep, cluster, attr))?.value?;
+                    Some(Observation::known(cluster, attr, value, at))
+                })
+                .collect();
             samples.invalidate_endpoint(ep, at);
             // The endpoint floor rejects every old path, including previously
             // unseen ones. Drop old per-path stamps so the first report from a
             // new membership may share the retirement callback's timestamp.
             self.0
                 .retain(|&(endpoint, _, _), seen| endpoint != ep || *seen > at);
+            if !carried.is_empty() {
+                for observation in carried {
+                    self.merge(samples, ep, observation);
+                }
+                // A carried position is not evidence that the device is there.
+                samples.mark_unreachable(ep, at);
+            }
         }
     }
     pub fn invalidate_older(
@@ -105,6 +130,33 @@ impl Latest {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn a_membership_change_keeps_a_covers_position_but_not_its_reachability() {
+        let before = Instant::now();
+        let retired = before + Duration::from_secs(1);
+        let mut latest = Latest::default();
+        let mut samples = Samples::new();
+        samples.set_quiet([7]);
+        for (attr, value) in [(8, 80), (14, 8000), (11, 2000), (10, 0)] {
+            latest.merge(&mut samples, 7, Observation::known(0x0102, attr, value, before));
+        }
+        latest.merge(&mut samples, 7, Observation::known(0x0006, 0, 1, before));
+        latest.invalidate(&mut samples, [7], retired);
+        let value = |samples: &Samples, attr| samples.get(&(7, 0x0102, attr)).and_then(|s| s.value);
+        assert_eq!(value(&samples, 8), Some(80));
+        assert_eq!(value(&samples, 14), Some(8000));
+        assert_eq!(value(&samples, 11), None, "a target is not carried");
+        assert_eq!(value(&samples, 10), None, "motion is not carried");
+        assert!(samples.get(&(7, 0x0006, 0)).is_none());
+        let freshness = Duration::from_secs(3600);
+        assert!(!samples.reachable(7, retired, freshness));
+        // A newer report replaces the carried value and proves the device is there.
+        let heard = retired + Duration::from_secs(1);
+        latest.merge(&mut samples, 7, Observation::known(0x0102, 14, 5000, heard));
+        assert_eq!(value(&samples, 14), Some(5000));
+        assert!(samples.reachable(7, heard, freshness));
+    }
 
     #[test]
     fn an_accepted_partial_reply_cannot_keep_old_values_or_hide_newer_readbacks() {
