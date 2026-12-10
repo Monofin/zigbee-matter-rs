@@ -838,8 +838,12 @@ async fn main() -> Result<()> {
                 let ready = std::mem::take(&mut *reacquired.borrow_mut());
                 if !ready.is_empty() {
                     let now = Instant::now();
+                    // A Tuya query is left out: settings stay unknown until the device
+                    // reports them itself (see qualification/membership_fixtures.py).
                     for key in refresh::startup(&routes) {
-                        if endpoint_peers.get(&key.0).is_some_and(|ieee| ready.contains(ieee)) {
+                        if key.1 != refresh::Function::TuyaQuery
+                            && endpoint_peers.get(&key.0).is_some_and(|ieee| ready.contains(ieee))
+                        {
                             transitions.insert(key, now);
                         }
                     }

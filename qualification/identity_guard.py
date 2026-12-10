@@ -10,7 +10,8 @@ import tempfile
 state, image = Path(sys.argv[1]), sys.argv[2]
 with tempfile.TemporaryDirectory(prefix="identity-check-") as temporary:
     copy = Path(temporary) / "state"
-    shutil.copytree(state, copy)
+    # The live-pairing socket left by the stopped bridge is not state.
+    shutil.copytree(state, copy, ignore=shutil.ignore_patterns("pairing.sock"))
     os.chmod(copy, 0o700)
     manifest = copy / "bench.json"
     original = json.loads(manifest.read_text())
