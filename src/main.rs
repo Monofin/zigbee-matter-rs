@@ -631,6 +631,11 @@ async fn main() -> Result<()> {
         let lifecycle = std::cell::RefCell::new(directory.subscribe_invalidations());
         let retired = std::cell::RefCell::new(std::collections::BTreeMap::<u64, Instant>::new());
         let retired_refresh = std::cell::RefCell::new(std::collections::BTreeSet::<u16>::new());
+        // Peers retired since they were last heard. Their next verified frame or
+        // acknowledged ping moves them to `reacquired`, whose startup reads run
+        // again: a retirement discards values the device will not resend unasked.
+        let reacquire = std::cell::RefCell::new(std::collections::BTreeSet::<u64>::new());
+        let reacquired = std::cell::RefCell::new(std::collections::BTreeSet::<u64>::new());
         let retire = || {
             let changes = {
                 let mut receiver = lifecycle.borrow_mut();
@@ -643,6 +648,8 @@ async fn main() -> Result<()> {
                 if retired.get(&ieee).is_some_and(|&old| old >= at) { continue; }
                 retired.insert(ieee, at);
                 retired_refresh.borrow_mut().extend(endpoints);
+                reacquire.borrow_mut().insert(ieee);
+                alive.borrow_mut().retired(ieee);
                 pending_meters.borrow_mut().retain(|(ep, _, _)| !endpoints.contains(ep));
                 routes.tuya.reset(ieee);
                 routes.motion.reset(ieee, at);
@@ -653,11 +660,14 @@ async fn main() -> Result<()> {
             retire();
             emulated_sync();
             if retired.borrow().get(&report.ieee).is_some_and(|&at| report.received < at) { return Ok(()); }
-            // Any verified frame is newer evidence than a failed delivery.
-            if alive.borrow_mut().heard(report.ieee, report.received)
-                && let Some(endpoints) = peer_endpoints.get(&report.ieee)
-            {
+            // Any verified frame is newer evidence than a failed delivery or a
+            // retirement: the peer is there, whether or not the frame carries a value.
+            alive.borrow_mut().heard(report.ieee, report.received);
+            if let Some(endpoints) = peer_endpoints.get(&report.ieee) {
                 tx.send_modify(|s| { for &ep in endpoints { s.mark_active(ep, report.received); } });
+            }
+            if reacquire.borrow_mut().remove(&report.ieee) {
+                reacquired.borrow_mut().insert(report.ieee);
             }
             if !routes.accepts(report) {
                 return Ok(());
@@ -814,6 +824,25 @@ async fn main() -> Result<()> {
                     meter_due.retain(|(ep, _, _), _| !expired.contains(ep));
                     // A read queued for a previous occupant must not follow a reassignment.
                     startup = startup.filter(|(ep, _)| !expired.contains(ep)).collect::<Vec<_>>().into_iter().peekable();
+                    // Keep asking a retired receiver-on peer whether it is there; its
+                    // check was dropped with the rest of the endpoint's work.
+                    let now = Instant::now();
+                    for ieee in expired.iter().filter_map(|ep| endpoint_peers.get(ep)).collect::<std::collections::BTreeSet<_>>() {
+                        if let Some(&ep) = peer_endpoints.get(ieee).and_then(|eps| eps.first())
+                            && alive.borrow().endpoint(*ieee).is_some()
+                        {
+                            transitions.insert((ep, refresh::Function::Alive), now);
+                        }
+                    }
+                }
+                let ready = std::mem::take(&mut *reacquired.borrow_mut());
+                if !ready.is_empty() {
+                    let now = Instant::now();
+                    for key in refresh::startup(&routes) {
+                        if endpoint_peers.get(&key.0).is_some_and(|ieee| ready.contains(ieee)) {
+                            transitions.insert(key, now);
+                        }
+                    }
                 }
                 emulated_sync();
                 let now = Instant::now();
@@ -832,6 +861,9 @@ async fn main() -> Result<()> {
                     tx.send_modify(|s| {
                         for outcome in &outcomes {
                             let (alive::Outcome::Alive(ieee, at) | alive::Outcome::Lost(ieee, at)) = *outcome;
+                            if matches!(outcome, alive::Outcome::Alive(..)) && reacquire.borrow_mut().remove(&ieee) {
+                                reacquired.borrow_mut().insert(ieee);
+                            }
                             for &ep in peer_endpoints.get(&ieee).into_iter().flatten() {
                                 match outcome {
                                     alive::Outcome::Alive(..) => s.mark_active(ep, at),

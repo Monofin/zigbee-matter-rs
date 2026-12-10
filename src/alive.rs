@@ -164,6 +164,12 @@ impl Alive {
             self.unanswered.insert(ieee);
         }
     }
+    /// The peer's membership was retired: questions sent to its previous
+    /// address will never be settled, so forget them and ask afresh.
+    pub fn retired(&mut self, ieee: u64) {
+        self.describing.remove(&ieee);
+        self.pinging.remove(&ieee);
+    }
     pub fn endpoint(&self, ieee: u64) -> Option<u8> {
         self.endpoints.get(&ieee).copied()
     }
@@ -262,6 +268,22 @@ mod tests {
         alive.heard(1, now);
         assert!(matches!(alive.next(1, now), Step::Later(at) if at == now + CHECK_AFTER));
         assert!(matches!(alive.next(1, now + CHECK_AFTER), Step::Ping));
+    }
+
+    #[test]
+    fn a_retired_peer_is_asked_again() {
+        let now = Instant::now();
+        let sent = Sent { short: 0x1234, tag: 7, at: now };
+        let mut alive = Alive::new([(1, 1), (2, 1)].into());
+        alive.receiver.insert(1, Receiver::On);
+        alive.pinging(1, sent);
+        alive.describing(2, sent);
+        assert!(matches!(alive.next(1, now), Step::Later(_)));
+        assert!(matches!(alive.next(2, now), Step::Later(_)));
+        alive.retired(1);
+        alive.retired(2);
+        assert!(matches!(alive.next(1, now), Step::Ping));
+        assert!(matches!(alive.next(2, now), Step::Describe));
     }
 
     #[test]
