@@ -705,7 +705,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1154,7 +1154,7 @@ dependencies = [
 [[package]]
 name = "matter-bridge"
 version = "0.1.0"
-source = "git+https://github.com/Monofin/matter-bridge-rs?rev=82a7c739cbf682ae3f0e3f901b12d63d6edaa2cc#82a7c739cbf682ae3f0e3f901b12d63d6edaa2cc"
+source = "git+https://github.com/Monofin/matter-bridge-rs?rev=c5e6506ebaafd33a555142a1a729ef279de6e066#c5e6506ebaafd33a555142a1a729ef279de6e066"
 dependencies = [
  "anyhow",
  "embassy-futures",
@@ -1171,7 +1171,7 @@ dependencies = [
 [[package]]
 name = "matter-bridge-host"
 version = "0.1.0"
-source = "git+https://github.com/Monofin/matter-bridge-rs?rev=82a7c739cbf682ae3f0e3f901b12d63d6edaa2cc#82a7c739cbf682ae3f0e3f901b12d63d6edaa2cc"
+source = "git+https://github.com/Monofin/matter-bridge-rs?rev=c5e6506ebaafd33a555142a1a729ef279de6e066#c5e6506ebaafd33a555142a1a729ef279de6e066"
 dependencies = [
  "anyhow",
  "libc",
@@ -1904,7 +1904,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-im"
 version = "0.5.0"
-source = "git+https://github.com/Monofin/matter-bridge-rs?rev=82a7c739cbf682ae3f0e3f901b12d63d6edaa2cc#82a7c739cbf682ae3f0e3f901b12d63d6edaa2cc"
+source = "git+https://github.com/Monofin/matter-bridge-rs?rev=c5e6506ebaafd33a555142a1a729ef279de6e066#c5e6506ebaafd33a555142a1a729ef279de6e066"
 dependencies = [
  "defmt",
  "log",
@@ -1967,7 +1967,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-node-core"
 version = "0.5.0"
-source = "git+https://github.com/Monofin/matter-bridge-rs?rev=82a7c739cbf682ae3f0e3f901b12d63d6edaa2cc#82a7c739cbf682ae3f0e3f901b12d63d6edaa2cc"
+source = "git+https://github.com/Monofin/matter-bridge-rs?rev=c5e6506ebaafd33a555142a1a729ef279de6e066#c5e6506ebaafd33a555142a1a729ef279de6e066"
 dependencies = [
  "bitflags 2.13.2",
  "cfg-if",
@@ -2163,7 +2163,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2420,7 +2420,7 @@ dependencies = [
  "getrandom",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

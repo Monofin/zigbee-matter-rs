@@ -41,7 +41,7 @@ pub struct Sent {
 }
 
 pub enum Outcome {
-    /// The peer is there (delivery acknowledged).
+    /// The peer is there (delivery acknowledged, or a sleeper answered its describe).
     Alive(u64, Instant),
     /// A frame to the peer was not delivered.
     Lost(u64, Instant),
@@ -118,6 +118,11 @@ impl Alive {
                     Some(false) => {
                         eprintln!("Peer {ieee:016x}: sleeps; reachable until it leaves");
                         self.receiver.insert(ieee, Receiver::Sleeps);
+                        // A sleeper is never pinged, so its answer is the only proof
+                        // that it is there until it next reports. Receiver-on peers
+                        // prove it by acknowledging their first ping.
+                        self.down.remove(&ieee);
+                        outcomes.push(Outcome::Alive(ieee, sent.at));
                     }
                     None => {
                         self.unanswered.insert(ieee);
