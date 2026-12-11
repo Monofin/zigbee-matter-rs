@@ -1,5 +1,6 @@
 //! ZCL Power Configuration source 1. Voltage is in 100 mV and percentage in half-percent units.
 //! Replacement applies only with the separate user-replaceable-primary installation assertion.
+//! A device that reports only a percentage gets a percentage-only Power Source.
 use anyhow::{Result, ensure};
 use ember_coordinator::interview_log::{AttributeResult, InterviewReport, Observation};
 use matter_frontend::{Battery, PrimaryCell};
@@ -11,11 +12,18 @@ use zigbee_zcl::{Direction, Frame, foundation::Payload};
 #[serde(rename_all = "snake_case")]
 pub enum Installation {
     UserReplaceablePrimary,
+    /// The device's only power source is a battery whose cell, quantity and
+    /// alarm are unknown; only the reported percentage is projected.
+    ReportedPercentage,
 }
 
 pub const CLUSTER: u16 = 1;
 
-pub fn classify(report: &InterviewReport, ep: &Endpoint<'_>) -> Result<Option<Battery>> {
+pub fn classify(
+    report: &InterviewReport,
+    ep: &Endpoint<'_>,
+    installation: Installation,
+) -> Result<Option<Battery>> {
     if !report.finished
         || !(1..=240).contains(&ep.id)
         || !matches!(ep.profile, 0x104 | 0xc05e)
@@ -48,6 +56,10 @@ pub fn classify(report: &InterviewReport, ep: &Endpoint<'_>) -> Result<Option<Ba
     // This version describes one primary source, not a mains device with a backup battery.
     if observed.get(&(0, 7)) != Some(&(0x30, &[3][..])) {
         return Ok(None);
+    }
+    if let Installation::ReportedPercentage = installation {
+        let percentage = matches!(observed.get(&(1, 0x21)), Some((0x20, [_])));
+        return Ok(percentage.then(Battery::reported_percentage));
     }
     let cell = match observed.get(&(1, 0x31)) {
         Some((0x30, [3])) => PrimaryCell::Aa,
@@ -127,6 +139,7 @@ pub fn reports(
 
 #[cfg(test)]
 mod tests {
+    use super::Installation::{ReportedPercentage, UserReplaceablePrimary};
     use super::*;
     fn evidence() -> InterviewReport {
         use ember_coordinator::interview_log::Entry;
@@ -163,13 +176,13 @@ mod tests {
             clients: &[],
         };
         let proof = evidence();
-        let battery = classify(&proof, &ep)?.expect("complete evidence");
+        let battery = classify(&proof, &ep, UserReplaceablePrimary)?.expect("complete evidence");
         assert!(battery.percentage);
         assert!(!battery.voltage);
         for index in 0..proof.entries.len() {
             let mut incomplete = evidence();
             incomplete.entries.remove(index);
-            assert_eq!(classify(&incomplete, &ep)?, None, "missing entry {index}");
+            assert_eq!(classify(&incomplete, &ep, UserReplaceablePrimary)?, None, "missing entry {index}");
         }
         for index in 0..proof.entries.len() {
             let mut incorrect = evidence();
@@ -178,7 +191,7 @@ mod tests {
             {
                 *endpoint = 2;
             }
-            assert_eq!(classify(&incorrect, &ep)?, None);
+            assert_eq!(classify(&incorrect, &ep, UserReplaceablePrimary)?, None);
         }
         for (index, ty, raw) in [
             (0, 0x30, vec![1]),
@@ -196,7 +209,7 @@ mod tests {
                     bytes: raw,
                 };
             }
-            assert_eq!(classify(&incorrect, &ep)?, None);
+            assert_eq!(classify(&incorrect, &ep, UserReplaceablePrimary)?, None);
         }
         let mut conflict = evidence();
         let mut extra = evidence().entries.remove(1);
@@ -208,7 +221,49 @@ mod tests {
             bytes[0] = 8;
         }
         conflict.entries.push(extra);
-        assert!(classify(&conflict, &ep).is_err());
+        assert!(classify(&conflict, &ep, UserReplaceablePrimary).is_err());
+        Ok(())
+    }
+    #[test]
+    fn percentage_only_device_needs_battery_source_and_typed_percentage() -> Result<()> {
+        let ep = Endpoint {
+            id: 1,
+            profile: 0x104,
+            servers: &[0, 1],
+            clients: &[],
+        };
+        // A SONOFF SWV: cell, quantity and alarm attributes are unsupported.
+        let percent_only = || {
+            let mut report = evidence();
+            report.entries.retain(|entry| {
+                !matches!(entry.observation, Observation::Attribute { cluster: 1, attribute, .. } if attribute != 0x21)
+            });
+            report
+        };
+        let report = percent_only();
+        assert_eq!(classify(&report, &ep, UserReplaceablePrimary)?, None);
+        assert_eq!(
+            classify(&report, &ep, ReportedPercentage)?,
+            Some(Battery::reported_percentage())
+        );
+        for index in 0..report.entries.len() {
+            let mut incomplete = percent_only();
+            incomplete.entries.remove(index);
+            assert_eq!(classify(&incomplete, &ep, ReportedPercentage)?, None);
+        }
+        let mut mains = report;
+        if let Observation::Attribute { result, .. } = &mut mains.entries[0].observation {
+            *result = AttributeResult::Value {
+                data_type: 0x30,
+                bytes: vec![1],
+            };
+        }
+        assert_eq!(classify(&mains, &ep, ReportedPercentage)?, None);
+        let ep = Endpoint {
+            servers: &[0],
+            ..ep
+        };
+        assert_eq!(classify(&evidence(), &ep, ReportedPercentage)?, None);
         Ok(())
     }
     #[test]
@@ -234,7 +289,7 @@ mod tests {
                     bytes: vec![size],
                 };
             }
-            assert_eq!(classify(&report, &ep)?.unwrap().cell, cell);
+            assert_eq!(classify(&report, &ep, UserReplaceablePrimary)?.unwrap().cell, cell);
         }
         Ok(())
     }

@@ -171,10 +171,11 @@ impl Routes {
                     clients: &clients,
                 };
                 profile = ep.profile;
-                if s.battery.is_some() {
-                    let battery = crate::battery::classify(&report, &ep)?.ok_or_else(|| {
-                        anyhow::anyhow!("interview did not establish primary battery profile")
-                    })?;
+                if let Some(installation) = s.battery {
+                    let battery = crate::battery::classify(&report, &ep, installation)?
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("interview did not establish battery profile")
+                        })?;
                     ensure!(
                         features
                             .batteries
