@@ -17,13 +17,17 @@ pub(in crate::interview) struct Evidence {
 }
 
 impl Evidence {
-    fn input(&self, ep: u8, descriptor: &Descriptor) -> Result<Option<crate::buttons::Button>> {
+    /// The manufacturer and model this endpoint's Basic server answered with.
+    fn identity(&self, ep: u8) -> Option<(&str, &str)> {
         let text = |attribute| {
             self.attributes
                 .get(&(ep, 0, attribute))
                 .and_then(AttributeResult::character_string)
         };
-        let (Some(maker), Some(model)) = (text(4), text(5)) else {
+        Some((text(4)?, text(5)?))
+    }
+    fn input(&self, ep: u8, descriptor: &Descriptor) -> Result<Option<crate::buttons::Button>> {
+        let Some((maker, model)) = self.identity(ep) else {
             return Ok(None);
         };
         crate::buttons::Button::resolve(
@@ -92,6 +96,34 @@ impl Evidence {
             }
             _ => {}
         }
+    }
+
+    /// Measurement servers a reviewed input profile documents on an endpoint
+    /// whose descriptor omits them. IKEA VALLHORN reports light level from
+    /// endpoint 3 but lists only Occupancy Sensing there. Like a listed server,
+    /// this only permits the probe: configuration still needs a typed answer.
+    fn unlisted_servers(&self, ep: u8, descriptor: &Descriptor) -> Result<Vec<u16>> {
+        let Some((maker, model)) = self.identity(ep) else {
+            return Ok(Vec::new());
+        };
+        let endpoint = zigbee_devices::Endpoint {
+            id: ep,
+            profile: descriptor.profile,
+            servers: &descriptor.servers,
+            clients: &descriptor.clients,
+        };
+        let Some(input) = zigbee_devices::input::Inputs::builtin()?.resolve(
+            maker,
+            model,
+            &endpoint,
+            descriptor.device,
+        ) else {
+            return Ok(Vec::new());
+        };
+        Ok([ILLUMINANCE]
+            .into_iter()
+            .filter(|&cluster| input.handles(cluster) && !descriptor.servers.contains(&cluster))
+            .collect())
     }
 
     fn supported(&self, ep: u8, cluster: u16, attribute: Attribute) -> bool {
@@ -203,6 +235,9 @@ fn candidates(ep: u8, descriptor: &Descriptor) -> BTreeMap<u16, Vec<Attribute>> 
     clusters
 }
 
+/// Illuminance Measurement.
+const ILLUMINANCE: u16 = 0x0400;
+
 /// Command clusters a switch, remote or sensor uses to signal input. Without a
 /// binding the device sends them wherever its own table points (often nowhere,
 /// or a group the coordinator is not in), so input silently never arrives.
@@ -299,7 +334,11 @@ pub(in crate::interview) async fn admitted(
                 });
             }
         }
-        for (cluster, candidates) in candidates(ep, &descriptor) {
+        let mut probed = descriptor.clone();
+        probed
+            .servers
+            .extend(evidence.unlisted_servers(ep, &descriptor)?);
+        for (cluster, candidates) in candidates(ep, &probed) {
             // Lock reporting inherits the interview's APS policy gate.
             if cluster == equipment::DOOR_LOCK
                 && !evidence

@@ -500,3 +500,103 @@ async fn command_outputs_of_sensors_and_switches_bind_to_the_coordinator() -> Re
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn reviewed_light_level_on_an_unlisted_server_is_probed_bound_and_configured() -> Result<()> {
+    // VALLHORN lists only Occupancy Sensing on endpoint 3, yet reports light level there.
+    #[derive(Default)]
+    struct Vallhorn {
+        sensor: Sensor,
+        reads: Vec<(u8, u16)>,
+        bindings: Vec<(u8, u16)>,
+        configured: Vec<(u8, u16, Vec<u8>)>,
+    }
+    impl InterviewIo for Vallhorn {
+        async fn send(&mut self, args: &[u8]) -> Result<Vec<u8>> {
+            let cluster = u16::from_le_bytes(args[5..7].try_into()?);
+            let (sequence, body) = (args[14], &args[16..]);
+            if cluster == 0x21 {
+                self.bindings
+                    .push((body[9], u16::from_le_bytes(body[10..12].try_into()?)));
+                self.sensor.response(args, 0x8021, &[sequence, 0]);
+                return Ok(vec![0, 1]);
+            }
+            let ep = args[8];
+            let frame = Frame::decode(body)?;
+            match (cluster, frame.header.general_command().unwrap()) {
+                (0x0400, GeneralCommand::ReadAttributes) => {
+                    self.reads.push((ep, cluster));
+                    let reply = [0x18, sequence, 1, 0, 0, 0, 0x21, 0x10, 0x27];
+                    self.sensor.response(args, cluster, &reply);
+                }
+                (0x0400, GeneralCommand::ReadReportingConfiguration) => {
+                    let reply = [0x18, sequence, 9, 0x8b, 0, 0, 0];
+                    self.sensor.response(args, cluster, &reply);
+                }
+                // Occupancy is not under test here.
+                (0x0406, GeneralCommand::ReadAttributes) => {
+                    self.sensor
+                        .response(args, cluster, &[0x18, sequence, 1, 0, 0, 0x86]);
+                }
+                (0x0400, GeneralCommand::ConfigureReporting) => {
+                    self.configured.push((ep, cluster, frame.payload.to_vec()));
+                    self.sensor.response(args, cluster, &[0x18, sequence, 7, 0]);
+                }
+                (cluster, command) => panic!("unexpected {cluster:#x} {command:?}"),
+            }
+            Ok(vec![0, 1])
+        }
+        async fn receive(&mut self, _: Instant) -> Result<Option<Callback>> {
+            Ok(self.sensor.replies.pop_front())
+        }
+    }
+    for (model, expected) in [
+        ("VALLHORN Wireless Motion Sensor", true),
+        ("unreviewed motion sensor", false),
+    ] {
+        let mut evidence = Evidence::default();
+        evidence.listed.insert(3);
+        evidence.descriptors.insert(
+            3,
+            Descriptor {
+                profile: 0x104,
+                device: 0x0107,
+                version: 0,
+                servers: vec![0, 3, 0x0406],
+                clients: vec![3],
+            },
+        );
+        for (attribute, text) in [(4, "IKEA of Sweden"), (5, model)] {
+            evidence.attributes.insert(
+                (3, 0, attribute),
+                AttributeResult::Value {
+                    data_type: 0x42,
+                    bytes: [&[text.len() as u8][..], text.as_bytes()].concat(),
+                },
+            );
+        }
+        let mut peer = Vallhorn::default();
+        admitted(
+            &mut peer,
+            0x1234,
+            [17; 8],
+            u64::from_le_bytes([34; 8]),
+            &mut evidence,
+            &mut |_| Ok(()),
+        )
+        .await?;
+        if expected {
+            assert_eq!(peer.reads, [(3, 0x0400)]);
+            assert_eq!(peer.bindings, [(3, 0x0400)]);
+            // MeasuredValue, uint16, 5 s .. 1 h, any change.
+            assert_eq!(
+                peer.configured,
+                [(3, 0x0400, vec![0, 0, 0, 0x21, 5, 0, 0x10, 0x0e, 1, 0])]
+            );
+        } else {
+            assert!(peer.reads.is_empty() && peer.bindings.is_empty());
+            assert!(peer.configured.is_empty());
+        }
+    }
+    Ok(())
+}
