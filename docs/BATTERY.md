@@ -9,6 +9,10 @@ An optional source setting, `"battery": "user_replaceable_primary"`, is an insta
 - a typed BatteryAlarmState and BatteryAlarmMask with the minimum-threshold alarm enabled;
 - at least one typed BatteryVoltage or BatteryPercentageRemaining attribute.
 
+## Percentage-only devices
+
+Some battery devices (for example the SONOFF SWV valve) answer BatterySize, BatteryQuantity and the alarm attributes with UNSUPPORTED_ATTRIBUTE and only report BatteryPercentageRemaining. For those, the source setting `"battery": "reported_percentage"` projects a percentage-only Power Source. The interview must establish, on that same Zigbee endpoint, Basic PowerSource `3`, a Power Configuration server and a typed BatteryPercentageRemaining. The Power Source has only the BATTERY feature: no replaceability, designation or quantity is claimed, BatVoltage is not advertised, and BatChargeLevel and BatReplacementNeeded stay InvalidState unless the device reports a source 1 alarm. No charge level is derived from the percentage.
+
 The installation assertion establishes primary-cell replacement policy; the reported size establishes the designation. AA/AAA/C/D size alone does not establish chemistry, so no chemistry attribute is invented. Built-in/other/unknown sizes, rechargeable cells, backup batteries and multi-source devices require additional evidence and are not classified by this implementation.
 
 ## Wire semantics
