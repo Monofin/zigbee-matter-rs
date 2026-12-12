@@ -15,6 +15,10 @@ use frame::{Decoder, Frame};
 use std::{error::Error, fmt, io, time::Duration};
 use tokio::time::{Instant, timeout, timeout_at};
 pub use v13::{Callback, Ezsp};
+
+/// EmberStatus in a message-sent callback when the next hop did not
+/// acknowledge the frame at the MAC layer (sl_status_t 0x0040 in EZSP 19).
+pub const MAC_NO_ACK_RECEIVED: u8 = 0x40;
 /// Membership evidence in an Ember trustCenterJoinHandler callback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MemberUpdate {

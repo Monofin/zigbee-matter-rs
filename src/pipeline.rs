@@ -14,10 +14,20 @@
 //! handled by the loop only.
 //!
 //! The adapter holds a limited number of unicasts awaiting acknowledgement and
-//! of broadcasts. Pipelined commands keep within a share of each ([`Limits`]):
-//! an op over the limit stays queued until a frame on the air is answered or
-//! its command gives up. A controller is answered only once its command is
-//! sent, so a held command holds the controller back too.
+//! of broadcasts, and the mesh carries far fewer at once than the adapter
+//! holds: a scene that switches a dozen lights in one burst overruns the
+//! routers in front of them, which then drop frames without a MAC
+//! acknowledgement. Pipelined commands therefore keep within a small window of
+//! unicasts on the air ([`Limits`]): a frame counts from the moment it is
+//! handed to the adapter until the stack reports its delivery, success or
+//! failure. Waiting for the device's answer does not hold a slot. An op over
+//! the limit stays queued until a frame on the air is settled or its command
+//! gives up.
+//!
+//! A frame the first hop never acknowledged did not reach the network, so an
+//! idempotent command sends it again, a counted number of times
+//! ([`MAC_RETRIES`]). A failed end-to-end delivery has already been retried by
+//! the stack and fails the command.
 //!
 //! The bridge runs on one thread, so the queue is thread-local state.
 use crate::controls::{Link, answers};
@@ -55,10 +65,18 @@ pub(crate) enum Op {
         /// Told once the radio has handed the frame to the network.
         sent: Option<oneshot::Sender<()>>,
         reply: oneshot::Sender<Result<Reply<Vec<u8>>>>,
+        /// Resends already made after MAC no-acknowledgement.
+        resends: u8,
     },
 }
 
-/// A frame on the air, waiting for its response.
+/// Unicasts on the air at once unless the settings say otherwise.
+pub(crate) const DEFAULT_WINDOW: usize = 8;
+
+/// How many more times a frame the first hop never acknowledged is sent.
+pub(crate) const MAC_RETRIES: u8 = 2;
+
+/// A frame sent, waiting for its delivery verdict and then its response.
 struct Route {
     member: Member,
     peer: (u64, u8),
@@ -66,26 +84,36 @@ struct Route {
     token: u8,
     response: u8,
     reply: oneshot::Sender<Result<Reply<Vec<u8>>>>,
+    /// The frame as the command built it, for a resend.
+    frame: Vec<u8>,
+    until: Instant,
+    /// When the adapter took this attempt; its verdict is at or after it.
+    sent_at: Instant,
+    /// Still waiting for the stack's delivery verdict, so holding a slot.
+    on_air: bool,
+    /// Resends already made after MAC no-acknowledgement.
+    resends: u8,
 }
 
 /// How many frames pipelined commands may have waiting on the adapter at once.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Limits {
-    /// Frames sent and waiting for their response.
+    /// Frames handed to the adapter and waiting for their delivery verdict.
     pub sends: usize,
     /// Network-address requests waiting for their answer.
     pub discoveries: usize,
 }
 
 impl Limits {
-    /// Three quarters of the adapter's unicasts, leaving room for inline
-    /// transactions and protocol services, and a quarter of its broadcast
-    /// table, which also carries route discovery and device announcements.
-    pub(crate) fn of(capacity: ember_coordinator::coordinator::Capacity) -> Self {
+    /// At most `window` unicasts on the air, and never more than three
+    /// quarters of the adapter's, leaving room for inline transactions and
+    /// protocol services; a quarter of its broadcast table, which also carries
+    /// route discovery and device announcements.
+    pub(crate) fn of(capacity: ember_coordinator::coordinator::Capacity, window: usize) -> Self {
         let unicasts = usize::from(capacity.unicasts);
         let broadcasts = usize::from(capacity.broadcasts);
         Self {
-            sends: (unicasts - unicasts / 4).max(1),
+            sends: (unicasts - unicasts / 4).min(window).max(1),
             discoveries: (broadcasts / 4).max(1),
         }
     }
@@ -194,7 +222,9 @@ fn poll_discoveries(cx: &mut Context<'_>) {
 fn servable(hub: &Hub, op: &Op) -> bool {
     match op {
         Op::Resolve { .. } => hub.discovering.len() < hub.limits.discoveries,
-        Op::Send { .. } => hub.routes.len() < hub.limits.sends,
+        Op::Send { .. } => {
+            hub.routes.iter().filter(|route| route.on_air).count() < hub.limits.sends
+        }
     }
 }
 
@@ -271,9 +301,10 @@ pub(crate) fn deliver(r: &Report) -> bool {
     true
 }
 
-/// Drop routes and address discoveries whose command gave up, and fail
-/// routes whose device rejoined.
+/// Drop routes and address discoveries whose command gave up, fail routes
+/// whose device rejoined, and settle frames the stack has given its verdict on.
 pub(crate) fn sweep(radio: &Ezsp<'_>, directory: &Directory) {
+    settle(directory);
     with(|hub| hub.discovering.retain(|(_, reply)| !reply.is_closed()));
     directory.sweep_discoveries(radio);
     let stale: Vec<Route> = with(|hub| {
@@ -288,6 +319,144 @@ pub(crate) fn sweep(radio: &Ezsp<'_>, directory: &Directory) {
             .reply
             .send(Err(anyhow!("device rejoined during transaction")));
     }
+}
+
+/// Apply the stack's delivery verdicts to the frames on the air: a delivered
+/// frame frees its slot and keeps waiting for its answer; a frame the first
+/// hop never acknowledged goes back to the front of the queue while an
+/// idempotent command has resends left; any other failure fails the command.
+fn settle(directory: &Directory) {
+    let mut failed = Vec::new();
+    let mut resend = Vec::new();
+    with(|hub| {
+        let mut i = 0;
+        while i < hub.routes.len() {
+            let route = &mut hub.routes[i];
+            let status = if route.on_air {
+                directory.delivery_status(route.member.short(), route.token, route.sent_at)
+            } else {
+                None
+            };
+            match status {
+                None => i += 1,
+                Some(0) => {
+                    log::info!(
+                        target: "latency",
+                        "frame to {:016x} ep {:#04x} cluster {:#06x}: delivered after {} us",
+                        route.peer.0,
+                        route.peer.1,
+                        route.cluster,
+                        route.sent_at.elapsed().as_micros()
+                    );
+                    route.on_air = false;
+                    i += 1;
+                }
+                Some(status) => {
+                    let route = hub.routes.swap_remove(i);
+                    let again = status == ember_coordinator::ash::MAC_NO_ACK_RECEIVED
+                        && route.resends < MAC_RETRIES
+                        && repeatable(route.cluster, &route.frame);
+                    log_failure(&route, status, again);
+                    if again {
+                        resend.push(route);
+                    } else {
+                        failed.push((route, status));
+                    }
+                }
+            }
+        }
+        // Oldest first at the front, ahead of commands not yet sent.
+        for route in resend.into_iter().rev() {
+            hub.ops.push_front(Op::Send {
+                member: route.member,
+                peer: route.peer,
+                cluster: route.cluster,
+                frame: route.frame,
+                response: route.response,
+                until: route.until,
+                sent: None,
+                reply: route.reply,
+                resends: route.resends + 1,
+            });
+        }
+    });
+    wake();
+    for (route, status) in failed {
+        let _ = route
+            .reply
+            .send(Err(anyhow!("delivery failed with status {status:#04x}")));
+    }
+}
+
+/// The ZCL command id of `frame`, after any manufacturer code.
+fn command_id(frame: &[u8]) -> Option<u8> {
+    let control = *frame.first()?;
+    frame.get(if control & 0x04 != 0 { 4 } else { 2 }).copied()
+}
+
+/// Whether sending `frame` twice leaves the device as sending it once does.
+/// Toggles and steps move relative to the current state, so they are never
+/// sent again; neither is anything manufacturer-specific.
+fn repeatable(cluster: u16, frame: &[u8]) -> bool {
+    let Some(&control) = frame.first() else {
+        return false;
+    };
+    let Some(command) = command_id(frame) else {
+        return false;
+    };
+    if control & 0x04 != 0 {
+        return false;
+    }
+    if control & 0x03 == 0 {
+        // Read, write, configure reporting, read reporting configuration.
+        return matches!(command, 0x00 | 0x02 | 0x06 | 0x08);
+    }
+    match cluster {
+        // Off, On, Off with effect, On with recall global scene, On with timed off.
+        0x0006 => matches!(command, 0x00 | 0x01 | 0x40 | 0x41 | 0x42),
+        // Move to level, Move, Stop (with and without On/Off).
+        0x0008 => matches!(command, 0x00 | 0x01 | 0x03 | 0x04 | 0x05 | 0x07),
+        // Recall scene.
+        0x0005 => command == 0x05,
+        // Up, Down, Stop, Go to lift value, Go to lift percentage,
+        // Go to tilt value, Go to tilt percentage.
+        0x0102 => matches!(command, 0x00 | 0x01 | 0x02 | 0x04 | 0x05 | 0x07 | 0x08),
+        // Move to hue, Move hue, Move to saturation, Move saturation, Move to
+        // hue and saturation, Move to colour, Move colour, Move to colour
+        // temperature, Enhanced move to hue, Enhanced move hue, Enhanced move
+        // to hue and saturation, Stop, Move colour temperature.
+        0x0300 => matches!(
+            command,
+            0x00 | 0x01 | 0x03 | 0x04 | 0x06 | 0x07 | 0x08 | 0x0a | 0x40 | 0x41 | 0x43 | 0x47 | 0x4b
+        ),
+        _ => false,
+    }
+}
+
+fn log_failure(route: &Route, status: u8, again: bool) {
+    let reason = if status == ember_coordinator::ash::MAC_NO_ACK_RECEIVED {
+        "MAC no-ack"
+    } else {
+        "not delivered"
+    };
+    let next = if again {
+        "sending again"
+    } else if status == ember_coordinator::ash::MAC_NO_ACK_RECEIVED
+        && route.resends < MAC_RETRIES
+    {
+        "not repeatable, giving up"
+    } else {
+        "giving up"
+    };
+    eprintln!(
+        "Delivery to {:016x} ep {:#04x} cluster {:#06x} command {}: {reason} (status {status:#04x}), attempt {} of {}, {next}",
+        route.peer.0,
+        route.peer.1,
+        route.cluster,
+        command_id(&route.frame).map_or_else(|| "?".to_owned(), |c| format!("{c:#04x}")),
+        route.resends + 1,
+        MAC_RETRIES + 1,
+    );
 }
 
 /// Serve the queued ops that fit within the adapter limits, oldest first.
@@ -327,11 +496,12 @@ pub(crate) async fn serve(radio: &mut Ezsp<'_>, directory: &Directory, seq: &mut
                 member,
                 peer,
                 cluster,
-                mut frame,
+                frame,
                 response,
                 until,
                 sent,
                 reply,
+                resends,
             }) => {
                 if reply.is_closed() {
                     continue;
@@ -340,7 +510,9 @@ pub(crate) async fn serve(radio: &mut Ezsp<'_>, directory: &Directory, seq: &mut
                     let _ = reply.send(Err(anyhow!("transaction expired before send")));
                     continue;
                 }
-                match member.send(radio, peer.1, cluster, &mut frame, seq).await {
+                let mut wire = frame.clone();
+                let sent_at = Instant::now();
+                match member.send(radio, peer.1, cluster, &mut wire, seq).await {
                     Ok(token) => {
                         with(|hub| {
                             hub.routes.push(Route {
@@ -350,6 +522,11 @@ pub(crate) async fn serve(radio: &mut Ezsp<'_>, directory: &Directory, seq: &mut
                                 token,
                                 response,
                                 reply,
+                                frame,
+                                until,
+                                sent_at,
+                                on_air: true,
+                                resends,
                             })
                         });
                         if let Some(sent) = sent {
@@ -429,6 +606,7 @@ async fn transact(
         until,
         sent,
         reply,
+        resends: 0,
     });
     // A frame the loop drops or fails to send closes `accepted`; the answer
     // then carries the reason.
@@ -527,21 +705,55 @@ mod tests {
 
     #[test]
     fn limits_leave_room_for_inline_work() {
-        let l = Limits::of(Capacity {
-            unicasts: 10,
-            broadcasts: 15,
-        });
+        let l = Limits::of(
+            Capacity {
+                unicasts: 10,
+                broadcasts: 15,
+            },
+            usize::MAX,
+        );
         assert_eq!((l.sends, l.discoveries), (8, 3));
-        let l = Limits::of(Capacity {
-            unicasts: 128,
-            broadcasts: 30,
-        });
-        assert_eq!((l.sends, l.discoveries), (96, 7));
-        let l = Limits::of(Capacity {
-            unicasts: 1,
-            broadcasts: 1,
-        });
+        let l = Limits::of(
+            Capacity {
+                unicasts: 128,
+                broadcasts: 30,
+            },
+            4,
+        );
+        assert_eq!((l.sends, l.discoveries), (4, 7));
+        let l = Limits::of(
+            Capacity {
+                unicasts: 1,
+                broadcasts: 1,
+            },
+            4,
+        );
         assert_eq!((l.sends, l.discoveries), (1, 1));
+    }
+
+    #[test]
+    fn only_commands_that_land_the_same_twice_are_sent_again() {
+        // Cluster-specific, client to server: control 0x01.
+        let cmd = |id: u8| [0x01, 7, id];
+        assert!(repeatable(0x0006, &cmd(0x00)));
+        assert!(repeatable(0x0006, &cmd(0x01)));
+        assert!(!repeatable(0x0006, &cmd(0x02)), "Toggle");
+        assert!(repeatable(0x0008, &cmd(0x04)));
+        assert!(!repeatable(0x0008, &cmd(0x02)), "Step");
+        assert!(!repeatable(0x0008, &cmd(0x06)), "Step with On/Off");
+        assert!(repeatable(0x0300, &cmd(0x0a)));
+        assert!(!repeatable(0x0300, &cmd(0x4c)), "Step colour temperature");
+        assert!(repeatable(0x0005, &cmd(0x05)));
+        assert!(!repeatable(0x0005, &cmd(0x04)), "Store scene");
+        assert!(!repeatable(0xef00, &cmd(0x00)), "unknown cluster");
+        // Global: read and write attributes yes, anything else no.
+        assert!(repeatable(0x0006, &[0x00, 7, 0x00, 0, 0]));
+        assert!(repeatable(0x0006, &[0x00, 7, 0x02, 0, 0]));
+        assert!(!repeatable(0x0006, &[0x00, 7, 0x0c]));
+        // Manufacturer-specific frames are never repeated.
+        assert!(!repeatable(0x0006, &[0x05, 0x0b, 0x10, 7, 0x00]));
+        assert_eq!(command_id(&[0x05, 0x0b, 0x10, 7, 0x42]), Some(0x42));
+        assert!(!repeatable(0x0006, &[]));
     }
 
     #[test]

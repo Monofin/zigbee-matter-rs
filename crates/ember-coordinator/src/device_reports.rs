@@ -74,8 +74,8 @@ struct Discovery {
 /// caller can wait for the network's own verdict on a frame it sent.
 #[derive(Default)]
 struct Outcomes {
-    /// (destination short, message tag) -> APS delivery confirmed.
-    sent: std::collections::VecDeque<(u16, u8, bool, Instant)>,
+    /// (destination short, message tag) -> EmberStatus of the stack's verdict.
+    sent: std::collections::VecDeque<(u16, u8, u8, Instant)>,
     /// (sender short, ZDO cluster, body).
     zdo: std::collections::VecDeque<(u16, u16, Vec<u8>, Instant)>,
 }
@@ -118,7 +118,7 @@ pub(crate) async fn decode(
         directory.record_sent(
             u16::from_le_bytes([*lo, *hi]),
             *tag,
-            *status == 0,
+            *status,
             cb.received,
         );
     }
@@ -422,12 +422,12 @@ impl Directory {
         self.invalidations.subscribe()
     }
 
-    fn record_sent(&self, short: u16, tag: u8, delivered: bool, at: Instant) {
+    fn record_sent(&self, short: u16, tag: u8, status: u8, at: Instant) {
         let mut o = self.outcomes.borrow_mut();
         if o.sent.len() == OUTCOME_HISTORY {
             o.sent.pop_front();
         }
-        o.sent.push_back((short, tag, delivered, at));
+        o.sent.push_back((short, tag, status, at));
         drop(o);
         self.progress.send_modify(|n| *n = n.wrapping_add(1));
     }
@@ -447,13 +447,19 @@ impl Directory {
     /// The stack's APS verdict on a frame sent to `short` with `tag` at or
     /// after `since`: `Some(true)` acknowledged, `Some(false)` delivery failed.
     pub fn delivery(&self, short: u16, tag: u8, since: Instant) -> Option<bool> {
+        self.delivery_status(short, tag, since).map(|status| status == 0)
+    }
+    /// The stack's EmberStatus for a frame sent to `short` with `tag` at or
+    /// after `since`: 0 acknowledged, [`crate::ash::MAC_NO_ACK_RECEIVED`] when
+    /// the first hop never took it, anything else a failed delivery.
+    pub fn delivery_status(&self, short: u16, tag: u8, since: Instant) -> Option<u8> {
         self.outcomes
             .borrow()
             .sent
             .iter()
             .rev()
             .find(|(s, t, _, at)| *s == short && *t == tag && *at >= since)
-            .map(|(_, _, ok, _)| *ok)
+            .map(|(_, _, status, _)| *status)
     }
     /// A ZDO response body from `short` for `cluster` whose sequence is `tsn`.
     pub fn zdo_reply(&self, short: u16, cluster: u16, tsn: u8, since: Instant) -> Option<Vec<u8>> {
