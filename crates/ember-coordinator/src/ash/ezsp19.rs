@@ -105,6 +105,8 @@ pub(super) fn source_eui(id: u16, payload: &[u8]) -> Option<u64> {
 
 /// Hand the runtime the fields it uses. Foreign 16-bit message tags cannot
 /// complete an operation submitted by the bridge's byte-sized tag allocator.
+const SL_STATUS_MAC_NO_ACK_RECEIVED: u32 = 0x0040;
+
 pub(super) fn callback(id: u16, p: &[u8]) -> Result<Option<Callback>, Failure> {
     let payload = match id {
         0x19 => {
@@ -133,7 +135,14 @@ pub(super) fn callback(id: u16, p: &[u8]) -> Result<Option<Callback>, Failure> {
             if native != 0 {
                 eprintln!("EZSP message delivery returned sl_status_t {native:#010x}")
             }
-            fields.push(if native == 0 { 0 } else { 0xff });
+            // The legacy EmberStatus byte the runtime reads. MAC no-ack keeps
+            // its own code (0x40 in both numberings): the frame never reached
+            // the first hop, so the caller may send it again.
+            fields.push(match native {
+                0 => 0,
+                SL_STATUS_MAC_NO_ACK_RECEIVED => super::MAC_NO_ACK_RECEIVED,
+                _ => 0xff,
+            });
             fields.extend(&p[20..]);
             fields
         }
@@ -279,6 +288,14 @@ mod tests {
         sent[19] = 0;
         sent[1] = 12;
         assert_ne!(callback(0x3f, &sent).unwrap().unwrap().payload[15], 0);
+        sent[..4].copy_from_slice(&0x0040u32.to_le_bytes());
+        assert_eq!(
+            callback(0x3f, &sent).unwrap().unwrap().payload[15],
+            crate::ash::MAC_NO_ACK_RECEIVED
+        );
+        sent[..4].copy_from_slice(&0x0c20u32.to_le_bytes());
+        assert_eq!(callback(0x3f, &sent).unwrap().unwrap().payload[15], 0xff);
+        sent[..4].copy_from_slice(&[0; 4]);
         for (native, old) in [
             (0x15u32, 0x90),
             (0x16, 0x91),

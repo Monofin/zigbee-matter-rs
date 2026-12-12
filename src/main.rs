@@ -69,6 +69,10 @@ struct Settings {
     /// cache copy. Without it the cache reaches storage only at each flush.
     #[serde(default)]
     volatile_dir: Option<PathBuf>,
+    /// Unicasts pipelined commands keep on the air at once, each counted until
+    /// the stack reports its delivery. A scene's commands queue behind it.
+    #[serde(default = "default_unicast_window")]
+    unicast_window: usize,
     /// Minutes between synced writes of the state cache to the state directory.
     #[serde(default = "default_flush_minutes")]
     state_flush_minutes: u32,
@@ -89,6 +93,10 @@ struct Settings {
     passcode: u32,
     discriminator: u16,
     freshness_seconds: u32,
+}
+
+fn default_unicast_window() -> usize {
+    pipeline::DEFAULT_WINDOW
 }
 
 fn default_flush_minutes() -> u32 {
@@ -170,6 +178,10 @@ fn validate(dir: &std::path::Path, bytes: &[u8], interview_only: bool) -> Result
     ensure!(
         (1..=1440).contains(&config.state_flush_minutes),
         "state_flush_minutes requires 1 to 1440"
+    );
+    ensure!(
+        (1..=255).contains(&config.unicast_window),
+        "unicast_window requires 1 to 255"
     );
     if let Some(volatile) = &config.volatile_dir {
         ensure!(
@@ -431,7 +443,7 @@ async fn main() -> Result<()> {
         interview::register_listener(&mut radio).await?;
         coordinator::start_configured(&mut radio, network, StartupMode::Resume, config.max_children, config.tx_power_dbm).await?;
         let capacity = coordinator::capacity(&mut radio).await?;
-        let limits = pipeline::Limits::of(capacity);
+        let limits = pipeline::Limits::of(capacity, config.unicast_window);
         println!("Adapter holds {} unicasts awaiting acknowledgement and {} broadcasts; pipelined commands use up to {} and {}", capacity.unicasts, capacity.broadcasts, limits.sends, limits.discoveries);
         pipeline::configure(limits);
         radio.enable_ias(enrollment, network).await?;
