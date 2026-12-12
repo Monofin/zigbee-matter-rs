@@ -277,7 +277,10 @@ Usage: zigbee-matter STATE_DIR
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    env_logger::init();
+    // Errors, plus the per-frame and per-command timings: without them a slow
+    // scene can't be told apart from a slow mesh. RUST_LOG still overrides.
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("error,latency=info"))
+        .init();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if let [flag, dir] = args.as_slice()
         && flag == "--pair"
