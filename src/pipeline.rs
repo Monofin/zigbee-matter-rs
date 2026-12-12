@@ -71,7 +71,7 @@ pub(crate) enum Op {
 }
 
 /// Unicasts on the air at once unless the settings say otherwise.
-pub(crate) const DEFAULT_WINDOW: usize = 4;
+pub(crate) const DEFAULT_WINDOW: usize = 8;
 
 /// How many more times a frame the first hop never acknowledged is sent.
 pub(crate) const MAC_RETRIES: u8 = 2;
@@ -340,6 +340,14 @@ fn settle(directory: &Directory) {
             match status {
                 None => i += 1,
                 Some(0) => {
+                    log::info!(
+                        target: "latency",
+                        "frame to {:016x} ep {:#04x} cluster {:#06x}: delivered after {} us",
+                        route.peer.0,
+                        route.peer.1,
+                        route.cluster,
+                        route.sent_at.elapsed().as_micros()
+                    );
                     route.on_air = false;
                     i += 1;
                 }
