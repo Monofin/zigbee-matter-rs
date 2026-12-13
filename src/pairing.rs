@@ -16,6 +16,7 @@ use tokio::{
 pub const SOCKET: &str = "pairing.sock";
 const REQUEST: &str = "pair";
 const MESH: &str = "mesh";
+const CRAWL: &str = "crawl";
 /// The final line of a successful session starts with this.
 const SUCCESS: &str = "PAIRED ";
 
@@ -26,6 +27,7 @@ pub struct Request(mpsc::UnboundedSender<String>, pub Kind);
 pub enum Kind {
     Pair,
     Mesh,
+    Crawl,
 }
 
 impl Request {
@@ -73,6 +75,7 @@ pub fn listen(dir: &Path) -> Result<mpsc::Receiver<Request>> {
                 let kind = match read.read_line(&mut line).await.map(|_| line.trim()) {
                     Ok(REQUEST) => Kind::Pair,
                     Ok(MESH) => Kind::Mesh,
+                    Ok(CRAWL) => Kind::Crawl,
                     _ => {
                         let _ = write.write_all(b"FAILED unknown request\n").await;
                         return;
@@ -110,12 +113,13 @@ pub fn cli(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `--mesh STATE_DIR`: print the running bridge's live mesh table.
-pub fn mesh_cli(dir: &Path) -> Result<()> {
+/// `--mesh STATE_DIR`: print the running bridge's live mesh table. With
+/// `crawl`, first ask every router for its tables and print them as they come.
+pub fn mesh_cli(dir: &Path, crawl: bool) -> Result<()> {
     let path = dir.join(SOCKET);
     let mut stream = std::os::unix::net::UnixStream::connect(&path)
         .with_context(|| format!("no running bridge is listening on {}", path.display()))?;
-    stream.write_all(format!("{MESH}\n").as_bytes())?;
+    stream.write_all(format!("{}\n", if crawl { CRAWL } else { MESH }).as_bytes())?;
     let mut any = false;
     for line in BufReader::new(stream).lines() {
         let line = line?;

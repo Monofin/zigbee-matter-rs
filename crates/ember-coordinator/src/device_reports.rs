@@ -452,6 +452,11 @@ impl Directory {
         mesh.report(peers, neighbours, table, now)
     }
 
+    /// The live mesh view, for recording router answers and queueing questions.
+    pub fn mesh_mut(&self) -> std::cell::RefMut<'_, crate::mesh::Mesh> {
+        self.mesh.borrow_mut()
+    }
+
     /// Home names for the mesh view's log lines.
     pub fn set_mesh_names(&self, names: BTreeMap<u64, String>) {
         self.mesh.borrow_mut().set_names(names);

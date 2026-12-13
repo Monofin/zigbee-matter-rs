@@ -33,6 +33,7 @@ mod tuya_sensors;
 mod tuya_startup;
 use anyhow::{Result, ensure};
 use ember_coordinator::interview;
+use ember_coordinator::mesh;
 use ember_coordinator::{
     ash::Ezsp,
     coordinator::{self, Network, StartupMode},
@@ -257,11 +258,25 @@ fn read_manifest(dir: &std::path::Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// A router table question (ZDO Mgmt_Lqi_req or Mgmt_Rtg_req) sent and not yet answered.
+struct MeshAsk {
+    router: u64,
+    short: u16,
+    tag: u8,
+    at: Instant,
+    cluster: u16,
+    /// Still waiting for the network's delivery verdict.
+    on_air: bool,
+}
+/// Delivered table questions still awaiting an answer; older ones are given up
+/// when more arrive. A count, not a time limit.
+const MESH_WAITING: usize = 8;
+
 const USAGE: &str = "\
 Usage: zigbee-matter STATE_DIR
        zigbee-matter --interview STATE_DIR
        zigbee-matter --pair STATE_DIR
-       zigbee-matter --mesh STATE_DIR
+       zigbee-matter --mesh [--crawl] STATE_DIR
        zigbee-matter --adopt CANDIDATES STATE_DIR
        zigbee-matter --check-config STATE_DIR
        zigbee-matter --check-restore BACKUP_DIR
@@ -292,7 +307,13 @@ async fn main() -> Result<()> {
     if let [flag, dir] = args.as_slice()
         && flag == "--mesh"
     {
-        return pairing::mesh_cli(std::path::Path::new(dir));
+        return pairing::mesh_cli(std::path::Path::new(dir), false);
+    }
+    if let [flag, crawl, dir] = args.as_slice()
+        && flag == "--mesh"
+        && crawl == "--crawl"
+    {
+        return pairing::mesh_cli(std::path::Path::new(dir), true);
     }
     if ota_admin::cli(&args)? || inventory::cli(&args, validate_manifest)? {
         return Ok(());
@@ -798,10 +819,36 @@ async fn main() -> Result<()> {
             let mut pairing: Option<(interview::live::LivePairing, pairing::Request)> = None;
             let mut pair_asked: Option<pairing::Request> = None;
             let mut mesh_asked: Option<pairing::Request> = None;
+            // Router table questions: one on air at a time, then waiting for its answer.
+            let mut mesh_on_air: Option<MeshAsk> = None;
+            let mut mesh_waiting: std::collections::VecDeque<MeshAsk> = std::collections::VecDeque::new();
+            // Further pages and routing tables of a router already being answered come first.
+            let mut crawl_told_waiting = false;
+            let mut mesh_follow: std::collections::VecDeque<(u64, u16, u8)> = std::collections::VecDeque::new();
+            let mut crawl: Option<(pairing::Request, std::collections::BTreeSet<u64>)> = None;
             let mut pair_listening = true;
             loop {
                 pipeline::sweep(&radio, &directory);
                 retire();
+                if let Some(asker) = mesh_asked.take_if(|a| a.1 == pairing::Kind::Crawl) {
+                    if crawl.is_some() {
+                        asker.say("FAILED a crawl is already running");
+                    } else {
+                        match coordinator::neighbours(&mut radio).await {
+                            Ok(neighbours) => {
+                                let mut mesh = directory.mesh_mut();
+                                mesh.learn_neighbours(&neighbours);
+                                let routers = mesh.routers(&neighbours);
+                                for &router in &routers {
+                                    mesh.want(router);
+                                }
+                                asker.say(format!("Asking {} known routers for their tables, one at a time, behind any controller commands", routers.len()));
+                                crawl = Some((asker, routers.into_iter().collect()));
+                            }
+                            Err(e) => asker.say(format!("FAILED reading the coordinator's neighbour table: {e:#}")),
+                        }
+                    }
+                }
                 if let Some(asker) = mesh_asked.take() {
                     // Serial reads of the coordinator's own tables; nothing goes on air.
                     let neighbours = coordinator::neighbours(&mut radio).await;
@@ -902,6 +949,84 @@ async fn main() -> Result<()> {
                         .entry((ep, refresh::Function::Meter(cl,attr)))
                         .or_insert(*meter_due.get(&(ep, cl,attr)).unwrap_or(&Instant::now()));
                 }
+                {
+                    // Router answers and delivery verdicts since the last pass.
+                    let mut lines = Vec::new();
+                    let asks: Vec<MeshAsk> = mesh_on_air.take().into_iter().chain(mesh_waiting.drain(..)).collect();
+                    let mut on_air_again = None;
+                    for ask in asks {
+                        let response = ask.cluster | 0x8000;
+                        if let Some(body) = directory.zdo_reply(ask.short, response, ask.tag, ask.at) {
+                            let mut mesh = directory.mesh_mut();
+                            let (line, next) = if ask.cluster == mesh::MGMT_LQI_REQ {
+                                let page = mesh::lqi_page(&body);
+                                let next = page.as_ref().and_then(|p| p.next());
+                                let line = page.as_ref().and_then(|p| mesh.neighbours_page(ask.router, p, Instant::now()));
+                                let refused = matches!(page, Some(mesh::Page::Refused(_)) | None);
+                                (line, match next {
+                                    Some(start) => Some((ask.cluster, start)),
+                                    None if !refused => Some((mesh::MGMT_RTG_REQ, 0)),
+                                    None => None,
+                                })
+                            } else {
+                                let page = mesh::rtg_page(&body);
+                                let next = page.as_ref().and_then(|p| p.next());
+                                (page.as_ref().and_then(|p| mesh.routes_page(ask.router, p)), next.map(|s| (ask.cluster, s)))
+                            };
+                            if let Some((cluster, start)) = next {
+                                mesh_follow.push_front((ask.router, cluster, start));
+                            }
+                            if let Some((_, visited)) = crawl.as_mut()
+                                && ask.cluster == mesh::MGMT_LQI_REQ
+                                && next.is_some_and(|(c, _)| c == mesh::MGMT_RTG_REQ)
+                            {
+                                for router in mesh.routers_heard_by(ask.router) {
+                                    if visited.insert(router) {
+                                        mesh.want(router);
+                                    }
+                                }
+                            }
+                            lines.extend(line);
+                        } else if directory.delivery(ask.short, ask.tag, ask.at) == Some(false) {
+                            lines.push(format!("{}: table request not delivered", directory.mesh().device(ask.router)));
+                        } else if ask.on_air && directory.delivery(ask.short, ask.tag, ask.at).is_none() {
+                            on_air_again = Some(ask);
+                        } else {
+                            let mut ask = ask;
+                            ask.on_air = false;
+                            mesh_waiting.push_back(ask);
+                        }
+                    }
+                    mesh_on_air = on_air_again;
+                    // Answers that never come: keep the latest few; older ones are given up.
+                    while mesh_waiting.len() > MESH_WAITING {
+                        if let Some(old) = mesh_waiting.pop_front() {
+                            lines.push(format!("{}: no answer to its table request", directory.mesh().device(old.router)));
+                        }
+                    }
+                    for line in lines {
+                        eprintln!("{line}");
+                        if let Some((asker, _)) = crawl.as_ref() {
+                            asker.say(line);
+                        }
+                    }
+                    // A crawl ends once every table question is answered or given up; a
+                    // router that never answers keeps it open (interrupt to stop waiting).
+                    if crawl.is_some() && mesh_on_air.is_none() && mesh_follow.is_empty() && !directory.mesh().has_wanted() {
+                        if mesh_waiting.is_empty() {
+                            let (asker, visited) = crawl.take().expect("crawl");
+                            asker.say(format!("Crawl finished: {} routers asked", visited.len()));
+                        } else if !crawl_told_waiting {
+                            crawl_told_waiting = true;
+                            let unanswered: Vec<_> = mesh_waiting.iter().map(|a| directory.mesh().device(a.router)).collect();
+                            if let Some((asker, _)) = crawl.as_ref() {
+                                asker.say(format!("All asked; waiting for {}", unanswered.join(", ")));
+                            }
+                        }
+                    } else {
+                        crawl_told_waiting = false;
+                    }
+                }
                 let outcomes = alive.borrow_mut().settle(&directory);
                 if !outcomes.is_empty() {
                     tx.send_modify(|s| {
@@ -924,6 +1049,8 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
+                // After the settle pass above, so a page it queued goes out now.
+                let mesh_ready = mesh_on_air.is_none() && (!mesh_follow.is_empty() || directory.mesh().has_wanted());
                 let work = refresh::next_work(
                     &mut requests,
                     &mut transitions,
@@ -955,9 +1082,10 @@ async fn main() -> Result<()> {
                                         None => std::future::pending().await,
                                     }
                                 } => None,
+                                _ = std::future::ready(()), if mesh_ready => Some(refresh::Work::Mesh),
                                 asked = pair_requests.recv(), if pair_listening => {
                                     match asked {
-                                        Some(asker) if asker.1 == pairing::Kind::Mesh => mesh_asked = Some(asker),
+                                        Some(asker) if asker.1 != pairing::Kind::Pair => mesh_asked = Some(asker),
                                         Some(asker) => pair_asked = Some(asker),
                                         None => pair_listening = false,
                                     }
@@ -1092,6 +1220,24 @@ async fn main() -> Result<()> {
                 match activity {
                     device_reports::Activity::Report(report) => handle(&report)?,
                     device_reports::Activity::Wake(None) => retire(),
+                    device_reports::Activity::Wake(Some(refresh::Work::Mesh)) => {
+                        let next = mesh_follow.pop_front().or_else(|| directory.mesh_mut().next_wanted().map(|r| (r, mesh::MGMT_LQI_REQ, 0)));
+                        if let Some((router, cluster, start)) = next {
+                            // Only an address the bridge already holds: a table question never
+                            // starts an address discovery.
+                            match directory.lookup(&mut radio, router).await {
+                                Ok(Some(member)) => {
+                                    let at = Instant::now();
+                                    match member.send_zdo(&mut radio, cluster, &[start], &mut sequence).await {
+                                        Ok(tag) => mesh_on_air = Some(MeshAsk { router, short: member.short(), tag, at, cluster, on_air: true }),
+                                        Err(e) => eprintln!("{}: table request not sent: {e:#}", directory.mesh().device(router)),
+                                    }
+                                }
+                                Ok(None) => eprintln!("{}: address not known; table not asked", directory.mesh().device(router)),
+                                Err(e) => eprintln!("{}: table not asked: {e:#}", directory.mesh().device(router)),
+                            }
+                        }
+                    }
                     device_reports::Activity::Wake(Some(refresh::Work::Request(Some(request)))) => {
                         let q: matter_frontend::Request = request;
                         let dequeued = Instant::now();
