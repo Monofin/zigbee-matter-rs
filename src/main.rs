@@ -25,6 +25,7 @@ mod pairing;
 mod pipeline;
 mod refresh;
 mod sources;
+mod supersede;
 mod thermostat;
 mod tuya;
 mod tuya_cover;
@@ -814,7 +815,8 @@ async fn main() -> Result<()> {
             // Devices with a pipelined command in flight, and requests waiting for them:
             // a device sees its commands in the order they arrived.
             let mut busy = std::collections::BTreeSet::<u64>::new();
-            let mut deferred = std::collections::VecDeque::<matter_frontend::Request>::new();
+            // A request answered when it was queued carries the sender that reports its read-back.
+            let mut deferred = std::collections::VecDeque::<(matter_frontend::Request, Option<tokio::sync::oneshot::Sender<u64>>)>::new();
             // One live pairing session at a time, and who asked for it.
             let mut pairing: Option<(interview::live::LivePairing, pairing::Request)> = None;
             let mut pair_asked: Option<pairing::Request> = None;
@@ -1057,11 +1059,13 @@ async fn main() -> Result<()> {
                     &mut pending_reads,
                     &mut startup,
                 );
-                let unblocked = deferred.iter().position(|q| {
+                let unblocked = deferred.iter().position(|(q, _)| {
                     endpoint_peers.get(&q.endpoint).is_none_or(|ieee| !busy.contains(ieee))
                 });
+                let mut answered_early: Option<tokio::sync::oneshot::Sender<u64>> = None;
                 let activity = match unblocked.and_then(|i| deferred.remove(i)) {
-                    Some(q) => {
+                    Some((q, early)) => {
+                        answered_early = early;
                         drop(work);
                         device_reports::Activity::Wake(Some(refresh::Work::Request(Some(q))))
                     }
@@ -1242,10 +1246,41 @@ async fn main() -> Result<()> {
                         let q: matter_frontend::Request = request;
                         let dequeued = Instant::now();
                         if endpoint_peers.get(&q.endpoint).is_some_and(|ieee| busy.contains(ieee)) {
-                            deferred.push_back(q);
+                            // A controller's absolute light command waiting behind the light's
+                            // previous one is answered now, as it would be on send: the controller
+                            // sends its next slider position only after this answer. A newer one of
+                            // the same kind replaces it before it is sent (see supersede.rs).
+                            let mut q = q;
+                            let mut early = None;
+                            if q.permit.is_none()
+                                && answered_early.is_none()
+                                && supersede::absolute(q.operation)
+                                && pipeline::job(&routes, &q).is_some()
+                            {
+                                // Only a command already answered when it was queued may be dropped.
+                                if let Some((old, _)) = supersede::superseded(
+                                    deferred.iter().map(|(w, early)| (w.endpoint, w.operation, early.is_some())),
+                                    q.endpoint,
+                                    q.operation,
+                                )
+                                .and_then(|i| deferred.remove(i))
+                                {
+                                    log::info!(target: "latency", "command {} {:?}: replaced by {:?} before sending", old.endpoint, old.operation, q.operation);
+                                }
+                                let (settle, on_settled) = tokio::sync::oneshot::channel();
+                                let reply = std::mem::replace(&mut q.reply, tokio::sync::oneshot::channel().0);
+                                let _ = reply.send(Ok(matter_frontend::Receipt {
+                                    revision: tx.borrow().revision(),
+                                    confirmed: Vec::new(),
+                                    settled: Some(on_settled),
+                                }));
+                                log::info!(target: "latency", "command {} {:?}: answered when queued", q.endpoint, q.operation);
+                                early = Some(settle);
+                            }
+                            deferred.push_back((q, early.or(answered_early.take())));
                             continue;
                         }
-                        if q.reply.is_closed()
+                        if (q.reply.is_closed() && answered_early.is_none())
                             || q.deadline <= Instant::now()
                             || q.permit.as_ref().is_some_and(|p| !p.current())
                         {
@@ -1283,8 +1318,8 @@ async fn main() -> Result<()> {
                             // device's answer and read-back still follow, and what the device
                             // reads back is reported as state. A scene keeps its receipt of
                             // confirmed values.
-                            let mut settled = None;
-                            if q.permit.is_none() {
+                            let mut settled = answered_early.take();
+                            if q.permit.is_none() && settled.is_none() {
                                 let (settle, on_settled) = tokio::sync::oneshot::channel();
                                 settled = Some(settle);
                                 let mut on_settled = Some(on_settled);
