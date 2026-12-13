@@ -297,6 +297,39 @@ pub async fn start_configured(
     start_route_discovery(link).await
 }
 
+/// The coordinator's neighbour table, read from the radio over serial.
+pub async fn neighbours(link: &mut Ezsp<'_>) -> Result<Vec<crate::mesh::Neighbour>> {
+    let [count] = request(link, 0x7a, &[]).await?[..] else {
+        bail!("unexpected neighbourCount layout")
+    };
+    let mut table = Vec::new();
+    for index in 0..count {
+        let raw = request(link, 0x79, &[index]).await?;
+        let [0, entry @ ..] = raw.as_slice() else {
+            continue; // the entry emptied since the count was read
+        };
+        table.extend(crate::mesh::neighbour(entry));
+    }
+    Ok(table)
+}
+
+/// The coordinator's source route table, read from the radio over serial:
+/// (destination, index of the entry one hop closer, 0xff for a neighbour).
+pub async fn source_route_table(link: &mut Ezsp<'_>) -> Result<Vec<(u16, u8)>> {
+    let [filled] = request(link, 0xc2, &[]).await?[..] else {
+        bail!("unexpected source route table size layout")
+    };
+    let mut table = Vec::new();
+    for index in 0..filled {
+        let raw = request(link, 0xc1, &[index]).await?;
+        let [0, lo, hi, closer] = raw[..] else {
+            continue;
+        };
+        table.push((u16::from_le_bytes([lo, hi]), closer));
+    }
+    Ok(table)
+}
+
 /// The adapter's limits on frames in flight: unicasts it holds while waiting
 /// for an APS acknowledgement, and broadcasts it remembers.
 #[derive(Clone, Copy, Debug)]

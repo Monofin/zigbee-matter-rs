@@ -261,6 +261,7 @@ const USAGE: &str = "\
 Usage: zigbee-matter STATE_DIR
        zigbee-matter --interview STATE_DIR
        zigbee-matter --pair STATE_DIR
+       zigbee-matter --mesh STATE_DIR
        zigbee-matter --adopt CANDIDATES STATE_DIR
        zigbee-matter --check-config STATE_DIR
        zigbee-matter --check-restore BACKUP_DIR
@@ -287,6 +288,11 @@ async fn main() -> Result<()> {
     {
         // The running bridge owns the radio and the instance lock.
         return pairing::cli(std::path::Path::new(dir));
+    }
+    if let [flag, dir] = args.as_slice()
+        && flag == "--mesh"
+    {
+        return pairing::mesh_cli(std::path::Path::new(dir));
     }
     if ota_admin::cli(&args)? || inventory::cli(&args, validate_manifest)? {
         return Ok(());
@@ -523,6 +529,13 @@ async fn main() -> Result<()> {
         let state_writer = cache::Writer::spawn(cache_places, endpoint_peers.clone())?;
         let flush_every = Duration::from_secs(u64::from(config.state_flush_minutes) * 60);
         let mut directory = device_reports::Directory::for_peers(peer_endpoints.keys().copied());
+        // A device's Home name is the label of its first bridged endpoint.
+        directory.set_mesh_names(
+            peer_endpoints
+                .iter()
+                .filter_map(|(&ieee, eps)| eps.iter().find_map(|ep| routes.features.labels.get(ep)).map(|l| (ieee, l.clone())))
+                .collect(),
+        );
         let announcements = directory.announcements();
         let mut delivery_progress = directory.progress();
         // One Zigbee endpoint per peer to ask "are you there?".
@@ -784,10 +797,24 @@ async fn main() -> Result<()> {
             // One live pairing session at a time, and who asked for it.
             let mut pairing: Option<(interview::live::LivePairing, pairing::Request)> = None;
             let mut pair_asked: Option<pairing::Request> = None;
+            let mut mesh_asked: Option<pairing::Request> = None;
             let mut pair_listening = true;
             loop {
                 pipeline::sweep(&radio, &directory);
                 retire();
+                if let Some(asker) = mesh_asked.take() {
+                    // Serial reads of the coordinator's own tables; nothing goes on air.
+                    let neighbours = coordinator::neighbours(&mut radio).await;
+                    let table = coordinator::source_route_table(&mut radio).await;
+                    match (neighbours, table) {
+                        (Ok(neighbours), Ok(table)) => {
+                            for line in directory.mesh_report(&neighbours, &table, Instant::now()) {
+                                asker.say(line);
+                            }
+                        }
+                        (Err(e), _) | (_, Err(e)) => asker.say(format!("FAILED reading the coordinator's tables: {e:#}")),
+                    }
+                }
                 if let Some(asker) = pair_asked.take() {
                     if pairing.is_some() {
                         asker.say("FAILED another pairing session is running");
@@ -930,6 +957,7 @@ async fn main() -> Result<()> {
                                 } => None,
                                 asked = pair_requests.recv(), if pair_listening => {
                                     match asked {
+                                        Some(asker) if asker.1 == pairing::Kind::Mesh => mesh_asked = Some(asker),
                                         Some(asker) => pair_asked = Some(asker),
                                         None => pair_listening = false,
                                     }
