@@ -59,6 +59,7 @@ pub struct Directory {
     outcomes: RefCell<Outcomes>,
     progress: watch::Sender<u64>,
     discoveries: RefCell<Vec<Discovery>>,
+    mesh: RefCell<crate::mesh::Mesh>,
 }
 
 /// A network-address request on the air. Its answer is matched as frames
@@ -96,6 +97,7 @@ impl Default for Directory {
             outcomes: RefCell::default(),
             progress: watch::channel(0).0,
             discoveries: RefCell::default(),
+            mesh: RefCell::default(),
         }
     }
 }
@@ -122,6 +124,13 @@ pub(crate) async fn decode(
             cb.received,
         );
     }
+    if cb.id == crate::mesh::ROUTE_RECORD
+        && let Some(record) = crate::mesh::route_record(&cb.payload)
+        && crate::ash::valid_pair(record.ieee, record.short)
+        && let Some(line) = directory.mesh.borrow_mut().route(record, cb.received)
+    {
+        eprintln!("{line}");
+    }
     if cb.id != 0x45 {
         radio
             .dispatch_services(&cb, source)
@@ -133,6 +142,22 @@ pub(crate) async fn decode(
     let Ok(msg) = incoming(&cb.payload) else {
         return Ok(None);
     };
+    {
+        // Who sent it, when already known without asking the radio.
+        let known = source.or_else(|| {
+            directory
+                .members
+                .borrow()
+                .values()
+                .chain(directory.observed.borrow().values())
+                .find(|m| m.0.short() == msg.sender && m.current(radio))
+                .map(|m| m.0.ieee())
+        });
+        directory
+            .mesh
+            .borrow_mut()
+            .frame(msg.sender, known, msg.last_hop_lqi, cb.received);
+    }
     if msg.aps.profile == 0 {
         if msg.aps.cluster & 0x8000 != 0 && msg.aps.src == 0 && msg.aps.dst == 0 {
             directory.record_zdo(msg.sender, msg.aps.cluster, msg.body, cb.received);
@@ -407,6 +432,29 @@ impl Directory {
             fixed_inventory: true,
             ..Self::default()
         }
+    }
+
+    /// The live mesh view: last-hop LQI per device and paths from route records.
+    pub fn mesh(&self) -> std::cell::Ref<'_, crate::mesh::Mesh> {
+        self.mesh.borrow()
+    }
+
+    /// The `--mesh` table, given the coordinator's own tables read from the radio.
+    pub fn mesh_report(
+        &self,
+        neighbours: &[crate::mesh::Neighbour],
+        table: &[(u16, u8)],
+        now: Instant,
+    ) -> Vec<String> {
+        let mut mesh = self.mesh.borrow_mut();
+        mesh.learn_neighbours(neighbours);
+        let peers: Vec<u64> = self.peers.lock().unwrap().iter().copied().collect();
+        mesh.report(peers, neighbours, table, now)
+    }
+
+    /// Home names for the mesh view's log lines.
+    pub fn set_mesh_names(&self, names: BTreeMap<u64, String>) {
+        self.mesh.borrow_mut().set_names(names);
     }
 
     fn accepts(&self, ieee: u64) -> bool {

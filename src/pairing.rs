@@ -1,6 +1,7 @@
-//! Live pairing trigger: a private Unix socket in the state directory. The
-//! running bridge owns the radio; `zigbee-matter --pair STATE_DIR` asks it to
-//! open joining and interview the next device, and prints its progress.
+//! Live requests to the running bridge over a private Unix socket in the state
+//! directory. The running bridge owns the radio: `zigbee-matter --pair
+//! STATE_DIR` asks it to open joining and interview the next device, and
+//! `zigbee-matter --mesh STATE_DIR` asks it for the live mesh table.
 use anyhow::{Context, Result, ensure};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -14,16 +15,25 @@ use tokio::{
 
 pub const SOCKET: &str = "pairing.sock";
 const REQUEST: &str = "pair";
+const MESH: &str = "mesh";
 /// The final line of a successful session starts with this.
 const SUCCESS: &str = "PAIRED ";
 
-/// One operator asking for a pairing session; lines go back to them.
-pub struct Request(mpsc::UnboundedSender<String>);
+/// One operator asking for a pairing session or the mesh table; lines go back to them.
+pub struct Request(mpsc::UnboundedSender<String>, pub Kind);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Pair,
+    Mesh,
+}
 
 impl Request {
     pub fn say(&self, line: impl Into<String>) {
         let line = line.into();
-        eprintln!("Live pairing: {line}");
+        if self.1 == Kind::Pair {
+            eprintln!("Live pairing: {line}");
+        }
         // The operator may have gone; the session still runs to its end.
         let _ = self.0.send(line);
     }
@@ -60,12 +70,16 @@ pub fn listen(dir: &Path) -> Result<mpsc::Receiver<Request>> {
                 let (read, mut write) = stream.into_split();
                 let mut line = String::new();
                 let mut read = tokio::io::BufReader::new(tokio::io::AsyncReadExt::take(read, 64));
-                if read.read_line(&mut line).await.is_err() || line.trim() != REQUEST {
-                    let _ = write.write_all(b"FAILED unknown request\n").await;
-                    return;
-                }
+                let kind = match read.read_line(&mut line).await.map(|_| line.trim()) {
+                    Ok(REQUEST) => Kind::Pair,
+                    Ok(MESH) => Kind::Mesh,
+                    _ => {
+                        let _ = write.write_all(b"FAILED unknown request\n").await;
+                        return;
+                    }
+                };
                 let (reply, mut lines) = mpsc::unbounded_channel();
-                if tx.send(Request(reply)).await.is_err() {
+                if tx.send(Request(reply, kind)).await.is_err() {
                     let _ = write.write_all(b"FAILED the bridge is not accepting pairing requests\n").await;
                     return;
                 }
@@ -93,5 +107,22 @@ pub fn cli(dir: &Path) -> Result<()> {
         last = line;
     }
     ensure!(last.starts_with(SUCCESS), "pairing did not complete");
+    Ok(())
+}
+
+/// `--mesh STATE_DIR`: print the running bridge's live mesh table.
+pub fn mesh_cli(dir: &Path) -> Result<()> {
+    let path = dir.join(SOCKET);
+    let mut stream = std::os::unix::net::UnixStream::connect(&path)
+        .with_context(|| format!("no running bridge is listening on {}", path.display()))?;
+    stream.write_all(format!("{MESH}\n").as_bytes())?;
+    let mut any = false;
+    for line in BufReader::new(stream).lines() {
+        let line = line?;
+        ensure!(!line.starts_with("FAILED"), "{line}");
+        println!("{line}");
+        any = true;
+    }
+    ensure!(any, "the bridge closed the connection without a mesh table");
     Ok(())
 }

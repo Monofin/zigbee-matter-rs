@@ -9,6 +9,7 @@ pub mod device_reports;
 pub mod ias;
 pub mod interview;
 pub mod interview_log;
+pub mod mesh;
 pub mod ota;
 mod received_frame;
 pub mod serial;
