@@ -251,6 +251,8 @@ pub enum Work {
     Reconcile((u16, Function)),
     /// A pipelined command needs the radio, or has finished.
     Pipeline,
+    /// Nothing else is waiting: ask the next router for its tables.
+    Mesh,
 }
 
 type Key = (u16, Function);
