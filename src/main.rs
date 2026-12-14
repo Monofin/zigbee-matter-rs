@@ -964,6 +964,15 @@ async fn main() -> Result<()> {
                                 let page = mesh::lqi_page(&body);
                                 let next = page.as_ref().and_then(|p| p.next());
                                 let line = page.as_ref().and_then(|p| mesh.neighbours_page(ask.router, p, Instant::now()));
+                                if let Some(mesh::Page::Entries { entries, .. }) = &page {
+                                    // A parent records each child's receiver-on-when-idle capability.
+                                    let parent = mesh.device(ask.router);
+                                    for child in entries.iter().filter(|h| h.relationship == 1) {
+                                        if let Some(on) = child.receiver_on {
+                                            alive.borrow_mut().from_parent(child.ieee, on, &parent);
+                                        }
+                                    }
+                                }
                                 let refused = matches!(page, Some(mesh::Page::Refused(_)) | None);
                                 (line, match next {
                                     Some(start) => Some((ask.cluster, start)),

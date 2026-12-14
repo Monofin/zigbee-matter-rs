@@ -142,6 +142,10 @@ pub struct Heard {
     pub short: u16,
     /// Device type 1: a router (0 coordinator, 2 end device).
     pub device_type: u8,
+    /// RxOnWhenIdle as the router recorded it: for its own child, the MAC
+    /// capability the child gave when it associated or rejoined. None when
+    /// the router says unknown.
+    pub receiver_on: Option<bool>,
     /// 0 parent, 1 child, 2 sibling, 3 none, 4 previous child.
     pub relationship: u8,
     pub depth: u8,
@@ -204,6 +208,11 @@ pub fn lqi_page(body: &[u8]) -> Option<Page<Heard>> {
         ieee: u64::from_le_bytes(e[8..16].try_into().unwrap()),
         short: u16::from_le_bytes([e[16], e[17]]),
         device_type: e[18] & 0x03,
+        receiver_on: match (e[18] >> 2) & 0x03 {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        },
         relationship: (e[18] >> 4) & 0x07,
         depth: e[20],
         lqi: e[21],
@@ -740,7 +749,7 @@ mod tests {
         let page = lqi_page(&first).unwrap();
         assert_eq!(page.next(), Some(2));
         let Page::Entries { ref entries, .. } = page else { panic!() };
-        assert_eq!(entries[1], Heard { ieee: 2, short: 0x20, device_type: 2, relationship: 1, depth: 2, lqi: 90 });
+        assert_eq!(entries[1], Heard { ieee: 2, short: 0x20, device_type: 2, receiver_on: Some(true), relationship: 1, depth: 2, lqi: 90 });
         let mut mesh = Mesh::default();
         mesh.set_names(BTreeMap::from([(9, "Drinks Cabinet".into()), (2, "Fridge Lights".into())]));
         let now = Instant::now();
@@ -754,6 +763,14 @@ mod tests {
         );
         assert_eq!(mesh.hop_lqi(9, 2), Some(90));
         assert_eq!(mesh.ieee(0x40), Some(4), "addresses learnt from the table");
+        let mut sleeper = vec![9, 0, 1, 0, 1];
+        sleeper.extend(heard(5, 0x50, 2, 1, 120));
+        sleeper[5 + 18] &= !0x0c;
+        let Some(Page::Entries { entries, .. }) = lqi_page(&sleeper) else { panic!() };
+        assert_eq!(entries[0].receiver_on, Some(false), "receiver off when idle");
+        sleeper[5 + 18] |= 0x08;
+        let Some(Page::Entries { entries, .. }) = lqi_page(&sleeper) else { panic!() };
+        assert_eq!(entries[0].receiver_on, None, "unknown");
         assert_eq!(lqi_page(&[1, 0x84]), Some(Page::Refused(0x84)));
         assert_eq!(lqi_page(&[1, 0, 3, 0, 2, 1, 2]), None, "truncated");
     }
