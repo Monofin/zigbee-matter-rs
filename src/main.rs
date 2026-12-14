@@ -548,6 +548,15 @@ async fn main() -> Result<()> {
         if let (n @ 1.., Some(from)) = &cached.clone() {
             eprintln!("Restored {n} last-known values from {}", from.display());
         }
+        // A Tuya cover sends no arrival when commanded to where it already is,
+        // so its in-memory origin must resume from the restored stationary tuple.
+        for (&endpoint, projections) in &routes.tuya.0 {
+            for cover in projections.iter().filter_map(|p| p.cover.as_ref()) {
+                if let Some((origin, at)) = tuya_cover::published_stationary(&tx.borrow(), endpoint) {
+                    cover.borrow_mut().resume(origin, at);
+                }
+            }
+        }
         let state_writer = cache::Writer::spawn(cache_places, endpoint_peers.clone())?;
         let flush_every = Duration::from_secs(u64::from(config.state_flush_minutes) * 60);
         let mut directory = device_reports::Directory::for_peers(peer_endpoints.keys().copied());
