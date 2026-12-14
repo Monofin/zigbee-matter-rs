@@ -3,9 +3,14 @@
 //! that a frame to it was not delivered (no APS acknowledgement). Any later
 //! frame from it is newer evidence and brings it back.
 //!
-//! Whether a peer's receiver stays on comes from its own Node Descriptor (MAC
-//! capability "receiver on when idle"), never from its power source: a DC
-//! powered device can still sleep. Peers that sleep, or never answer, are not
+//! Whether a peer's receiver stays on comes from its own MAC capability
+//! "receiver on when idle", never from its power source: a DC powered device
+//! can still sleep. The bridge reads it from the peer's Node Descriptor, or
+//! from its parent's neighbour table, where RxOnWhenIdle records the
+//! capability the child gave when it associated or rejoined. A sleeper's
+//! parent holds a request only until the sleeper next polls, so a sleeper that
+//! polls rarely may never take delivery of a Node Descriptor request; its
+//! parent's table settles it without one. Peers that sleep, or never answer, are not
 //! pinged and stay reachable until they leave the network.
 use anyhow::Result;
 use ember_coordinator::{
@@ -169,6 +174,24 @@ impl Alive {
             self.unanswered.insert(ieee);
         }
     }
+    /// A router listed the peer as its child, with the receiver-on-when-idle
+    /// capability the peer gave it. Settles what a Node Descriptor would and
+    /// stops asking for one; an answer the peer itself gave is kept.
+    pub fn from_parent(&mut self, ieee: u64, receiver_on: bool, parent: &str) {
+        if !self.endpoints.contains_key(&ieee) || self.receiver.contains_key(&ieee) {
+            return;
+        }
+        let receiver = if receiver_on { Receiver::On } else { Receiver::Sleeps };
+        if receiver_on {
+            eprintln!("Peer {ieee:016x}: receiver on when idle, as its parent {parent} records; pinged when quiet");
+        } else {
+            eprintln!("Peer {ieee:016x}: sleeps, as its parent {parent} records; reachable until it leaves");
+        }
+        self.receiver.insert(ieee, receiver);
+        self.describing.remove(&ieee);
+        self.awaiting_frame.remove(&ieee);
+        self.unanswered.remove(&ieee);
+    }
     /// The peer's membership was retired: questions sent to its previous
     /// address will never be settled, so forget them and ask afresh.
     pub fn retired(&mut self, ieee: u64) {
@@ -289,6 +312,27 @@ mod tests {
         alive.retired(2);
         assert!(matches!(alive.next(1, now), Step::Ping));
         assert!(matches!(alive.next(2, now), Step::Describe));
+    }
+
+    #[test]
+    fn a_parent_table_settles_a_sleeper_without_a_describe() {
+        let now = Instant::now();
+        let sent = Sent { short: 0x1234, tag: 7, at: now };
+        let mut alive = Alive::new([(1, 1), (2, 1), (3, 1)].into());
+        alive.describing(1, sent);
+        alive.awaiting_frame.insert(2);
+        alive.from_parent(1, false, "Hall Light");
+        alive.from_parent(2, true, "Hall Light");
+        assert!(matches!(alive.next(1, now), Step::Never), "never asked again");
+        assert!(alive.describing.is_empty());
+        assert!(matches!(alive.next(2, now), Step::Ping));
+        // The peer's own answer wins over its parent's record.
+        alive.receiver.insert(3, Receiver::On);
+        alive.from_parent(3, false, "Hall Light");
+        assert_eq!(alive.receiver[&3], Receiver::On);
+        // Devices the bridge does not serve are ignored.
+        alive.from_parent(9, false, "Hall Light");
+        assert!(!alive.receiver.contains_key(&9));
     }
 
     #[test]
