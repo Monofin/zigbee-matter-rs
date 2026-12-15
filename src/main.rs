@@ -301,6 +301,8 @@ async fn apply_live(
     let update = matter_frontend::Update {
         kinds: next.routes.kinds.clone(),
         features: next.routes.features.clone(),
+        // A new device type gets a new endpoint ID: see docs/INVENTORY.md.
+        same_id_reshape: false,
     };
     updates
         .send((update, reply))
@@ -2088,6 +2090,24 @@ async fn main() -> Result<()> {
                 pending_reads.retain(|(ep, _)| !next.replaced.contains(ep));
                 meter_due.retain(|(ep, _, _), _| !next.replaced.contains(ep));
                 let Validated { sources, mut routes, .. } = next.validated;
+                // A new or changed endpoint starts with what is known of its
+                // device: heard on the network, or not answering. A quiet
+                // device, such as a button, is otherwise unreachable until it
+                // next sends something.
+                let peers: std::collections::BTreeMap<u16, u64> = sources
+                    .iter()
+                    .filter_map(|s| Some((s.matter_endpoint, u64::from_str_radix(&s.ieee, 16).ok()?)))
+                    .collect();
+                tx.send_modify(|s| {
+                    for ep in &next.fresh {
+                        let Some(&ieee) = peers.get(ep) else { continue };
+                        if alive.borrow().is_down(ieee) {
+                            s.mark_unreachable(*ep, now);
+                        } else if let Some(at) = directory.mesh().heard(ieee) {
+                            s.mark_active(*ep, if next.replaced.contains(ep) { now } else { at });
+                        }
+                    }
+                });
                 routes.motion.carry(std::mem::take(&mut current.1.motion), |ep| !next.replaced.contains(&ep));
                 current = (sources, routes);
                 reloaded = Some(Reloaded { fresh: next.fresh, startup: next.startup });

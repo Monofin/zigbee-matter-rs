@@ -368,6 +368,24 @@ pub fn run(
             "at least one bridged endpoint is required"
         );
         let changed = plan.changed();
+        if !changed.is_empty() {
+            // Controllers do not all follow a new device type under an old
+            // ID: such a change is a removal and an addition.
+            let (before, after) = (
+                crate::sources::Routes::new(&current, dir)?,
+                crate::sources::Routes::new(&sources, dir)?,
+            );
+            for &ep in &changed {
+                ensure!(
+                    matter_frontend::same_shape(
+                        ep,
+                        (before.kinds[&ep], &before.features),
+                        (after.kinds[&ep], &after.features),
+                    )?,
+                    "endpoint {ep} would become another device type or change its Matter clusters; remove it and add a new endpoint in the same plan"
+                );
+            }
+        }
         for source in sources.iter().filter(|source| {
             added.contains(&source.matter_endpoint) || changed.contains(&source.matter_endpoint)
         }) {
@@ -684,13 +702,20 @@ mod tests {
         assert!(
             edit(json!({"version":1,"remove":[2],"rename":[{"endpoint":2,"name":"Gone"}]})).is_err()
         );
+        // Another device type is a removal and an addition, not a change.
+        assert!(
+            edit(json!({"version":1,"change":[{"endpoint":2,"sources":[
+                {"ieee":"1122334455660001","endpoint":1,"kind":"humidity","interview":"existing.jsonl"}]}]}))
+            .is_err()
+        );
+        assert_eq!(files(dir.path())?, before);
         let changed = edit(json!({"version":1,"change":[{"endpoint":2,"sources":[
-            {"ieee":"1122334455660001","endpoint":1,"kind":"humidity","interview":"existing.jsonl"}]}]}))?;
+            {"ieee":"1122334455660001","endpoint":1,"kind":"temperature","interview":"existing.jsonl"}]}]}))?;
         assert_eq!(changed.changed, vec![2]);
         let manifest: Value = serde_json::from_slice(&regular(&dir.path().join("bench.json"), true)?)?;
         assert_eq!(
             manifest["sources"],
-            json!([{"ieee":"1122334455660001","endpoint":1,"kind":"humidity","interview":"existing.jsonl","matter_endpoint":2}])
+            json!([{"ieee":"1122334455660001","endpoint":1,"kind":"temperature","interview":"existing.jsonl","matter_endpoint":2}])
         );
         assert_eq!(manifest["endpoint_labels"]["2"], "Hall temperature");
         Ok(())

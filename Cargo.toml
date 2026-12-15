@@ -15,7 +15,7 @@ zigbee-catalogue = { git = "https://github.com/Monofin/zigbee-bridge-rs", rev = 
 
 [dependencies]
 # The shared Matter bridge layer, kept under its old name in this crate.
-matter-frontend = { package = "matter-bridge-host", git = "https://github.com/Monofin/matter-bridge-rs", rev = "932865e5105cb5fdf085c9de9fcc1efeee81d4ec" }
+matter-frontend = { package = "matter-bridge-host", git = "https://github.com/Monofin/matter-bridge-rs", rev = "e92f3be7eda8905d52bd8be5238273302a852728" }
 # This bridge's Matter sizing and storage policy. Cargo unifies these features
 # into the shared crate's rs-matter: the Monofin/rs-matter fork, the same
 # revision as the shared crate's.

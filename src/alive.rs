@@ -213,6 +213,10 @@ impl Alive {
         self.describing.remove(&ieee);
         self.pinging.remove(&ieee);
     }
+    /// The peer did not acknowledge its last ping and has not been heard since.
+    pub fn is_down(&self, ieee: u64) -> bool {
+        self.down.contains(&ieee)
+    }
     pub fn endpoint(&self, ieee: u64) -> Option<u8> {
         self.endpoints.get(&ieee).copied()
     }

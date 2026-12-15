@@ -44,12 +44,12 @@ Prepare a versioned JSON plan with any of four lists:
   unused ID from 2 through 65534. An ID removed by this same plan is still
   reserved and will not be reassigned.
 - Each `rename` entry gives an active `endpoint` a new `name`.
-- Each `change` entry gives an active `endpoint` new `sources`, which may make
-  it a different device type. The endpoint keeps its ID, and the identity
-  ledger still binds that ID to its physical device: a change can choose
-  other functions or another Zigbee endpoint of the same device, never another
-  device. To move a function to another device, remove the old endpoint and add
-  a new one.
+- Each `change` entry gives an active `endpoint` new `sources` of the same
+  device type, for example another Zigbee endpoint of the same device or a
+  different identify setting. The endpoint keeps its ID, and the identity
+  ledger still binds that ID to its physical device. To move a function to
+  another device, or to make the endpoint another device type, remove the old
+  endpoint and add a new one in the same plan.
 
 An endpoint a plan removes cannot also be renamed or changed by it.
 
@@ -118,10 +118,18 @@ another accessory's identity.
 | `add` | A new bridged endpoint in the aggregator's PartsList | Its values are read from the device at once |
 | `remove` | The endpoint leaves PartsList | Its values, its Matter scenes and its group memberships are deleted |
 | `rename` | NodeLabel of the bridged endpoint changes | Values and schedules are kept |
-| `change`, same device type | The endpoint's values restart | Its values are read again |
-| `change`, new device type | The endpoint is removed and served again under the same ID with its new clusters; the bridge's ConfigurationVersion goes up | Its stored Matter scenes are cleared; group memberships go if the new type has no Groups cluster |
+| `change` | The endpoint's values restart | Its values are read again |
 
 Values, hold timers and schedules of endpoints the plan does not name are kept.
+
+A running bridge refuses a `change` that would give the endpoint other Matter
+clusters or another device type, and an offline apply leaves the same change
+for the next start, where the bridge serves it under the same ID and bumps
+its ConfigurationVersion. Matter allows that, but controllers do not all follow
+it: the Home Assistant Matter Server re-reads a bridge only when its list of
+endpoints changes, so it kept a lamp's brightness control after the lamp
+became an on/off light. Removing the endpoint and adding a new one is followed
+by every controller.
 
 Scenes and automations live in each controller, not in the bridge. A
 controller that loses an endpoint drops it from its scenes and automations;
