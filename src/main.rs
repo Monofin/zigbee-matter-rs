@@ -672,7 +672,17 @@ async fn main() -> Result<()> {
         // Zigbee devices report on change, and a configured report is a request,
         // not a promise: silence is not an outage. Every bridged endpoint stays
         // reachable until a membership event (leave or retirement).
-        tx.send_modify(|s| s.set_quiet(routes.kinds.keys().copied()));
+        // That holds from the start: an endpoint nothing was restored for has
+        // not been heard to leave either.
+        tx.send_modify(|s| {
+            s.set_quiet(routes.kinds.keys().copied());
+            let now = Instant::now();
+            for &ep in routes.kinds.keys() {
+                if !s.reachable(ep, now, Duration::ZERO) {
+                    s.mark_active(ep, now);
+                }
+            }
+        });
         // A Tuya cover sends no arrival when commanded to where it already is,
         // so its in-memory origin must resume from the restored stationary tuple.
         for (&endpoint, projections) in &routes.tuya.0 {
@@ -2091,20 +2101,23 @@ async fn main() -> Result<()> {
                 meter_due.retain(|(ep, _, _), _| !next.replaced.contains(ep));
                 let Validated { sources, mut routes, .. } = next.validated;
                 // A new or changed endpoint starts with what is known of its
-                // device: heard on the network, or not answering. A quiet
-                // device, such as a button, is otherwise unreachable until it
-                // next sends something.
+                // device: not answering, or else reachable, as every bridged
+                // endpoint is until a membership event. A quiet device, such
+                // as a button, has nothing to prove it is there until it next
+                // sends something, and its silence is not an outage.
                 let peers: std::collections::BTreeMap<u16, u64> = sources
                     .iter()
                     .filter_map(|s| Some((s.matter_endpoint, u64::from_str_radix(&s.ieee, 16).ok()?)))
                     .collect();
                 tx.send_modify(|s| {
+                    s.set_quiet(next.fresh.iter().copied());
                     for ep in &next.fresh {
                         let Some(&ieee) = peers.get(ep) else { continue };
                         if alive.borrow().is_down(ieee) {
                             s.mark_unreachable(*ep, now);
-                        } else if let Some(at) = directory.mesh().heard(ieee) {
-                            s.mark_active(*ep, if next.replaced.contains(ep) { now } else { at });
+                        } else {
+                            let heard = directory.mesh().heard(ieee).filter(|_| !next.replaced.contains(ep));
+                            s.mark_active(*ep, heard.unwrap_or(now));
                         }
                     }
                 });

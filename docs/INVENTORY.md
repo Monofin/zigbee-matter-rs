@@ -128,9 +128,17 @@ that: on the Garrus bench it did not show an endpoint added live without the
 bump, and with it re-read the bridge and showed the new accessory within about
 25 seconds. The Home Assistant Matter Server follows PartsList alone.
 
-Apple Home shows an accessory added live with manufacturer and model
-"Unknown", although the bridge serves them; one added at a restart shows
-them. A removed endpoint leaves Home within seconds.
+Apple Home takes an accessory's manufacturer, model and serial number when it
+first sees the endpoint listed, and never updates them. So the bridge sends a
+new endpoint's attributes to every subscriber first, and lists it (and bumps
+ConfigurationVersion) only once those reports have gone out: listed in the
+same report, live-added accessories showed "Unknown". A removed endpoint
+leaves Home within seconds.
+
+A new endpoint is reachable from the start unless its device is known not to
+answer, as every bridged endpoint is until a membership event: a battery
+button need not be pressed first. Home skipped the details of one that was
+not.
 
 A running bridge refuses a `change` that would give the endpoint other Matter
 clusters or another device type, and an offline apply leaves the same change
