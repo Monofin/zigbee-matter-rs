@@ -133,7 +133,12 @@ first sees the endpoint listed, and never updates them. So the bridge sends a
 new endpoint's attributes to every subscriber first, and lists it (and bumps
 ConfigurationVersion) only once those reports have gone out: listed in the
 same report, live-added accessories showed "Unknown". A removed endpoint
-leaves Home within seconds.
+leaves Home within seconds. Home adds no accessory from a change that also
+removes one, so when a plan does both the bridge sends the removals first and
+the additions once those reports have gone out.
+
+An endpoint added again, even for the same device, is a new accessory to Home:
+it loses its room, scenes and automations.
 
 A new endpoint is reachable from the start unless its device is known not to
 answer, as every bridged endpoint is until a membership event: a battery
