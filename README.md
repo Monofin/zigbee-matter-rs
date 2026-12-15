@@ -163,7 +163,7 @@ Use `compose.yaml` with the following environment. Set the manifest's serial pat
 
 Check the manifest offline with `docker run --rm --network none --read-only --user "$MATTER_UID:$MATTER_GID" -v "$MATTER_STATE:/state:ro" "$MATTER_IMAGE" --check-config /state`. This validates settings without accessing the radio or writing fabric state. Validate the deployment with `docker compose -f compose.yaml config --quiet`. Use `up -d` only when the instance has exclusive ownership of its commissioned radio. The runtime uses host networking for IPv6 and mDNS. Back up the private instance directory with the process stopped and preserve its permissions. Concurrent copies of a commissioned instance would advertise the same identity.
 
-Provide household names using the manifest’s `endpoint_labels` map. Both fabrics can read the names and a controller with Manage access can rename an endpoint. The stable endpoint identity survives a rename. Use the [offline inventory commands](docs/INVENTORY.md) to preview, add or retire reviewed functions.
+Provide household names using the manifest’s `endpoint_labels` map. Both fabrics can read the names and a controller with Manage access can rename an endpoint. The stable endpoint identity survives a rename. Use the [inventory commands](docs/INVENTORY.md) to preview, add, rename, change or retire reviewed functions, live while the bridge runs or offline.
 
 ## Qualifying a migration
 

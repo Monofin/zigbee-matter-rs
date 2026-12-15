@@ -223,6 +223,7 @@ pub fn restore_newest(
 }
 
 /// Where the [`Writer`] keeps its two copies.
+#[derive(Clone)]
 pub struct Places {
     /// The synced copy in the state directory, written rarely.
     pub durable: PathBuf,

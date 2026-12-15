@@ -434,6 +434,11 @@ impl Directory {
         }
     }
 
+    /// Replace the configured inventory after a live inventory change.
+    pub fn set_peers(&self, peers: impl IntoIterator<Item = u64>) {
+        *self.peers.lock().unwrap() = peers.into_iter().collect();
+    }
+
     /// The live mesh view: last-hop LQI per device and paths from route records.
     pub fn mesh(&self) -> std::cell::Ref<'_, crate::mesh::Mesh> {
         self.mesh.borrow()

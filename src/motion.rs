@@ -240,6 +240,28 @@ impl Motion {
         Ok(())
     }
 
+    /// A live inventory change rebuilt these routes. Sources of endpoints that
+    /// `keep` keep their state from `old`, so a hold timer still runs out.
+    pub fn carry(&mut self, old: Motion, keep: impl Fn(u16) -> bool) {
+        for (device, peer) in old.peers.into_inner() {
+            if keep(peer.endpoint)
+                && let Some(new) = self.peers.get_mut().get_mut(&device)
+                && new.endpoint == peer.endpoint
+            {
+                *new = peer;
+            }
+        }
+        for (device, lux) in old.lux.into_inner() {
+            if keep(lux.endpoint)
+                && let Some(new) = self.lux.get_mut().get_mut(&device)
+                && new.endpoint == lux.endpoint
+            {
+                *new = lux;
+            }
+        }
+        self.changed.notify_one();
+    }
+
     pub fn lux(&self, report: &ember_coordinator::device_reports::Report) -> Option<(u16, i32)> {
         if report.profile != 0x0104 || !matches!(report.destination, 1 | 0xff) {
             return None;

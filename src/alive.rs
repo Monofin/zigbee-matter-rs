@@ -69,11 +69,26 @@ pub struct Alive {
 }
 
 impl Alive {
+    #[cfg(test)]
     pub fn new(endpoints: BTreeMap<u64, u8>) -> Self {
         Self {
             endpoints,
             ..Self::default()
         }
+    }
+    /// A live inventory change: peers that stay keep what was learned about
+    /// them; peers that left are forgotten.
+    pub fn set_endpoints(&mut self, endpoints: BTreeMap<u64, u8>) {
+        let kept = |ieee: &u64| endpoints.contains_key(ieee);
+        self.receiver.retain(|ieee, _| kept(ieee));
+        self.heard.retain(|ieee, _| kept(ieee));
+        self.describing.retain(|ieee, _| kept(ieee));
+        self.unanswered.retain(kept);
+        self.awaiting_frame.retain(kept);
+        self.pinging.retain(|ieee, _| kept(ieee));
+        self.down.retain(kept);
+        self.acknowledged.retain(kept);
+        self.endpoints = endpoints;
     }
     pub fn peers(&self) -> impl Iterator<Item = u64> + '_ {
         self.endpoints.keys().copied()

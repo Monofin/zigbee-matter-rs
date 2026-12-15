@@ -255,7 +255,7 @@ pub enum Work {
     Mesh,
 }
 
-type Key = (u16, Function);
+pub type Key = (u16, Function);
 
 /// Queue at most one read per affected cluster. A definitive refusal and a command
 /// that never reached its send path require no reconciliation.

@@ -1,7 +1,8 @@
 //! Live requests to the running bridge over a private Unix socket in the state
 //! directory. The running bridge owns the radio: `zigbee-matter --pair
 //! STATE_DIR` asks it to open joining and interview the next device, and
-//! `zigbee-matter --mesh STATE_DIR` asks it for the live mesh table.
+//! `zigbee-matter --mesh STATE_DIR` asks it for the live mesh table, and the
+//! inventory commands ask it to list, preview or apply an inventory plan.
 use anyhow::{Context, Result, ensure};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -17,17 +18,32 @@ pub const SOCKET: &str = "pairing.sock";
 const REQUEST: &str = "pair";
 const MESH: &str = "mesh";
 const CRAWL: &str = "crawl";
+const INVENTORY: &str = "inventory";
+const INVENTORY_PREVIEW: &str = "inventory-preview";
+const INVENTORY_APPLY: &str = "inventory-apply";
+/// The largest inventory plan the socket takes.
+const MAX_PLAN: u64 = 1 << 20;
 /// The final line of a successful session starts with this.
 const SUCCESS: &str = "PAIRED ";
 
-/// One operator asking for a pairing session or the mesh table; lines go back to them.
-pub struct Request(mpsc::UnboundedSender<String>, pub Kind);
+/// One operator asking for a pairing session, the mesh table or an inventory
+/// change; lines go back to them. The bytes are an inventory plan, if any.
+pub struct Request(mpsc::UnboundedSender<String>, pub Kind, pub Vec<u8>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Pair,
     Mesh,
     Crawl,
+    /// List the inventory, or preview or apply a plan.
+    Inventory(Inventory),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Inventory {
+    List,
+    Preview,
+    Apply,
 }
 
 impl Request {
@@ -69,20 +85,39 @@ pub fn listen(dir: &Path) -> Result<mpsc::Receiver<Request>> {
             };
             let tx = tx.clone();
             tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
                 let (read, mut write) = stream.into_split();
                 let mut line = String::new();
-                let mut read = tokio::io::BufReader::new(tokio::io::AsyncReadExt::take(read, 64));
-                let kind = match read.read_line(&mut line).await.map(|_| line.trim()) {
+                let mut read = tokio::io::BufReader::new(read);
+                let kind = match (&mut read).take(64).read_line(&mut line).await.map(|_| line.trim()) {
                     Ok(REQUEST) => Kind::Pair,
                     Ok(MESH) => Kind::Mesh,
                     Ok(CRAWL) => Kind::Crawl,
+                    Ok(INVENTORY) => Kind::Inventory(Inventory::List),
+                    Ok(INVENTORY_PREVIEW) => Kind::Inventory(Inventory::Preview),
+                    Ok(INVENTORY_APPLY) => Kind::Inventory(Inventory::Apply),
                     _ => {
                         let _ = write.write_all(b"FAILED unknown request\n").await;
                         return;
                     }
                 };
+                // A plan follows its request line, up to the end of the stream.
+                let mut plan = Vec::new();
+                if matches!(kind, Kind::Inventory(Inventory::Preview | Inventory::Apply)) {
+                    match (&mut read).take(MAX_PLAN + 1).read_to_end(&mut plan).await {
+                        Ok(n) if n as u64 <= MAX_PLAN => {}
+                        Ok(_) => {
+                            let _ = write.write_all(b"FAILED the plan is too large\n").await;
+                            return;
+                        }
+                        Err(e) => {
+                            let _ = write.write_all(format!("FAILED reading the plan: {e}\n").as_bytes()).await;
+                            return;
+                        }
+                    }
+                }
                 let (reply, mut lines) = mpsc::unbounded_channel();
-                if tx.send(Request(reply, kind)).await.is_err() {
+                if tx.send(Request(reply, kind, plan)).await.is_err() {
                     let _ = write.write_all(b"FAILED the bridge is not accepting pairing requests\n").await;
                     return;
                 }
@@ -129,4 +164,64 @@ pub fn mesh_cli(dir: &Path, crawl: bool) -> Result<()> {
     }
     ensure!(any, "the bridge closed the connection without a mesh table");
     Ok(())
+}
+
+/// The inventory commands: ask the running bridge, which owns the state
+/// directory. Returns false when no bridge is listening, so the caller can
+/// work offline instead.
+pub fn inventory_cli(dir: &Path, kind: Inventory, plan: &[u8]) -> Result<bool> {
+    let path = dir.join(SOCKET);
+    let mut stream = match std::os::unix::net::UnixStream::connect(&path) {
+        Ok(stream) => stream,
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => {
+            return Ok(false);
+        }
+        Err(e) => return Err(e).with_context(|| format!("connecting to {}", path.display())),
+    };
+    let word = match kind {
+        Inventory::List => INVENTORY,
+        Inventory::Preview => INVENTORY_PREVIEW,
+        Inventory::Apply => INVENTORY_APPLY,
+    };
+    stream.write_all(format!("{word}\n").as_bytes())?;
+    stream.write_all(plan)?;
+    stream.shutdown(std::net::Shutdown::Write)?;
+    let mut last = String::new();
+    for line in BufReader::new(stream).lines() {
+        let line = line?;
+        println!("{line}");
+        last = line;
+    }
+    ensure!(!last.is_empty(), "the bridge closed the connection without an answer");
+    ensure!(!last.starts_with("FAILED"), "the bridge refused the inventory request");
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_inventory_plan_reaches_the_bridge_and_its_answer_comes_back() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        assert!(!inventory_cli(dir.path(), Inventory::List, &[])?, "no bridge is listening");
+        let mut requests = listen(dir.path())?;
+        let path = dir.path().to_owned();
+        let operator = tokio::task::spawn_blocking(move || {
+            inventory_cli(&path, Inventory::Apply, br#"{"version":1}"#)
+        });
+        let request = requests.recv().await.expect("a request");
+        assert_eq!(request.1, Kind::Inventory(Inventory::Apply));
+        assert_eq!(request.2, br#"{"version":1}"#);
+        request.say("APPLIED live");
+        drop(request);
+        assert!(operator.await??);
+        let path = dir.path().to_owned();
+        let refused = tokio::task::spawn_blocking(move || inventory_cli(&path, Inventory::Preview, b"{}"));
+        let request = requests.recv().await.expect("a request");
+        request.say("FAILED no");
+        drop(request);
+        assert!(refused.await?.is_err());
+        Ok(())
+    }
 }

@@ -1,4 +1,5 @@
-//! Offline, validated inventory changes under the coordinator's actual lock.
+//! Validated inventory changes under the coordinator's actual lock: offline,
+//! or inside the running bridge, which then serves the change live.
 //!
 //! Reserve endpoint identities durably before atomically replacing the manifest.
 //! If replacement fails, unused reservations remain safe tombstones; the old
@@ -19,12 +20,52 @@ use std::{
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Plan {
+pub struct Plan {
     version: u8,
     #[serde(default)]
     remove: Vec<u16>,
     #[serde(default)]
     add: Vec<Addition>,
+    #[serde(default)]
+    rename: Vec<Rename>,
+    #[serde(default)]
+    change: Vec<Change>,
+}
+
+impl Plan {
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        Ok(serde_json::from_slice(bytes)?)
+    }
+    /// Endpoints whose sources this plan replaces or retires: what is known
+    /// about them is stale.
+    pub fn replaced(&self) -> BTreeSet<u16> {
+        self.remove
+            .iter()
+            .copied()
+            .chain(self.change.iter().map(|c| c.endpoint))
+            .collect()
+    }
+    /// Endpoints whose sources this plan replaces, by ID.
+    pub fn changed(&self) -> BTreeSet<u16> {
+        self.change.iter().map(|c| c.endpoint).collect()
+    }
+}
+
+/// A new name for an active endpoint.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rename {
+    endpoint: u16,
+    name: String,
+}
+
+/// New source definitions for an active endpoint, which keeps its ID. The
+/// identity ledger still binds the ID to its physical device.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Change {
+    endpoint: u16,
+    sources: Vec<Value>,
 }
 
 #[derive(Deserialize)]
@@ -42,11 +83,13 @@ struct Endpoint {
 }
 
 #[derive(Serialize)]
-struct Summary {
+pub struct Summary {
     status: &'static str,
     endpoints: Vec<Endpoint>,
     removed: Vec<u16>,
-    added: Vec<u16>,
+    pub added: Vec<u16>,
+    renamed: Vec<u16>,
+    changed: Vec<u16>,
     reserved_endpoints: BTreeSet<u16>,
     next_free_endpoint: Option<u16>,
 }
@@ -125,10 +168,49 @@ fn next_free(reserved: &BTreeSet<u16>) -> Option<u16> {
     (2..=0xfffe).find(|id| !reserved.contains(id))
 }
 
+fn valid_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.trim().is_empty() && name.len() <= 32,
+        "endpoint name requires 1-32 UTF-8 bytes"
+    );
+    Ok(())
+}
+
+/// Give source definitions their endpoint ID, after checking what the
+/// operator may supply.
+fn assign(sources: &[Value], id: u16) -> Result<Vec<Value>> {
+    ensure!(
+        !sources.is_empty(),
+        "an endpoint requires source definitions"
+    );
+    sources
+        .iter()
+        .map(|source| {
+            let mut source = source
+                .as_object()
+                .context("source definition must be an object")?
+                .clone();
+            ensure!(
+                !source.contains_key("matter_endpoint"),
+                "endpoint IDs come from the plan and the identity ledger, not from source definitions"
+            );
+            ensure!(
+                source.get("interview").and_then(Value::as_str).is_some(),
+                "new source definitions require completed interview evidence"
+            );
+            source.insert("matter_endpoint".into(), json!(id));
+            Ok(Value::Object(source))
+        })
+        .collect()
+}
+
 fn propose(manifest: &mut Value, reserved: &BTreeSet<u16>, plan: &Plan) -> Result<Vec<u16>> {
     ensure!(plan.version == 1, "unsupported inventory plan version");
     ensure!(
-        !plan.add.is_empty() || !plan.remove.is_empty(),
+        !plan.add.is_empty()
+            || !plan.remove.is_empty()
+            || !plan.rename.is_empty()
+            || !plan.change.is_empty(),
         "inventory plan is empty"
     );
     let active = endpoints(manifest)?;
@@ -141,49 +223,60 @@ fn propose(manifest: &mut Value, reserved: &BTreeSet<u16>, plan: &Plan) -> Resul
         remove.iter().all(|id| active.contains_key(id)),
         "removal requires an active endpoint"
     );
+    let renamed: BTreeMap<u16, &str> = plan
+        .rename
+        .iter()
+        .map(|r| (r.endpoint, r.name.as_str()))
+        .collect();
+    ensure!(renamed.len() == plan.rename.len(), "duplicate endpoint rename");
+    let changed: BTreeMap<u16, &[Value]> = plan
+        .change
+        .iter()
+        .map(|c| (c.endpoint, c.sources.as_slice()))
+        .collect();
+    ensure!(changed.len() == plan.change.len(), "duplicate endpoint change");
+    ensure!(
+        renamed
+            .keys()
+            .chain(changed.keys())
+            .all(|id| active.contains_key(id) && !remove.contains(id)),
+        "rename and change require an active endpoint that stays"
+    );
     let mut occupied = reserved.clone();
     occupied.extend(active.keys());
     let mut names: BTreeSet<_> = active
         .values()
         .filter(|endpoint| !remove.contains(&endpoint.matter_endpoint))
+        .filter(|endpoint| !renamed.contains_key(&endpoint.matter_endpoint))
         .filter_map(|endpoint| endpoint.name.clone())
         .collect();
+    let labels = manifest["endpoint_labels"].as_object_mut().unwrap();
+    for (&id, &name) in &renamed {
+        valid_name(name)?;
+        ensure!(names.insert(name.to_owned()), "endpoint name is already active");
+        labels.insert(id.to_string(), json!(name));
+    }
+    for (&id, sources) in &changed {
+        let sources = assign(sources, id)?;
+        let list = manifest["sources"].as_array_mut().unwrap();
+        list.retain(|source| source["matter_endpoint"].as_u64() != Some(u64::from(id)));
+        list.extend(sources);
+    }
     let mut added = Vec::new();
     for addition in &plan.add {
-        ensure!(
-            !addition.name.trim().is_empty() && addition.name.len() <= 32,
-            "endpoint name requires 1-32 UTF-8 bytes"
-        );
+        valid_name(&addition.name)?;
         ensure!(
             names.insert(addition.name.clone()),
             "endpoint name is already active"
         );
-        ensure!(
-            !addition.sources.is_empty(),
-            "an added endpoint requires source definitions"
-        );
         let id = next_free(&occupied).context("Matter endpoint namespace exhausted")?;
         occupied.insert(id);
         added.push(id);
-        for source in &addition.sources {
-            let mut source = source
-                .as_object()
-                .context("source definition must be an object")?
-                .clone();
-            ensure!(
-                !source.contains_key("matter_endpoint"),
-                "new endpoint IDs are allocated from the identity ledger"
-            );
-            ensure!(
-                source.get("interview").and_then(Value::as_str).is_some(),
-                "new source definitions require completed interview evidence"
-            );
-            source.insert("matter_endpoint".into(), json!(id));
-            manifest["sources"]
-                .as_array_mut()
-                .unwrap()
-                .push(Value::Object(source));
-        }
+        let sources = assign(&addition.sources, id)?;
+        manifest["sources"]
+            .as_array_mut()
+            .unwrap()
+            .extend(sources);
         manifest["endpoint_labels"]
             .as_object_mut()
             .unwrap()
@@ -247,7 +340,7 @@ fn reviewed(dir: &Path, source: &Source) -> Result<()> {
     Ok(())
 }
 
-fn run(
+pub fn run(
     dir: &Path,
     plan: Option<&Plan>,
     commit: bool,
@@ -274,10 +367,10 @@ fn run(
             !sources.is_empty(),
             "at least one bridged endpoint is required"
         );
-        for source in sources
-            .iter()
-            .filter(|source| added.contains(&source.matter_endpoint))
-        {
+        let changed = plan.changed();
+        for source in sources.iter().filter(|source| {
+            added.contains(&source.matter_endpoint) || changed.contains(&source.matter_endpoint)
+        }) {
             reviewed(dir, source)?;
         }
         if commit {
@@ -311,6 +404,8 @@ fn run(
             endpoints: endpoints(&manifest)?.into_values().collect(),
             removed: plan.remove.clone(),
             added,
+            renamed: plan.rename.iter().map(|r| r.endpoint).collect(),
+            changed: plan.change.iter().map(|c| c.endpoint).collect(),
             next_free_endpoint: next_free(&proposed),
             reserved_endpoints: reserved,
         });
@@ -320,9 +415,27 @@ fn run(
         endpoints: endpoints(&manifest)?.into_values().collect(),
         removed: Vec::new(),
         added,
+        renamed: Vec::new(),
+        changed: Vec::new(),
         next_free_endpoint: next_free(&reserved),
         reserved_endpoints: reserved,
     })
+}
+
+/// The manifest as it is now, to put back if a live change is refused.
+pub fn manifest(dir: &Path) -> Result<Vec<u8>> {
+    regular(&dir.join("bench.json"), true)
+}
+
+/// Put back the manifest a refused live change replaced. Reservations made
+/// for it stay: an unused reserved ID is a safe tombstone.
+pub fn restore(dir: &Path, original: &[u8]) -> Result<()> {
+    let mut pending = tempfile::NamedTempFile::new_in(dir)?;
+    pending.write_all(original)?;
+    pending.as_file().sync_all()?;
+    pending.persist(dir.join("bench.json"))?;
+    File::open(dir)?.sync_all()?;
+    Ok(())
 }
 
 /// Return false for another CLI mode. Output deliberately excludes instance
@@ -352,11 +465,20 @@ pub fn cli(
         dir.is_dir() && dir.metadata()?.permissions().mode() & 0o077 == 0,
         "state directory must be private"
     );
-    let plan: Option<Plan> = plan
-        .map(|path| -> Result<Plan> {
-            Ok(serde_json::from_slice(&regular(Path::new(path), false)?)?)
-        })
+    let bytes = plan
+        .map(|path| regular(Path::new(path), false))
         .transpose()?;
+    // A running bridge owns the directory: it answers, and serves an applied
+    // change straight away.
+    let kind = match (&bytes, commit) {
+        (None, _) => crate::pairing::Inventory::List,
+        (Some(_), false) => crate::pairing::Inventory::Preview,
+        (Some(_), true) => crate::pairing::Inventory::Apply,
+    };
+    if crate::pairing::inventory_cli(&dir, kind, bytes.as_deref().unwrap_or_default())? {
+        return Ok(true);
+    }
+    let plan: Option<Plan> = bytes.as_deref().map(Plan::parse).transpose()?;
     let summary = if commit {
         let _store = Store::open(&dir)?;
         run(&dir, plan.as_ref(), true, &validate)?
@@ -416,6 +538,8 @@ mod tests {
         Plan {
             version: 1,
             remove,
+            rename: Vec::new(),
+            change: Vec::new(),
             add: vec![Addition {
                 name: "New climate sensor".into(),
                 sources: vec![
@@ -521,10 +645,54 @@ mod tests {
             version: 1,
             remove: vec![2],
             add: vec![],
+            rename: vec![],
+            change: vec![],
         };
         let before = files(dir.path())?;
         assert!(run(dir.path(), Some(&empty), true, &crate::validate_manifest).is_err());
         assert_eq!(files(dir.path())?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn rename_and_change_keep_the_endpoint_id_and_its_device() -> Result<()> {
+        let dir = setup()?;
+        interview(dir.path(), "existing.jsonl", "1122334455660001", &[0x402, 0x405])?;
+        let _lock = Store::open(dir.path())?;
+        let edit = |plan: Value| -> Result<Summary> {
+            run(
+                dir.path(),
+                Some(&Plan::parse(&serde_json::to_vec(&plan)?)?),
+                true,
+                &crate::validate_manifest,
+            )
+        };
+        let renamed = edit(json!({"version":1,"rename":[{"endpoint":2,"name":"Hall temperature"}]}))?;
+        assert_eq!(renamed.renamed, vec![2]);
+        let manifest: Value = serde_json::from_slice(&regular(&dir.path().join("bench.json"), true)?)?;
+        assert_eq!(manifest["endpoint_labels"]["2"], "Hall temperature");
+        // Another device cannot take over endpoint 2: the ledger binds it.
+        let before = files(dir.path())?;
+        assert!(
+            edit(json!({"version":1,"change":[{"endpoint":2,"sources":[
+                {"ieee":"1122334455660002","endpoint":1,"kind":"humidity","interview":"sensor.jsonl"}]}]}))
+            .is_err()
+        );
+        assert_eq!(files(dir.path())?, before);
+        // An unknown endpoint, or one the same plan removes, cannot be renamed.
+        assert!(edit(json!({"version":1,"rename":[{"endpoint":9,"name":"Nowhere"}]})).is_err());
+        assert!(
+            edit(json!({"version":1,"remove":[2],"rename":[{"endpoint":2,"name":"Gone"}]})).is_err()
+        );
+        let changed = edit(json!({"version":1,"change":[{"endpoint":2,"sources":[
+            {"ieee":"1122334455660001","endpoint":1,"kind":"humidity","interview":"existing.jsonl"}]}]}))?;
+        assert_eq!(changed.changed, vec![2]);
+        let manifest: Value = serde_json::from_slice(&regular(&dir.path().join("bench.json"), true)?)?;
+        assert_eq!(
+            manifest["sources"],
+            json!([{"ieee":"1122334455660001","endpoint":1,"kind":"humidity","interview":"existing.jsonl","matter_endpoint":2}])
+        );
+        assert_eq!(manifest["endpoint_labels"]["2"], "Hall temperature");
         Ok(())
     }
 
