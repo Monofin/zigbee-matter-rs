@@ -259,6 +259,76 @@ fn read_manifest(dir: &std::path::Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// A live inventory change the receive loop committed and the Matter server
+/// took: what the next pass of the serving loop serves.
+struct Next {
+    validated: Validated,
+    /// Endpoints whose sources were replaced or retired.
+    replaced: std::collections::BTreeSet<u16>,
+    /// Endpoints with new sources, whose startup reads run.
+    fresh: std::collections::BTreeSet<u16>,
+    /// Startup reads not made yet, for endpoints that stay.
+    startup: Vec<refresh::Key>,
+}
+
+/// What a pass after a live inventory change reads at its start.
+struct Reloaded {
+    fresh: std::collections::BTreeSet<u16>,
+    startup: Vec<refresh::Key>,
+}
+
+/// Apply an inventory plan while serving: commit the manifest, have the
+/// Matter server take the new composition, then report to the operator. If
+/// anything refuses it, the old manifest goes back and nothing changes.
+async fn apply_live(
+    dir: &std::path::Path,
+    asker: &pairing::Request,
+    updates: &tokio::sync::mpsc::Sender<(matter_frontend::Update, matter_frontend::Reply)>,
+) -> Result<(Validated, inventory::Plan)> {
+    let plan = inventory::Plan::parse(&asker.2)?;
+    let original = inventory::manifest(dir)?;
+    let summary = inventory::run(dir, Some(&plan), true, &validate_manifest)?;
+    let refused = |e: anyhow::Error| match inventory::restore(dir, &original) {
+        Ok(()) => e.context("bench.json is unchanged"),
+        Err(restore) => e.context(format!(
+            "bench.json could not be put back ({restore:#}): restore it from a backup before restarting"
+        )),
+    };
+    let next = read_manifest(dir)
+        .and_then(|bytes| validate(dir, &bytes, false))
+        .map_err(refused)?;
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    let update = matter_frontend::Update {
+        kinds: next.routes.kinds.clone(),
+        features: next.routes.features.clone(),
+        // A new device type gets a new endpoint ID: see docs/INVENTORY.md.
+        same_id_reshape: false,
+    };
+    updates
+        .send((update, reply))
+        .await
+        .map_err(|_| anyhow::anyhow!("the Matter server has stopped"))
+        .map_err(refused)?;
+    let applied = answer
+        .await
+        .map_err(|_| anyhow::anyhow!("the Matter server has stopped"))
+        .and_then(|result| result)
+        .map_err(refused)?;
+    for line in serde_json::to_string_pretty(&summary)?.lines() {
+        asker.say(line);
+    }
+    let mut done = format!(
+        "APPLIED live: added {:?}, retired {:?}, renamed or updated {:?}, new device type {:?}",
+        applied.added, applied.retired, applied.updated, applied.reshaped
+    );
+    if let Some(version) = applied.configuration_version {
+        done.push_str(&format!("; bridge ConfigurationVersion is now {version}"));
+    }
+    eprintln!("Inventory: {done}");
+    asker.say(done);
+    Ok((next, plan))
+}
+
 /// A router table question (ZDO Mgmt_Lqi_req or Mgmt_Rtg_req) sent and not yet answered.
 struct MeshAsk {
     router: u64,
@@ -519,13 +589,9 @@ async fn main() -> Result<()> {
         let (tx, rx) = watch::channel(Default::default());
         let (gesture_tx, gesture_rx) = tokio::sync::mpsc::channel(128);
         let (request_tx, mut requests) = tokio::sync::mpsc::channel(32);
-        let pending_meters = std::cell::RefCell::new(std::collections::BTreeSet::new());
+        // Live inventory changes, applied by the Matter server while it serves.
+        let (update_tx, update_rx) = tokio::sync::mpsc::channel(1);
         let latest = std::cell::RefCell::new(observed::Latest::default());
-        let mut peer_endpoints = std::collections::BTreeMap::<u64, std::collections::BTreeSet<u16>>::new();
-        for source in &sources {
-            peer_endpoints.entry(u64::from_str_radix(&source.ieee, 16)?).or_default().insert(source.matter_endpoint);
-        }
-        let endpoint_peers: std::collections::BTreeMap<_,_> = peer_endpoints.iter().flat_map(|(&ieee, eps)| eps.iter().map(move |&ep| (ep,ieee))).collect();
         let cache_places = cache::Places {
             durable: dir.join(cache::FILE),
             volatile: config.volatile_dir.as_ref().map(|d| d.join(format!("state-cache-{}.json", config.instance_id))),
@@ -537,17 +603,86 @@ async fn main() -> Result<()> {
                 Err(e) => eprintln!("Cannot check volatile_dir: {e:#}"),
             }
         }
-        let clock = cache::Clock::current()?;
-        let mut cached = (0, None);
-        let candidates: Vec<_> = std::iter::once(cache_places.durable.clone()).chain(cache_places.volatile.clone()).collect();
-        tx.send_modify(|s| cached = cache::restore_newest(&candidates, s, &endpoint_peers, clock));
+        let flush_every = Duration::from_secs(u64::from(config.state_flush_minutes) * 60);
+        let mut directory = device_reports::Directory::for_peers(std::iter::empty());
+        let announcements = directory.announcements();
+        let mut delivery_progress = directory.progress();
+        let alive = std::cell::RefCell::new(alive::Alive::default());
+        let mut lifecycle_wake = directory.subscribe_invalidations();
+        let lifecycle = std::cell::RefCell::new(directory.subscribe_invalidations());
+        let retired = std::cell::RefCell::new(std::collections::BTreeMap::<u64, Instant>::new());
+        // Peers retired since they were last heard. Their next verified frame or
+        // acknowledged ping moves them to `reacquired`, whose startup reads run
+        // again: a retirement discards values the device will not resend unasked.
+        let reacquire = std::cell::RefCell::new(std::collections::BTreeSet::<u64>::new());
+        let reacquired = std::cell::RefCell::new(std::collections::BTreeSet::<u64>::new());
+        let fabric_dir = dir.join("fabrics");
+        let initial = (routes.kinds.clone(), routes.features.clone());
+        let server = matter_frontend::serve_with_updates(
+            Instance {
+                instance_id: &config.instance_id,
+                passcode: config.passcode,
+                discriminator: config.discriminator,
+                matter_port: config.matter_port,
+                freshness: Duration::from_secs(config.freshness_seconds.into()),
+                bridge_name: config.bridge_name.as_deref().unwrap_or("Zigbee Matter Bridge"),
+            },
+            &fabric_dir,
+            &initial.0,
+            &initial.1,
+            rx,
+            gesture_rx,
+            request_tx,
+            Some(update_rx),
+        );
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::pin!(server);
+        let mut served = false;
+        let mut polled = false;
+        // Radio work that outlives one pass of the loop below: a live
+        // inventory change starts a new pass, and only its changed endpoints
+        // lose what was scheduled for them.
+        let mut sequence = 0u8;
+        let mut transitions = std::collections::BTreeMap::new();
+        let mut pending_reads = std::collections::BTreeSet::new();
+        let mut meter_due = std::collections::BTreeMap::new();
+        let mut pair_listening = true;
+        let mut current = (sources, routes);
+        // After a live inventory change: its endpoints, and startup reads the
+        // previous pass had not made yet.
+        let mut reloaded: Option<Reloaded> = None;
+        let result = loop {
+        let pass: Result<Option<Next>> = async {
+        let (sources, routes) = (&current.0, &current.1);
+        let pending_meters = std::cell::RefCell::new(std::collections::BTreeSet::new());
+        let mut peer_endpoints = std::collections::BTreeMap::<u64, std::collections::BTreeSet<u16>>::new();
+        for source in sources {
+            peer_endpoints.entry(u64::from_str_radix(&source.ieee, 16)?).or_default().insert(source.matter_endpoint);
+        }
+        let endpoint_peers: std::collections::BTreeMap<_,_> = peer_endpoints.iter().flat_map(|(&ieee, eps)| eps.iter().map(move |&ep| (ep,ieee))).collect();
+        if reloaded.is_none() {
+            let clock = cache::Clock::current()?;
+            let mut cached = (0, None);
+            let candidates: Vec<_> = std::iter::once(cache_places.durable.clone()).chain(cache_places.volatile.clone()).collect();
+            tx.send_modify(|s| cached = cache::restore_newest(&candidates, s, &endpoint_peers, clock));
+            if let (n @ 1.., Some(from)) = &cached.clone() {
+                eprintln!("Restored {n} last-known values from {}", from.display());
+            }
+        }
         // Zigbee devices report on change, and a configured report is a request,
         // not a promise: silence is not an outage. Every bridged endpoint stays
         // reachable until a membership event (leave or retirement).
-        tx.send_modify(|s| s.set_quiet(routes.kinds.keys().copied()));
-        if let (n @ 1.., Some(from)) = &cached.clone() {
-            eprintln!("Restored {n} last-known values from {}", from.display());
-        }
+        // That holds from the start: an endpoint nothing was restored for has
+        // not been heard to leave either.
+        tx.send_modify(|s| {
+            s.set_quiet(routes.kinds.keys().copied());
+            let now = Instant::now();
+            for &ep in routes.kinds.keys() {
+                if !s.reachable(ep, now, Duration::ZERO) {
+                    s.mark_active(ep, now);
+                }
+            }
+        });
         // A Tuya cover sends no arrival when commanded to where it already is,
         // so its in-memory origin must resume from the restored stationary tuple.
         for (&endpoint, projections) in &routes.tuya.0 {
@@ -557,9 +692,8 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        let state_writer = cache::Writer::spawn(cache_places, endpoint_peers.clone())?;
-        let flush_every = Duration::from_secs(u64::from(config.state_flush_minutes) * 60);
-        let mut directory = device_reports::Directory::for_peers(peer_endpoints.keys().copied());
+        let state_writer = cache::Writer::spawn(cache_places.clone(), endpoint_peers.clone())?;
+        directory.set_peers(peer_endpoints.keys().copied());
         // A device's Home name is the label of its first bridged endpoint.
         directory.set_mesh_names(
             peer_endpoints
@@ -567,14 +701,12 @@ async fn main() -> Result<()> {
                 .filter_map(|(&ieee, eps)| eps.iter().find_map(|ep| routes.features.labels.get(ep)).map(|l| (ieee, l.clone())))
                 .collect(),
         );
-        let announcements = directory.announcements();
-        let mut delivery_progress = directory.progress();
         // One Zigbee endpoint per peer to ask "are you there?".
         let mut ping_endpoints = std::collections::BTreeMap::new();
-        for source in &sources {
+        for source in sources {
             ping_endpoints.entry(u64::from_str_radix(&source.ieee, 16)?).or_insert(source.endpoint);
         }
-        let alive = std::cell::RefCell::new(alive::Alive::new(ping_endpoints));
+        alive.borrow_mut().set_endpoints(ping_endpoints);
         let emulation = std::cell::RefCell::new(emulation::Emulation::load(
             &dir,
             routes.emulated.iter().map(|(&ep, &parts)| {
@@ -686,15 +818,7 @@ async fn main() -> Result<()> {
             }
             at
         };
-        let mut lifecycle_wake = directory.subscribe_invalidations();
-        let lifecycle = std::cell::RefCell::new(directory.subscribe_invalidations());
-        let retired = std::cell::RefCell::new(std::collections::BTreeMap::<u64, Instant>::new());
         let retired_refresh = std::cell::RefCell::new(std::collections::BTreeSet::<u16>::new());
-        // Peers retired since they were last heard. Their next verified frame or
-        // acknowledged ping moves them to `reacquired`, whose startup reads run
-        // again: a retirement discards values the device will not resend unasked.
-        let reacquire = std::cell::RefCell::new(std::collections::BTreeSet::<u64>::new());
-        let reacquired = std::cell::RefCell::new(std::collections::BTreeSet::<u64>::new());
         let retire = || {
             let changes = {
                 let mut receiver = lifecycle.borrow_mut();
@@ -807,17 +931,24 @@ async fn main() -> Result<()> {
             handle_report(report)
         };
         let receive = async {
-            let mut sequence = 0u8;
-            let mut startup = refresh::startup(&routes).into_iter().peekable();
-            let mut transitions = std::collections::BTreeMap::new();
-            let mut pending_reads = std::collections::BTreeSet::new();
-            let mut meter_due = std::collections::BTreeMap::new();
+            // After a live inventory change only endpoints with new sources are read.
+            let mut startup = match &reloaded {
+                None => refresh::startup(routes),
+                Some(r) => r
+                    .startup
+                    .iter()
+                    .copied()
+                    .chain(refresh::startup(routes).into_iter().filter(|k| r.fresh.contains(&k.0)))
+                    .collect(),
+            }
+            .into_iter()
+            .peekable();
             {
                 // Spread the first questions out instead of asking every peer at once.
                 let now = Instant::now();
                 for (i, ieee) in alive.borrow().peers().enumerate() {
                     if let Some(&ep) = peer_endpoints.get(&ieee).and_then(|eps| eps.first()) {
-                        transitions.insert((ep, refresh::Function::Alive), now + Duration::from_millis(250 * (i as u64 + 1)));
+                        transitions.entry((ep, refresh::Function::Alive)).or_insert(now + Duration::from_millis(250 * (i as u64 + 1)));
                     }
                 }
             }
@@ -837,7 +968,9 @@ async fn main() -> Result<()> {
             let mut crawl_told_waiting = false;
             let mut mesh_follow: std::collections::VecDeque<(u64, u16, u8)> = std::collections::VecDeque::new();
             let mut crawl: Option<(pairing::Request, std::collections::BTreeSet<u64>)> = None;
-            let mut pair_listening = true;
+            // An inventory request; one applying a plan waits for the radio to be idle.
+            let mut inventory_asked: Option<pairing::Request> = None;
+            let mut inventory_told = false;
             loop {
                 pipeline::sweep(&radio, &directory);
                 retire();
@@ -898,7 +1031,7 @@ async fn main() -> Result<()> {
                                 let mine: Vec<_> = sources.iter().filter(|s| u64::from_str_radix(&s.ieee, 16).is_ok_and(|i| i == paired.ieee)).collect();
                                 let mut summary = format!("{:016x} at {:#06x}; interview record {file}", paired.ieee, paired.short);
                                 if mine.is_empty() {
-                                    summary.push_str(". It is not in bench.json yet: add it with --inventory-preview/--inventory-apply, then restart the bridge to bridge it");
+                                    summary.push_str(". It is not in bench.json yet: add it with --inventory-preview, then --inventory-apply bridges it without a restart");
                                 } else {
                                     let endpoints: std::collections::BTreeSet<_> = mine.iter().map(|s| s.matter_endpoint).collect();
                                     let older: std::collections::BTreeSet<_> = mine.iter().filter_map(|s| s.interview.as_deref()).filter(|old| *old != file).collect();
@@ -914,6 +1047,48 @@ async fn main() -> Result<()> {
                     }
                     if finished {
                         pairing = None;
+                    }
+                }
+                if let Some(asker) = inventory_asked.take() {
+                    let pairing::Kind::Inventory(kind) = asker.1 else { unreachable!("only inventory requests wait here") };
+                    if kind != pairing::Inventory::Apply {
+                        let answer = (|| -> Result<String> {
+                            let plan = (kind == pairing::Inventory::Preview).then(|| inventory::Plan::parse(&asker.2)).transpose()?;
+                            Ok(serde_json::to_string_pretty(&inventory::run(&dir, plan.as_ref(), false, &validate_manifest)?)?)
+                        })();
+                        match answer {
+                            Ok(text) => text.lines().for_each(|line| asker.say(line)),
+                            Err(e) => asker.say(format!("FAILED {e:#}")),
+                        }
+                    } else if busy.is_empty()
+                        && deferred.is_empty()
+                        && pairing.is_none()
+                        && pair_asked.is_none()
+                        && mesh_asked.is_none()
+                        && mesh_on_air.is_none()
+                        && mesh_waiting.is_empty()
+                        && mesh_follow.is_empty()
+                        && crawl.is_none()
+                    {
+                        inventory_told = false;
+                        match apply_live(&dir, &asker, &update_tx).await {
+                            Ok((validated, plan)) => {
+                                let replaced = plan.replaced();
+                                return Ok(Some(Next {
+                                    startup: startup.filter(|k| !replaced.contains(&k.0)).collect(),
+                                    fresh: plan.changed().into_iter().chain(validated.routes.kinds.keys().copied().filter(|ep| !routes.kinds.contains_key(ep))).collect(),
+                                    replaced,
+                                    validated,
+                                }));
+                            }
+                            Err(e) => asker.say(format!("FAILED {e:#}")),
+                        }
+                    } else {
+                        if !inventory_told {
+                            asker.say("Waiting for device commands, pairing and mesh questions in progress to finish");
+                            inventory_told = true;
+                        }
+                        inventory_asked = Some(asker);
                     }
                 }
                 let pair_deadline = pairing.as_ref().and_then(|(session, _)| session.deadline());
@@ -1105,8 +1280,9 @@ async fn main() -> Result<()> {
                                     }
                                 } => None,
                                 _ = std::future::ready(()), if mesh_ready => Some(refresh::Work::Mesh),
-                                asked = pair_requests.recv(), if pair_listening => {
+                                asked = pair_requests.recv(), if pair_listening && inventory_asked.is_none() => {
                                     match asked {
+                                        Some(asker) if matches!(asker.1, pairing::Kind::Inventory(_)) => inventory_asked = Some(asker),
                                         Some(asker) if asker.1 != pairing::Kind::Pair => mesh_asked = Some(asker),
                                         Some(asker) => pair_asked = Some(asker),
                                         None => pair_listening = false,
@@ -1701,7 +1877,7 @@ async fn main() -> Result<()> {
                             }
                         }
                     }
-                    device_reports::Activity::Wake(Some(refresh::Work::Request(None))) => return Ok(()),
+                    device_reports::Activity::Wake(Some(refresh::Work::Request(None))) => return Ok(None),
                     device_reports::Activity::Wake(Some(
                         refresh::Work::Refresh(key) | refresh::Work::Reconcile(key),
                     )) if key.1 == refresh::Function::Alive => {
@@ -1883,23 +2059,6 @@ async fn main() -> Result<()> {
                 tx.send_if_modified(|s| routes.motion.expire(s, Instant::now()));
             }
         };
-        let fabric_dir = dir.join("fabrics");
-        let server = matter_frontend::serve_with_features(
-            Instance {
-                instance_id: &config.instance_id,
-                passcode: config.passcode,
-                discriminator: config.discriminator,
-                matter_port: config.matter_port,
-                freshness: Duration::from_secs(config.freshness_seconds.into()),
-                bridge_name: config.bridge_name.as_deref().unwrap_or("Zigbee Matter Bridge"),
-            },
-            &fabric_dir,
-            &routes.kinds,
-            &routes.features,
-            rx,
-            gesture_rx,
-            request_tx,
-        );
         // Only a copy of the values is taken here; the writer thread does the I/O.
         let checkpoint = async {
             let start = tx.borrow().revision();
@@ -1918,22 +2077,61 @@ async fn main() -> Result<()> {
                 }
             }
         };
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        tokio::pin!(server);
-        let mut served = false;
-        let result = tokio::select! {
+        polled = true;
+        let pass = tokio::select! {
             ()=motion_expiry=>unreachable!(),
             ()=checkpoint=>unreachable!(),
             result=receive=>result,
-            result=&mut server=>{ served = true; result },
-            result=controller.finished()=>result,
-            _=term.recv()=>Ok(()),
-            result=tokio::signal::ctrl_c()=>Ok(result?),
+            result=&mut server=>{ served = true; result.map(|()| None) },
+            result=controller.finished()=>result.map(|()| None),
+            _=term.recv()=>Ok(None),
+            result=tokio::signal::ctrl_c()=>result.map(|()| None).map_err(Into::into),
         };
         state_writer.finish(tx.borrow().clone());
+        pass
+        }.await;
+        match pass {
+            Ok(Some(next)) => {
+                // Endpoints whose sources were replaced or retired start
+                // afresh; the rest keep their values, timers and schedules.
+                let now = Instant::now();
+                tx.send_modify(|s| latest.borrow_mut().forget(s, next.replaced.iter().copied(), now));
+                transitions.retain(|(ep, _), _| !next.replaced.contains(ep));
+                pending_reads.retain(|(ep, _)| !next.replaced.contains(ep));
+                meter_due.retain(|(ep, _, _), _| !next.replaced.contains(ep));
+                let Validated { sources, mut routes, .. } = next.validated;
+                // A new or changed endpoint starts with what is known of its
+                // device: not answering, or else reachable, as every bridged
+                // endpoint is until a membership event. A quiet device, such
+                // as a button, has nothing to prove it is there until it next
+                // sends something, and its silence is not an outage.
+                let peers: std::collections::BTreeMap<u16, u64> = sources
+                    .iter()
+                    .filter_map(|s| Some((s.matter_endpoint, u64::from_str_radix(&s.ieee, 16).ok()?)))
+                    .collect();
+                tx.send_modify(|s| {
+                    s.set_quiet(next.fresh.iter().copied());
+                    for ep in &next.fresh {
+                        let Some(&ieee) = peers.get(ep) else { continue };
+                        if alive.borrow().is_down(ieee) {
+                            s.mark_unreachable(*ep, now);
+                        } else {
+                            let heard = directory.mesh().heard(ieee).filter(|_| !next.replaced.contains(ep));
+                            s.mark_active(*ep, heard.unwrap_or(now));
+                        }
+                    }
+                });
+                routes.motion.carry(std::mem::take(&mut current.1.motion), |ep| !next.replaced.contains(&ep));
+                current = (sources, routes);
+                reloaded = Some(Reloaded { fresh: next.fresh, startup: next.startup });
+            }
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(e),
+        }
+        };
         // Close the controllers' sessions before going, so each opens a new
         // one with its next command instead of retrying one this process held.
-        if !served {
+        if !served && polled {
             matter_frontend::stop();
             if let Err(e) = server.await {
                 eprintln!("Matter server stopped with an error: {e:#}");

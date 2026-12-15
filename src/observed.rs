@@ -69,6 +69,14 @@ impl Latest {
             },
         );
     }
+    /// Drop everything known about endpoints whose sources a live inventory
+    /// change replaced or retired; nothing is carried.
+    pub fn forget(&mut self, samples: &mut Samples, endpoints: impl IntoIterator<Item = u16>, at: Instant) {
+        for ep in endpoints {
+            samples.invalidate_endpoint(ep, at);
+            self.0.retain(|&(endpoint, _, _), seen| endpoint != ep || *seen > at);
+        }
+    }
     pub fn invalidate(
         &mut self,
         samples: &mut Samples,

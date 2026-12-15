@@ -1,17 +1,28 @@
-# Offline endpoint inventory
+# Endpoint inventory
 
-Use the operator CLI to add reviewed functions to the Matter bridge or retire
-endpoints. It allocates stable endpoint IDs from the current manifest and saved
-identity ledger. Removed IDs remain reserved permanently, including when a
-device later returns. It never opens the Zigbee port, pairing, MQTT or a Matter
-listener.
+Use the operator CLI to add reviewed functions to the Matter bridge, rename
+endpoints, change what feeds them, or retire them. It allocates stable endpoint
+IDs from the current manifest and saved identity ledger. Removed IDs remain
+reserved permanently, including when a device later returns.
 
-Stop this bridge instance before using inventory commands. The tool uses the
-same store lock as the running coordinator and refuses access while another
-process owns it; it does not stop or signal that process. Export and preview
-take a shared offline lock and write no files. They require an initialized
-state directory containing `bridge.lock`. Apply takes the exclusive lock and
-can initialize a new offline store in an already configured private directory.
+## Live or offline
+
+While the bridge runs, the commands talk to it over the private socket in the
+state directory (the one `--pair` uses), and an applied plan takes effect at
+once: controllers see endpoints appear, change or go without a restart and
+without losing their sessions. The bridge waits until no device command,
+pairing session or mesh question is in progress, commits the plan exactly as
+an offline apply does, then has the Matter server take the new composition. If
+the Matter server refuses it, the bridge puts the previous `bench.json` back
+and nothing changes; endpoint IDs it reserved stay reserved. The final line is
+`APPLIED live: ...` or `FAILED ...`, and a failure exits nonzero.
+
+With no bridge running, the commands work offline under the same store lock
+the coordinator uses. Export and preview take a shared lock and write no files;
+they require an initialized state directory containing `bridge.lock`. Apply
+takes the exclusive lock and can initialize a new offline store in an already
+configured private directory. Offline, nothing opens the Zigbee port, pairing,
+MQTT or a Matter listener, and the next start serves the change.
 
 ```sh
 zigbee-matter --inventory /private/bridge-state
@@ -25,11 +36,22 @@ reserved IDs. It deliberately excludes the commissioning passcode, radio
 identity, network keys, service configuration and fabric credentials. Treat the
 output as private device information nonetheless.
 
-Prepare a versioned JSON plan. `remove` contains exact active Matter endpoint
-IDs. Each `add` entry names a new endpoint and supplies one or more compatible
-source functions. Omit `matter_endpoint` from additions: the allocator selects
-the first unused ID from 2 through 65534. An ID removed by this same plan is
-still reserved and will not be reassigned.
+Prepare a versioned JSON plan with any of four lists:
+
+- `remove` contains exact active Matter endpoint IDs.
+- Each `add` entry names a new endpoint and supplies one or more compatible
+  source functions. Omit `matter_endpoint`: the allocator selects the first
+  unused ID from 2 through 65534. An ID removed by this same plan is still
+  reserved and will not be reassigned.
+- Each `rename` entry gives an active `endpoint` a new `name`.
+- Each `change` entry gives an active `endpoint` new `sources` of the same
+  device type, for example another Zigbee endpoint of the same device or a
+  different identify setting. The endpoint keeps its ID, and the identity
+  ledger still binds that ID to its physical device. To move a function to
+  another device, or to make the endpoint another device type, remove the old
+  endpoint and add a new one in the same plan.
+
+An endpoint a plan removes cannot also be renamed or changed by it.
 
 ```json
 {
@@ -82,9 +104,69 @@ before directory sync is reported as uncertain durability; reopen and validate
 the state before restarting. Failed validation changes neither manifest nor
 identity reservations.
 
-Restart the bridge only after the completed apply and configuration check.
-Existing endpoint IDs and fabric credentials stay intact. For rollback, keep a
+After an offline apply, restart the bridge only after the completed apply and
+configuration check. Existing endpoint IDs and fabric credentials stay intact. For rollback, keep a
 full private-state backup as described in [Configuration](CONFIGURATION.md),
 including the identity ledger. Do not restore an older manifest while discarding
 newer reservations; a failed addition should remain reserved rather than become
 another accessory's identity.
+
+## What controllers see
+
+| Change | Matter | Bridge state |
+|---|---|---|
+| `add` | A new bridged endpoint in the aggregator's PartsList | Its values are read from the device at once |
+| `remove` | The endpoint leaves PartsList | Its values, its Matter scenes and its group memberships are deleted |
+| `rename` | NodeLabel of the bridged endpoint changes | Values and schedules are kept |
+| `change` | The endpoint's values restart | Its values are read again |
+
+Values, hold timers and schedules of endpoints the plan does not name are kept.
+
+A plan that adds or removes an endpoint also bumps the bridge's
+ConfigurationVersion, as a restart on the new set would. Apple Home waits for
+that: on the Garrus bench it did not show an endpoint added live without the
+bump, and with it re-read the bridge and showed the new accessory within about
+25 seconds. The Home Assistant Matter Server follows PartsList alone.
+
+Apple Home takes an accessory's manufacturer, model and serial number when it
+first sees the endpoint listed, and never updates them. So the bridge sends a
+new endpoint's attributes to every subscriber first, and lists it (and bumps
+ConfigurationVersion) only once those reports have gone out: listed in the
+same report, live-added accessories showed "Unknown". A removed endpoint
+leaves Home within seconds. Home adds no accessory from a change that also
+removes one, so when a plan does both the bridge sends the removals first and
+the additions once those reports have gone out.
+
+An endpoint added again, even for the same device, is a new accessory to Home:
+it loses its room, scenes and automations.
+
+A new endpoint is reachable from the start unless its device is known not to
+answer, as every bridged endpoint is until a membership event: a battery
+button need not be pressed first. Home skipped the details of one that was
+not.
+
+A running bridge refuses a `change` that would give the endpoint other Matter
+clusters or another device type, and an offline apply leaves the same change
+for the next start, where the bridge serves it under the same ID and bumps
+its ConfigurationVersion. Matter allows that, but controllers do not all follow
+it: the Home Assistant Matter Server re-reads a bridge only when its list of
+endpoints changes, so it kept a lamp's brightness control after the lamp
+became an on/off light. Removing the endpoint and adding a new one is followed
+by every controller.
+
+Scenes and automations live in each controller, not in the bridge. A
+controller that loses an endpoint drops it from its scenes and automations;
+one that sees a new device type may show a new accessory that its scenes and
+automations do not yet use. Review them in every controller after a `remove`
+or a `change` to another device type.
+
+A `rename` replaces a name a controller wrote to the endpoint's NodeLabel. A
+controller that keeps its own name for an accessory, as Apple Home does once
+you rename it there, goes on showing that name.
+
+## What needs a restart
+
+Only `sources` and `endpoint_labels` change live. Everything else in
+`bench.json` (the radio port and network, commissioning codes, ports, the
+bridge name, protocol services and OTA settings) is read at start: edit it with
+the bridge stopped. The inventory commands never change those fields.

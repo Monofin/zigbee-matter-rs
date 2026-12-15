@@ -548,6 +548,15 @@ impl Mesh {
         self.paths.get(&ieee)
     }
 
+    /// When a frame from the device last arrived, at any address.
+    pub fn heard(&self, ieee: u64) -> Option<Instant> {
+        self.links
+            .values()
+            .filter(|link| link.ieee == Some(ieee))
+            .map(|link| link.at)
+            .max()
+    }
+
     pub fn link(&self, short: u16) -> Option<&Link> {
         self.links.get(&short)
     }
