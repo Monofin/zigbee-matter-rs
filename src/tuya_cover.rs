@@ -110,7 +110,47 @@ fn positions(frame: Frame<'_>) -> Result<Vec<(u8, u8)>> {
     Ok(values)
 }
 
+/// The complete stationary tuple at `closed` (percent100ths closed), stamped
+/// together. Controllers keep a cover's position only while its status says
+/// stationary at the same instant as the position (validity::retained), so a
+/// stationary status without the position beside it would let the position
+/// lapse even though the motor did not move.
+fn stationary_tuple(closed: u16, at: Instant) -> Vec<Observation> {
+    vec![
+        Observation::known(MATTER, 8, closed / 100, at),
+        Observation::known(MATTER, 14, closed, at),
+        Observation::known(MATTER, 11, closed, at),
+        Observation::known(MATTER, 10, 0, at),
+    ]
+}
+
+/// The position `endpoint` is published as stationary at, and since when: its
+/// OperationalStatus is 0 and CurrentPositionLiftPercent100ths was stamped by
+/// the same arrival. Any later target, movement or uncertain control stamps a
+/// newer status, so a coherent tuple means no movement is known since then.
+pub fn published_stationary(samples: &matter_frontend::Samples, endpoint: u16) -> Option<(u16, Instant)> {
+    let status = samples.get(&(endpoint, MATTER, 10))?;
+    let position = samples.get(&(endpoint, MATTER, 14))?;
+    (status.value == Some(0) && position.received == status.received)
+        .then_some(())
+        .and(position.value)
+        .and_then(|v| u16::try_from(v).ok())
+        .filter(|&v| v <= 10000)
+        .map(|v| (v, position.received))
+}
+
 impl Reports {
+    /// Resume from a stationary position published before a restart (the
+    /// state cache), when nothing has been learned since start. The motor
+    /// sends no arrival when commanded to where it already is, so without the
+    /// origin a Close to a closed cover would leave its status unknown.
+    pub fn resume(&mut self, origin: u16, at: Instant) {
+        if self.received.is_none() && self.admitted.is_none() && self.arrival.is_none() {
+            self.arrival = Some(origin);
+            self.received = Some(at);
+        }
+    }
+
     pub fn observe(
         &mut self,
         device: Device,
@@ -144,8 +184,7 @@ impl Reports {
                 // A target equal to the position the motor last arrived at
                 // needs no travel. The motor stays put and will not send an
                 // arrival, so it is stationary at that position.
-                result.push(Observation::known(MATTER, 11, closed, at));
-                result.push(Observation::known(MATTER, 10, 0, at));
+                result.extend(stationary_tuple(closed, at));
             } else {
                 let motion = self
                     .arrival
@@ -254,10 +293,7 @@ impl Reports {
             // Commanded to where it already stopped: the motor does not move
             // and sends no arrival. Keep the origin and report it stationary.
             self.arrival = origin;
-            return vec![
-                Observation::known(MATTER, 11, target, at),
-                Observation::known(MATTER, 10, 0, at),
-            ];
+            return stationary_tuple(target, at);
         }
         vec![
             Observation::known(MATTER, 11, target, at),
@@ -702,7 +738,7 @@ mod tests {
                     received: now + Duration::from_secs(2)
                 }
             )),
-            vec![(11, Some(10000)), (10, Some(0))]
+            vec![(8, Some(100)), (14, Some(10000)), (11, Some(10000)), (10, Some(0))]
         );
         // The target echo for the same position stays stationary.
         assert_eq!(
@@ -715,7 +751,7 @@ mod tests {
                     )
                     .unwrap()
             ),
-            vec![(11, Some(10000)), (10, Some(0))]
+            vec![(8, Some(100)), (14, Some(10000)), (11, Some(10000)), (10, Some(0))]
         );
         // A real move from that origin still infers direction.
         assert_eq!(
@@ -749,7 +785,44 @@ mod tests {
                     )
                     .unwrap()
             ),
-            vec![(11, Some(2500)), (10, Some(0))]
+            vec![(8, Some(25)), (14, Some(2500)), (11, Some(2500)), (10, Some(0))]
+        );
+    }
+    #[test]
+    fn a_restart_resumes_the_published_stationary_origin() {
+        // 2026-12-14: after a bridge restart, Close to the already-closed
+        // Muservatory Curtains left OperationalStatus unknown and positions
+        // lapsed; Home Assistant showed the cover unavailable.
+        let d = device("_TZE200_rddyvrci");
+        let now = Instant::now();
+        let mut samples = matter_frontend::Samples::new();
+        for (attr, value) in [(8, 100), (14, 10000), (11, 10000), (10, 0)] {
+            samples.insert((69, MATTER, attr), matter_frontend::Sample { value: Some(value), received: now });
+        }
+        let (origin, at) = published_stationary(&samples, 69).unwrap();
+        assert_eq!((origin, at), (10000, now));
+        let mut state = Reports::default();
+        state.resume(origin, at);
+        assert_eq!(
+            values(&state.accepted(
+                CoverCommand::Close,
+                Acceptance { sent: now + Duration::from_secs(1), received: now + Duration::from_secs(2) }
+            )),
+            vec![(8, Some(100)), (14, Some(10000)), (11, Some(10000)), (10, Some(0))]
+        );
+        // A moving or target-only status is not a stationary origin.
+        samples.insert((69, MATTER, 10), matter_frontend::Sample { value: None, received: now + Duration::from_secs(5) });
+        assert_eq!(published_stationary(&samples, 69), None);
+        // Resume never overrides what the running bridge has learned itself.
+        let mut learned = Reports::default();
+        learned.observe(d, Frame::decode(&frame(3, 40)).unwrap(), now).unwrap();
+        learned.resume(10000, now);
+        assert_eq!(
+            values(&learned.accepted(
+                CoverCommand::Close,
+                Acceptance { sent: now + Duration::from_secs(1), received: now + Duration::from_secs(2) }
+            )),
+            vec![(11, Some(10000)), (10, None)]
         );
     }
     #[test]

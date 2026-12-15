@@ -76,13 +76,28 @@ impl Latest {
         at: Instant,
     ) {
         for ep in endpoints {
-            let carried: Vec<_> = CARRIED
+            let mut carried: Vec<_> = CARRIED
                 .iter()
                 .filter_map(|&(cluster, attr)| {
                     let value = samples.get(&(ep, cluster, attr))?.value?;
                     Some(Observation::known(cluster, attr, value, at))
                 })
                 .collect();
+            // A cover stationary at its carried position stays stationary: the
+            // status travels with the position, stamped together, because a
+            // controller keeps a position only beside a stationary status of
+            // the same instant (validity::retained). A moving or unknown status
+            // is not carried, so the position then lapses as before.
+            if let Some(status) = samples.get(&(ep, 0x0102, 0x000a))
+                && status.value == Some(0)
+                && [0x000e, 0x000f].iter().any(|&attr| {
+                    samples
+                        .get(&(ep, 0x0102, attr))
+                        .is_some_and(|p| p.value.is_some() && p.received == status.received)
+                })
+            {
+                carried.push(Observation::known(0x0102, 0x000a, 0, at));
+            }
             samples.invalidate_endpoint(ep, at);
             // The endpoint floor rejects every old path, including previously
             // unseen ones. Drop old per-path stamps so the first report from a
@@ -147,7 +162,9 @@ mod tests {
         assert_eq!(value(&samples, 8), Some(80));
         assert_eq!(value(&samples, 14), Some(8000));
         assert_eq!(value(&samples, 11), None, "a target is not carried");
-        assert_eq!(value(&samples, 10), None, "motion is not carried");
+        assert_eq!(value(&samples, 10), Some(0), "a stationary cover stays stationary");
+        let stamp = |samples: &Samples, attr| samples.get(&(7, 0x0102, attr)).map(|s| s.received);
+        assert_eq!(stamp(&samples, 10), stamp(&samples, 14), "status and position stamped together");
         assert!(samples.get(&(7, 0x0006, 0)).is_none());
         let freshness = Duration::from_secs(3600);
         assert!(!samples.reachable(7, retired, freshness));
@@ -156,6 +173,24 @@ mod tests {
         latest.merge(&mut samples, 7, Observation::known(0x0102, 14, 5000, heard));
         assert_eq!(value(&samples, 14), Some(5000));
         assert!(samples.reachable(7, heard, freshness));
+    }
+
+    #[test]
+    fn a_membership_change_does_not_carry_motion_or_a_status_beside_another_position() {
+        let before = Instant::now();
+        let moved = before + Duration::from_secs(1);
+        let retired = before + Duration::from_secs(2);
+        let mut latest = Latest::default();
+        let mut samples = Samples::new();
+        for (attr, value) in [(8, 80), (14, 8000), (11, 8000), (10, 0)] {
+            latest.merge(&mut samples, 7, Observation::known(0x0102, attr, value, before));
+        }
+        // An accepted move: a new target and a moving status.
+        latest.merge(&mut samples, 7, Observation::known(0x0102, 11, 2000, moved));
+        latest.merge(&mut samples, 7, Observation::known(0x0102, 10, 5, moved));
+        latest.invalidate(&mut samples, [7], retired);
+        assert_eq!(samples.get(&(7, 0x0102, 14)).and_then(|s| s.value), Some(8000));
+        assert!(samples.get(&(7, 0x0102, 10)).is_none(), "motion is not carried");
     }
 
     #[test]
