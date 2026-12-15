@@ -122,6 +122,16 @@ another accessory's identity.
 
 Values, hold timers and schedules of endpoints the plan does not name are kept.
 
+A plan that adds or removes an endpoint also bumps the bridge's
+ConfigurationVersion, as a restart on the new set would. Apple Home waits for
+that: on the Garrus bench it did not show an endpoint added live without the
+bump, and with it re-read the bridge and showed the new accessory within about
+25 seconds. The Home Assistant Matter Server follows PartsList alone.
+
+Apple Home shows an accessory added live with manufacturer and model
+"Unknown", although the bridge serves them; one added at a restart shows
+them. A removed endpoint leaves Home within seconds.
+
 A running bridge refuses a `change` that would give the endpoint other Matter
 clusters or another device type, and an offline apply leaves the same change
 for the next start, where the bridge serves it under the same ID and bumps
