@@ -291,6 +291,11 @@ pub(crate) fn deliver(r: &Report) -> bool {
     let Some(route) = route else {
         return false;
     };
+    if route.on_air {
+        // The answer came before the stack's delivery verdict: the frame was
+        // delivered by the time it was answered.
+        crate::stats::zigbee_answered(route.peer.0, route.peer.1, route.cluster, route.sent_at.elapsed());
+    }
     let payload =
         answers(r, route.peer, route.cluster, route.token, route.response).expect("matched above");
     let _ = route.reply.send(Ok(Reply {
@@ -340,6 +345,7 @@ fn settle(directory: &Directory) {
             match status {
                 None => i += 1,
                 Some(0) => {
+                    crate::stats::zigbee_delivery(route.peer.0, route.peer.1, route.cluster, route.sent_at.elapsed(), 0);
                     log::info!(
                         target: "latency",
                         "frame to {:016x} ep {:#04x} cluster {:#06x}: delivered after {} us",
@@ -356,6 +362,9 @@ fn settle(directory: &Directory) {
                     let again = status == ember_coordinator::ash::MAC_NO_ACK_RECEIVED
                         && route.resends < MAC_RETRIES
                         && repeatable(route.cluster, &route.frame);
+                    if !again {
+                        crate::stats::zigbee_delivery(route.peer.0, route.peer.1, route.cluster, route.sent_at.elapsed(), status);
+                    }
                     log_failure(&route, status, again);
                     if again {
                         resend.push(route);
