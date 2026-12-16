@@ -36,7 +36,9 @@ use std::{
 pub const DIGEST: &str = "stats-digest.jsonl";
 const DIGEST_OLD: &str = "stats-digest.1.jsonl";
 /// The digest file is rolled over at this size, keeping one predecessor.
-const DIGEST_MAX: u64 = 32 << 20;
+/// Daniels' first hour, with 19 controllers and the house's devices, took
+/// 26 KB: two files of 256 MB keep about two years.
+const DIGEST_MAX: u64 = 256 << 20;
 /// Whole events kept for each measure in an hour.
 const WORST: usize = 5;
 
