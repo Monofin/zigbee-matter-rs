@@ -1154,7 +1154,7 @@ dependencies = [
 [[package]]
 name = "matter-bridge"
 version = "0.1.0"
-source = "git+https://github.com/Monofin/matter-bridge-rs?rev=c9f7ce9827a6fc6688f9f8cfdf94ab116cd3b5b5#c9f7ce9827a6fc6688f9f8cfdf94ab116cd3b5b5"
+source = "git+https://github.com/Monofin/matter-bridge-rs?rev=1a50facece9bd3a6a0a4395745d5d640185eeab4#1a50facece9bd3a6a0a4395745d5d640185eeab4"
 dependencies = [
  "anyhow",
  "embassy-futures",
@@ -1171,7 +1171,7 @@ dependencies = [
 [[package]]
 name = "matter-bridge-host"
 version = "0.1.0"
-source = "git+https://github.com/Monofin/matter-bridge-rs?rev=c9f7ce9827a6fc6688f9f8cfdf94ab116cd3b5b5#c9f7ce9827a6fc6688f9f8cfdf94ab116cd3b5b5"
+source = "git+https://github.com/Monofin/matter-bridge-rs?rev=1a50facece9bd3a6a0a4395745d5d640185eeab4#1a50facece9bd3a6a0a4395745d5d640185eeab4"
 dependencies = [
  "anyhow",
  "libc",
@@ -1733,7 +1733,7 @@ dependencies = [
 [[package]]
 name = "rs-matter"
 version = "0.5.1"
-source = "git+https://github.com/Monofin/rs-matter?rev=3f927c1b112da96aa7e940f8f4212c727d18a461#3f927c1b112da96aa7e940f8f4212c727d18a461"
+source = "git+https://github.com/Monofin/rs-matter?rev=13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c#13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c"
 dependencies = [
  "bitflags 2.13.2",
  "defmt",
@@ -1762,7 +1762,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-bdx"
 version = "0.5.1"
-source = "git+https://github.com/Monofin/rs-matter?rev=3f927c1b112da96aa7e940f8f4212c727d18a461#3f927c1b112da96aa7e940f8f4212c727d18a461"
+source = "git+https://github.com/Monofin/rs-matter?rev=13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c#13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c"
 dependencies = [
  "defmt",
  "log",
@@ -1776,7 +1776,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-cert"
 version = "0.5.1"
-source = "git+https://github.com/Monofin/rs-matter?rev=3f927c1b112da96aa7e940f8f4212c727d18a461#3f927c1b112da96aa7e940f8f4212c727d18a461"
+source = "git+https://github.com/Monofin/rs-matter?rev=13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c#13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c"
 dependencies = [
  "defmt",
  "der",
@@ -1793,7 +1793,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-codegen"
 version = "0.5.1"
-source = "git+https://github.com/Monofin/rs-matter?rev=3f927c1b112da96aa7e940f8f4212c727d18a461#3f927c1b112da96aa7e940f8f4212c727d18a461"
+source = "git+https://github.com/Monofin/rs-matter?rev=13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c#13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c"
 dependencies = [
  "convert_case",
  "miette",
@@ -1812,7 +1812,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-crypto"
 version = "0.5.1"
-source = "git+https://github.com/Monofin/rs-matter?rev=3f927c1b112da96aa7e940f8f4212c727d18a461#3f927c1b112da96aa7e940f8f4212c727d18a461"
+source = "git+https://github.com/Monofin/rs-matter?rev=13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c#13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c"
 dependencies = [
  "aes",
  "ccm",
@@ -1841,7 +1841,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-dm"
 version = "0.5.1"
-source = "git+https://github.com/Monofin/rs-matter?rev=3f927c1b112da96aa7e940f8f4212c727d18a461#3f927c1b112da96aa7e940f8f4212c727d18a461"
+source = "git+https://github.com/Monofin/rs-matter?rev=13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c#13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c"
 dependencies = [
  "async-channel",
  "bitflags 2.13.2",
@@ -1872,7 +1872,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-dm-clusters"
 version = "0.5.1"
-source = "git+https://github.com/Monofin/rs-matter?rev=3f927c1b112da96aa7e940f8f4212c727d18a461#3f927c1b112da96aa7e940f8f4212c727d18a461"
+source = "git+https://github.com/Monofin/rs-matter?rev=13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c#13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c"
 dependencies = [
  "bitflags 2.13.2",
  "defmt",
@@ -1887,7 +1887,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-dm-core"
 version = "0.5.1"
-source = "git+https://github.com/Monofin/rs-matter?rev=3f927c1b112da96aa7e940f8f4212c727d18a461#3f927c1b112da96aa7e940f8f4212c727d18a461"
+source = "git+https://github.com/Monofin/rs-matter?rev=13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c#13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c"
 dependencies = [
  "cfg-if",
  "defmt",
@@ -1904,7 +1904,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-im"
 version = "0.5.1"
-source = "git+https://github.com/Monofin/rs-matter?rev=3f927c1b112da96aa7e940f8f4212c727d18a461#3f927c1b112da96aa7e940f8f4212c727d18a461"
+source = "git+https://github.com/Monofin/rs-matter?rev=13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c#13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c"
 dependencies = [
  "defmt",
  "log",
@@ -1921,7 +1921,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-im-core"
 version = "0.5.1"
-source = "git+https://github.com/Monofin/rs-matter?rev=3f927c1b112da96aa7e940f8f4212c727d18a461#3f927c1b112da96aa7e940f8f4212c727d18a461"
+source = "git+https://github.com/Monofin/rs-matter?rev=13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c#13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c"
 dependencies = [
  "defmt",
  "log",
@@ -1936,7 +1936,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-macros"
 version = "0.5.1"
-source = "git+https://github.com/Monofin/rs-matter?rev=3f927c1b112da96aa7e940f8f4212c727d18a461#3f927c1b112da96aa7e940f8f4212c727d18a461"
+source = "git+https://github.com/Monofin/rs-matter?rev=13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c#13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1947,7 +1947,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-node"
 version = "0.5.1"
-source = "git+https://github.com/Monofin/rs-matter?rev=3f927c1b112da96aa7e940f8f4212c727d18a461#3f927c1b112da96aa7e940f8f4212c727d18a461"
+source = "git+https://github.com/Monofin/rs-matter?rev=13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c#13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c"
 dependencies = [
  "defmt",
  "log",
@@ -1967,7 +1967,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-node-core"
 version = "0.5.1"
-source = "git+https://github.com/Monofin/rs-matter?rev=3f927c1b112da96aa7e940f8f4212c727d18a461#3f927c1b112da96aa7e940f8f4212c727d18a461"
+source = "git+https://github.com/Monofin/rs-matter?rev=13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c#13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c"
 dependencies = [
  "bitflags 2.13.2",
  "cfg-if",
@@ -1988,7 +1988,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-onboard"
 version = "0.5.1"
-source = "git+https://github.com/Monofin/rs-matter?rev=3f927c1b112da96aa7e940f8f4212c727d18a461#3f927c1b112da96aa7e940f8f4212c727d18a461"
+source = "git+https://github.com/Monofin/rs-matter?rev=13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c#13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c"
 dependencies = [
  "defmt",
  "log",
@@ -2006,7 +2006,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-pairing"
 version = "0.5.1"
-source = "git+https://github.com/Monofin/rs-matter?rev=3f927c1b112da96aa7e940f8f4212c727d18a461#3f927c1b112da96aa7e940f8f4212c727d18a461"
+source = "git+https://github.com/Monofin/rs-matter?rev=13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c#13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c"
 dependencies = [
  "defmt",
  "log",
@@ -2020,7 +2020,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-respond"
 version = "0.5.1"
-source = "git+https://github.com/Monofin/rs-matter?rev=3f927c1b112da96aa7e940f8f4212c727d18a461#3f927c1b112da96aa7e940f8f4212c727d18a461"
+source = "git+https://github.com/Monofin/rs-matter?rev=13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c#13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c"
 dependencies = [
  "defmt",
  "log",
@@ -2036,7 +2036,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-sc"
 version = "0.5.1"
-source = "git+https://github.com/Monofin/rs-matter?rev=3f927c1b112da96aa7e940f8f4212c727d18a461#3f927c1b112da96aa7e940f8f4212c727d18a461"
+source = "git+https://github.com/Monofin/rs-matter?rev=13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c#13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c"
 dependencies = [
  "defmt",
  "log",
@@ -2056,7 +2056,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-stack"
 version = "0.5.1"
-source = "git+https://github.com/Monofin/rs-matter?rev=3f927c1b112da96aa7e940f8f4212c727d18a461#3f927c1b112da96aa7e940f8f4212c727d18a461"
+source = "git+https://github.com/Monofin/rs-matter?rev=13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c#13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c"
 dependencies = [
  "async-io",
  "cfg-if",
@@ -2080,7 +2080,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-tlv"
 version = "0.5.1"
-source = "git+https://github.com/Monofin/rs-matter?rev=3f927c1b112da96aa7e940f8f4212c727d18a461#3f927c1b112da96aa7e940f8f4212c727d18a461"
+source = "git+https://github.com/Monofin/rs-matter?rev=13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c#13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c"
 dependencies = [
  "defmt",
  "log",
@@ -2095,7 +2095,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-transport"
 version = "0.5.1"
-source = "git+https://github.com/Monofin/rs-matter?rev=3f927c1b112da96aa7e940f8f4212c727d18a461#3f927c1b112da96aa7e940f8f4212c727d18a461"
+source = "git+https://github.com/Monofin/rs-matter?rev=13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c#13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c"
 dependencies = [
  "async-channel",
  "async-io",
@@ -2123,7 +2123,7 @@ dependencies = [
 [[package]]
 name = "rs-matter-utils"
 version = "0.5.1"
-source = "git+https://github.com/Monofin/rs-matter?rev=3f927c1b112da96aa7e940f8f4212c727d18a461#3f927c1b112da96aa7e940f8f4212c727d18a461"
+source = "git+https://github.com/Monofin/rs-matter?rev=13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c#13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c"
 dependencies = [
  "bitflags 2.13.2",
  "critical-section",

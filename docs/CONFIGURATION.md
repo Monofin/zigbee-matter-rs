@@ -114,7 +114,7 @@ The bridge measures every delivery while it runs, per Matter controller and per 
 - Zigbee delivery: from sending a frame to a device until the network confirms delivery (or the device answers, if that comes first), or fails to.
 - Command: from taking up a controller's command until the device confirms the new state, or the command fails.
 
-Latencies are skewed, so each hour is summarised by count, geometric mean and geometric standard deviation (a factor: about two thirds of values lie within mean ÷ factor and mean × factor), the fastest and slowest with their times, failures and resends. The five worst events of each measure are kept whole. At the end of each UTC hour the digest is logged (target `stats`) and appended to `stats-digest.jsonl` in the state directory, which rolls over at 32 MB and keeps one predecessor.
+Latencies are skewed, so each hour is summarised by count, geometric mean and geometric standard deviation (a factor: about two thirds of values lie within mean ÷ factor and mean × factor), the fastest and slowest with their times, failures and resends. The five worst events of each measure are kept whole. At the end of each UTC hour the digest is logged (target `stats`) and appended to `stats-digest.jsonl` in the state directory, which rolls over at 256 MB and keeps one predecessor: about two years for a house of some 20 controllers and 120 devices.
 
 ```sh
 docker compose exec matter zigbee-matter --matter-stats /state                  # this hour so far, and the last hour
