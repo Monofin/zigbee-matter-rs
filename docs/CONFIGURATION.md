@@ -104,6 +104,31 @@ cargo xtask onboard --passcode "$(jq -r .passcode "$MATTER_STATE/bench.json")" \
   --vid 0xfff1 --pid 0x8001 --caps ip --qr unicode
 ```
 
+## Statistics and logging
+
+The bridge measures every delivery while it runs, per Matter controller and per Zigbee device:
+
+- Matter ack: from the first transmission of a message to a controller until it acknowledges, with any resends, or until the bridge gives up.
+- Update wait: how long a state change waited before its report to a controller started, and what held it longest: an earlier report to the same controller still in flight, the subscription's minimum interval, the retry back-off after a failed report, or the reporters (no gate).
+- Update ack: from the start of a report until the controller acknowledges it.
+- Zigbee delivery: from sending a frame to a device until the network confirms delivery (or the device answers, if that comes first), or fails to.
+- Command: from taking up a controller's command until the device confirms the new state, or the command fails.
+
+Latencies are skewed, so each hour is summarised by count, geometric mean and geometric standard deviation (a factor: about two thirds of values lie within mean ÷ factor and mean × factor), the fastest and slowest with their times, failures and resends. The five worst events of each measure are kept whole. At the end of each UTC hour the digest is logged (target `stats`) and appended to `stats-digest.jsonl` in the state directory, which rolls over at 32 MB and keeps one predecessor.
+
+```sh
+docker compose exec matter zigbee-matter --matter-stats /state                  # this hour so far, and the last hour
+docker compose exec matter zigbee-matter --matter-stats --history 48 /state     # the stored digests of the last 48 hours
+```
+
+A Matter message that needed a resend or was never acknowledged is also logged at once (target `latency`). Module log levels can change while the bridge runs, and go back with `default`:
+
+```sh
+docker compose exec matter zigbee-matter --log rs_matter_im=debug /state
+docker compose exec matter zigbee-matter --log rs_matter_im=default /state
+```
+
+Cap the container's own logs with the json-file driver's `max-size` and `max-file` options; the house pilot keeps 8 files of 128 MB.
 
 ## Upgrades and backups
 

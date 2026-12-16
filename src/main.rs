@@ -16,6 +16,7 @@ mod identification;
 mod identity;
 mod inventory;
 mod lighting;
+mod logging;
 mod meter;
 mod motion;
 mod observed;
@@ -25,6 +26,7 @@ mod pairing;
 mod pipeline;
 mod refresh;
 mod sources;
+mod stats;
 mod supersede;
 mod thermostat;
 mod tuya;
@@ -348,6 +350,8 @@ Usage: zigbee-matter STATE_DIR
        zigbee-matter --interview STATE_DIR
        zigbee-matter --pair STATE_DIR
        zigbee-matter --mesh [--crawl] STATE_DIR
+       zigbee-matter --matter-stats [--history [HOURS]] STATE_DIR
+       zigbee-matter --log MODULE=LEVEL|MODULE=default STATE_DIR
        zigbee-matter --adopt CANDIDATES STATE_DIR
        zigbee-matter --check-config STATE_DIR
        zigbee-matter --check-restore BACKUP_DIR
@@ -364,11 +368,12 @@ Usage: zigbee-matter STATE_DIR
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    // Errors, plus the per-frame and per-command timings: without them a slow
-    // scene can't be told apart from a slow mesh. RUST_LOG still overrides.
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("error,latency=info"))
-        .init();
+    // See `logging::DEFAULT`; RUST_LOG still overrides.
+    logging::init();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if pairing::stats_cli(&args)? {
+        return Ok(());
+    }
     if let [flag, dir] = args.as_slice()
         && flag == "--pair"
     {
@@ -584,6 +589,7 @@ async fn main() -> Result<()> {
             operator::run(&mut radio, inventory, plan).await?;
             return Ok(());
         }
+        stats::start(&dir);
         let mut pair_requests = pairing::listen(&dir)?;
         eprintln!("Live pairing: run `zigbee-matter --pair {}` to pair a device", dir.display());
         let (tx, rx) = watch::channel(Default::default());
@@ -700,6 +706,13 @@ async fn main() -> Result<()> {
                 .iter()
                 .filter_map(|(&ieee, eps)| eps.iter().find_map(|ep| routes.features.labels.get(ep)).map(|l| (ieee, l.clone())))
                 .collect(),
+        );
+        stats::set_names(
+            peer_endpoints
+                .iter()
+                .filter_map(|(&ieee, eps)| eps.iter().find_map(|ep| routes.features.labels.get(ep)).map(|l| (ieee, l.clone())))
+                .collect(),
+            endpoint_peers.clone(),
         );
         // One Zigbee endpoint per peer to ask "are you there?".
         let mut ping_endpoints = std::collections::BTreeMap::new();
@@ -1398,6 +1411,13 @@ async fn main() -> Result<()> {
                                             .copied()
                                             .unwrap_or(matter_frontend::CommandError::Failure)
                                     });
+                                stats::command(
+                                    q.endpoint,
+                                    &q.operation,
+                                    dequeued.saturating_duration_since(q.submitted),
+                                    dequeued.elapsed(),
+                                    receipt.is_ok(),
+                                );
                                 log::info!(
                                     target: "latency",
                                     "command {} {:?}: queued {} us, sent after {} us, done after {} us{}",

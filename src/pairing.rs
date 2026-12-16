@@ -21,6 +21,10 @@ const CRAWL: &str = "crawl";
 const INVENTORY: &str = "inventory";
 const INVENTORY_PREVIEW: &str = "inventory-preview";
 const INVENTORY_APPLY: &str = "inventory-apply";
+/// Answered by the socket itself: they need nothing from the radio.
+const STATS: &str = "stats";
+const HISTORY: &str = "history";
+const LOG: &str = "log";
 /// The largest inventory plan the socket takes.
 const MAX_PLAN: u64 = 1 << 20;
 /// The final line of a successful session starts with this.
@@ -89,13 +93,23 @@ pub fn listen(dir: &Path) -> Result<mpsc::Receiver<Request>> {
                 let (read, mut write) = stream.into_split();
                 let mut line = String::new();
                 let mut read = tokio::io::BufReader::new(read);
-                let kind = match (&mut read).take(64).read_line(&mut line).await.map(|_| line.trim()) {
-                    Ok(REQUEST) => Kind::Pair,
-                    Ok(MESH) => Kind::Mesh,
-                    Ok(CRAWL) => Kind::Crawl,
-                    Ok(INVENTORY) => Kind::Inventory(Inventory::List),
-                    Ok(INVENTORY_PREVIEW) => Kind::Inventory(Inventory::Preview),
-                    Ok(INVENTORY_APPLY) => Kind::Inventory(Inventory::Apply),
+                if (&mut read).take(256).read_line(&mut line).await.is_err() {
+                    return;
+                }
+                // Reading the stored digests is file work: off the bridge's thread.
+                let request = line.trim().to_owned();
+                if let Ok(Some(answer)) = tokio::task::spawn_blocking(move || answer_directly(&request)).await {
+                    let text: String = answer.into_iter().map(|l| l + "\n").collect();
+                    let _ = write.write_all(text.as_bytes()).await;
+                    return;
+                }
+                let kind = match line.trim() {
+                    REQUEST => Kind::Pair,
+                    MESH => Kind::Mesh,
+                    CRAWL => Kind::Crawl,
+                    INVENTORY => Kind::Inventory(Inventory::List),
+                    INVENTORY_PREVIEW => Kind::Inventory(Inventory::Preview),
+                    INVENTORY_APPLY => Kind::Inventory(Inventory::Apply),
                     _ => {
                         let _ = write.write_all(b"FAILED unknown request\n").await;
                         return;
@@ -130,6 +144,49 @@ pub fn listen(dir: &Path) -> Result<mpsc::Receiver<Request>> {
         }
     });
     Ok(rx)
+}
+
+/// The statistics and log requests, which the socket answers itself.
+fn answer_directly(line: &str) -> Option<Vec<String>> {
+    let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
+    Some(match word {
+        STATS => crate::stats::current(),
+        HISTORY => match rest.trim().parse::<usize>() {
+            Ok(hours) => crate::stats::history(hours).unwrap_or_else(|e| vec![format!("FAILED {e:#}")]),
+            Err(_) => vec!["FAILED expected a number of hours".to_owned()],
+        },
+        LOG => match crate::logging::set(rest) {
+            Ok(filters) => vec![format!("Logging now: {filters}")],
+            Err(e) => vec![format!("FAILED {e:#}")],
+        },
+        _ => return None,
+    })
+}
+
+/// `--matter-stats [--history [HOURS]] STATE_DIR` and `--log SPEC STATE_DIR`:
+/// ask the running bridge. Returns false for any other arguments.
+pub fn stats_cli(args: &[std::ffi::OsString]) -> Result<bool> {
+    let args: Vec<&str> = args.iter().map(|a| a.to_str().unwrap_or("")).collect();
+    let (request, dir) = match args.as_slice() {
+        ["--matter-stats", dir] => (STATS.to_owned(), dir),
+        ["--matter-stats", "--history", dir] => (format!("{HISTORY} 24"), dir),
+        ["--matter-stats", "--history", hours, dir] => {
+            let hours: usize = hours.parse().context("--history takes a number of hours")?;
+            (format!("{HISTORY} {hours}"), dir)
+        }
+        ["--log", spec, dir] => (format!("{LOG} {spec}"), dir),
+        _ => return Ok(false),
+    };
+    let path = Path::new(dir).join(SOCKET);
+    let mut stream = std::os::unix::net::UnixStream::connect(&path)
+        .with_context(|| format!("no running bridge is listening on {}", path.display()))?;
+    stream.write_all(format!("{request}\n").as_bytes())?;
+    for line in BufReader::new(stream).lines() {
+        let line = line?;
+        ensure!(!line.starts_with("FAILED"), "{line}");
+        println!("{line}");
+    }
+    Ok(true)
 }
 
 /// `--pair STATE_DIR`: ask the running bridge for one pairing session.

@@ -239,10 +239,17 @@ def stopped(plan):
     handback(plan)
 
 
+# The bridge logs about 85 MB a day on disk. Eight files of 128 MB keep about
+# 12 days, so a bad night can still be read a week later, in 1 GB at most;
+# the hourly statistics digest in the state directory keeps the trends.
+LOG_OPTS = ("--log-driver", "json-file", "--log-opt", "max-size=128m", "--log-opt", "max-file=8")
+
+
 def docker_args(plan, name):
     return docker("run", "--pull=never", "--restart=no", "--rm", "--name", name,
             "--label", LABEL + "=" + plan["token"], "--read-only", "--cap-drop", "ALL",
-            "--security-opt", "no-new-privileges", "--user", f'{plan["uid"]}:{plan["gid"]}')
+            "--security-opt", "no-new-privileges", "--user", f'{plan["uid"]}:{plan["gid"]}',
+            *LOG_OPTS)
 
 
 def prepare(plan):
