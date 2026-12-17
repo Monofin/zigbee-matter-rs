@@ -612,6 +612,7 @@ async fn main() -> Result<()> {
         let flush_every = Duration::from_secs(u64::from(config.state_flush_minutes) * 60);
         let mut directory = device_reports::Directory::for_peers(std::iter::empty());
         let announcements = directory.announcements();
+        let rejoins = directory.rejoins();
         let mut delivery_progress = directory.progress();
         let alive = std::cell::RefCell::new(alive::Alive::default());
         let mut lifecycle_wake = directory.subscribe_invalidations();
@@ -847,6 +848,16 @@ async fn main() -> Result<()> {
                 reacquire.borrow_mut().insert(ieee);
                 alive.borrow_mut().retired(ieee);
                 pending_meters.borrow_mut().retain(|(ep, _, _)| !endpoints.contains(ep));
+                // A secured rejoin (an end device changing parent) proves the
+                // device kept the network key: the same device, in the same state.
+                // Only the radio's questions to it start afresh; the values,
+                // reachability and motion timers stand, and its startup state is
+                // read again on its next frame.
+                if rejoins.lock().unwrap().remove(&ieee).is_some_and(|rejoined| rejoined >= at) {
+                    let name = endpoints.iter().find_map(|ep| routes.features.labels.get(ep)).map_or(String::new(), |l| format!("{l} "));
+                    eprintln!("{name}({ieee:016x}) rejoined the network; its values stand");
+                    continue;
+                }
                 routes.tuya.reset(ieee);
                 routes.motion.reset(ieee, at);
                 tx.send_modify(|s| latest.borrow_mut().invalidate(s, endpoints.iter().copied(), at));
