@@ -6,6 +6,7 @@
 mod destination;
 mod ezsp19;
 mod frame;
+pub use destination::Rejoins;
 pub(crate) use destination::{
     Destination, DestinationRetired, QueryReservation, SenderGuard, locally_refused, valid_pair,
 };

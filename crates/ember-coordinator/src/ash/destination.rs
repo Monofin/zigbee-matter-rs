@@ -265,7 +265,13 @@ pub(super) struct Standalone {
 struct RetirementObserver {
     peers: Arc<Mutex<BTreeSet<u64>>>,
     changes: tokio::sync::watch::Sender<BTreeMap<u64, std::time::Instant>>,
+    rejoins: Rejoins,
 }
+/// Per peer, the time of its latest membership event when that event was a
+/// secured rejoin. Recorded before the rejoin's retirement is published, so a
+/// consumer can tell a rejoin (the device still holds the network key: same
+/// device, same state) from a leave or a fresh admission.
+pub type Rejoins = Arc<Mutex<BTreeMap<u64, std::time::Instant>>>;
 impl Standalone {
     fn capture(&self, ieee: u64, short: u16) -> Arc<()> {
         self.assignments
@@ -289,6 +295,7 @@ impl Standalone {
         &self,
         changes: tokio::sync::watch::Sender<BTreeMap<u64, std::time::Instant>>,
         peers: Arc<Mutex<BTreeSet<u64>>>,
+        rejoins: Rejoins,
     ) {
         let mut observers = self.observers.lock().unwrap();
         observers.retain(|observer| !observer.changes.is_closed());
@@ -297,7 +304,11 @@ impl Standalone {
                 .iter()
                 .any(|observer| observer.changes.same_channel(&changes))
         {
-            observers.push(RetirementObserver { peers, changes });
+            observers.push(RetirementObserver {
+                peers,
+                changes,
+                rejoins,
+            });
         }
     }
     fn retain(&self, at: std::time::Instant, mut keep: impl FnMut(u64, u16) -> bool) {
@@ -364,6 +375,20 @@ impl Standalone {
             self.sender_generation
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        if let Some((ieee, _, change)) = cb.member_update() {
+            for observer in self.observers.lock().unwrap().iter() {
+                if !observer.peers.lock().unwrap().contains(&ieee) {
+                    continue;
+                }
+                let mut rejoins = observer.rejoins.lock().unwrap();
+                if change == MemberUpdate::SecuredRejoin {
+                    let at = rejoins.entry(ieee).or_insert(cb.received);
+                    *at = (*at).max(cb.received);
+                } else {
+                    rejoins.remove(&ieee);
+                }
+            }
+        }
         self.retain(cb.received, |id, n| !affects(cb, protocol, id, n));
     }
 }
@@ -404,8 +429,9 @@ impl Ezsp<'_> {
         &self,
         channel: tokio::sync::watch::Sender<BTreeMap<u64, std::time::Instant>>,
         peers: Arc<Mutex<BTreeSet<u64>>>,
+        rejoins: Rejoins,
     ) {
-        self.standalone.subscribe(channel, peers);
+        self.standalone.subscribe(channel, peers, rejoins);
     }
 
     pub(crate) fn adapter_mapping(&self, ieee: u64, short: u16) -> bool {
@@ -548,9 +574,9 @@ mod tests {
         let first_peers = Arc::new(Mutex::new(BTreeSet::from([11])));
         let second_peers = Arc::new(Mutex::new(BTreeSet::from([22])));
         for _ in 0..20 {
-            standalone.subscribe(first.clone(), first_peers.clone());
+            standalone.subscribe(first.clone(), first_peers.clone(), Rejoins::default());
         }
-        standalone.subscribe(second.clone(), second_peers.clone());
+        standalone.subscribe(second.clone(), second_peers.clone(), Rejoins::default());
         assert_eq!(standalone.observers.lock().unwrap().len(), 2);
         let at = std::time::Instant::now();
         standalone.capture(11, 1);
@@ -573,8 +599,48 @@ mod tests {
         standalone.retain(next, |id, _| id != 11);
         assert_eq!(*first_rx.borrow(), BTreeMap::from([(11, next)]));
         drop(first_rx);
-        standalone.subscribe(second, second_peers);
+        standalone.subscribe(second, second_peers, Rejoins::default());
         assert_eq!(standalone.observers.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_secured_rejoin_is_recorded_before_its_retirement_and_a_leave_clears_it() {
+        let member = |ieee: u64, short: u16, update: u8, decision: u8, at| {
+            let mut payload = short.to_le_bytes().to_vec();
+            payload.extend(ieee.to_le_bytes());
+            payload.extend([update, decision, 0, 0]);
+            Callback {
+                received: at,
+                id: 0x24,
+                payload,
+            }
+        };
+        let standalone = Standalone::default();
+        let (changes, rx) = tokio::sync::watch::channel(BTreeMap::new());
+        let rejoins = Rejoins::default();
+        standalone.subscribe(
+            changes,
+            Arc::new(Mutex::new(BTreeSet::from([11]))),
+            rejoins.clone(),
+        );
+        standalone.capture(11, 0x0201);
+        let at = std::time::Instant::now();
+        // An end device changing parent: retired at the radio, recorded as a rejoin.
+        standalone.observe(&member(11, 0x0201, 0, 3, at), 19);
+        assert_eq!(*rx.borrow(), BTreeMap::from([(11, at)]));
+        assert_eq!(*rejoins.lock().unwrap(), BTreeMap::from([(11, at)]));
+        // A peer outside the inventory is not recorded.
+        standalone.observe(&member(22, 0x0305, 0, 3, at), 19);
+        assert!(!rejoins.lock().unwrap().contains_key(&22));
+        // A later leave or admission is a real membership change.
+        standalone.capture(11, 0x0201);
+        let left = at + Duration::from_secs(1);
+        standalone.observe(&member(11, 0x0201, 2, 3, left), 19);
+        assert!(rejoins.lock().unwrap().is_empty());
+        assert_eq!(*rx.borrow(), BTreeMap::from([(11, left)]));
+        standalone.observe(&member(11, 0x0201, 0, 3, left), 19);
+        standalone.observe(&member(11, 0x0201, 3, 0, left + Duration::from_secs(1)), 19);
+        assert!(rejoins.lock().unwrap().is_empty());
     }
 
     #[test]

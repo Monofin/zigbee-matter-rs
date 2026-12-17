@@ -56,6 +56,7 @@ pub struct Directory {
     fixed_inventory: bool,
     reverse: RefCell<reverse::Reverse>,
     announced: Announcements,
+    rejoined: crate::ash::Rejoins,
     outcomes: RefCell<Outcomes>,
     progress: watch::Sender<u64>,
     discoveries: RefCell<Vec<Discovery>>,
@@ -94,6 +95,7 @@ impl Default for Directory {
             fixed_inventory: false,
             reverse: RefCell::default(),
             announced: Arc::default(),
+            rejoined: Arc::default(),
             outcomes: RefCell::default(),
             progress: watch::channel(0).0,
             discoveries: RefCell::default(),
@@ -316,7 +318,7 @@ pub async fn next_or<T>(
     interested: impl Fn(u8, u16) -> bool,
     wake: impl std::future::Future<Output = T>,
 ) -> Result<Activity<T>> {
-    radio.observe_membership_retirements(directory.invalidations.clone(), directory.peers.clone());
+    radio.observe_membership_retirements(directory.invalidations.clone(), directory.peers.clone(), directory.rejoined.clone());
     tokio::pin!(wake);
     loop {
         if let Some(report) = directory.recovered(radio, &interested).await? {
@@ -537,6 +539,16 @@ impl Directory {
         self.announced.clone()
     }
 
+    /// Secured rejoins of configured peers (an end device changing parent, a
+    /// router restoring its network), by the time of the peer's latest
+    /// membership event. An invalidation at or before a peer's entry here was
+    /// caused by that rejoin: the device kept the network key, so it is the same
+    /// device with the same state, at an address the radio verifies afresh.
+    /// A leave or admission removes the entry. The consumer removes entries.
+    pub fn rejoins(&self) -> crate::ash::Rejoins {
+        self.rejoined.clone()
+    }
+
     fn retired(&self, peers: impl IntoIterator<Item = (u64, Instant)>) {
         let tracked = self.peers.lock().unwrap();
         let peers: Vec<_> = peers
@@ -642,7 +654,7 @@ impl Directory {
             self.accepts(ieee),
             "peer is not in the configured inventory"
         );
-        radio.observe_membership_retirements(self.invalidations.clone(), self.peers.clone());
+        radio.observe_membership_retirements(self.invalidations.clone(), self.peers.clone(), self.rejoined.clone());
         self.retire_invalid(radio, std::time::Instant::now());
         if let Some(m) = self
             .members
