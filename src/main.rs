@@ -21,6 +21,7 @@ mod logging;
 mod meter;
 mod motion;
 mod multistate;
+mod door_lock;
 mod observed;
 mod operator;
 mod ota_admin;
@@ -1771,6 +1772,22 @@ async fn main() -> Result<()> {
                                     .await
                                 }
                                 None => Err(anyhow::anyhow!("unbound thermostat")),
+                            },
+                            Operation::Lock(lock) => match routes.door_locks.get(&q.endpoint) {
+                                Some(&(peer, _)) => {
+                                    door_lock::execute(
+                                        &mut radio,
+                                        &mut directory,
+                                        peer,
+                                        lock,
+                                        &mut sequence,
+                                        q.deadline,
+                                        &mut handle,
+                                        &mut mutation,
+                                    )
+                                    .await
+                                }
+                                None => Err(anyhow::anyhow!("unbound door lock")),
                             },
                             Operation::ThermostatUi { attribute, value } => {
                                 match routes.thermostat_ui.get(&q.endpoint) {

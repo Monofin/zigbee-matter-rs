@@ -252,6 +252,11 @@ pub fn describe(database: &Path, light_index: &Path, interview: &Path) -> Result
         {
             functions.push(json!({"source_endpoint":ep.id,"function":kind,"evidence":"analog_input_application_type"}));
         }
+        if let Some(lock) = crate::door_lock::classify(&report, &ep) {
+            functions.push(json!({"source_endpoint":ep.id,"function":"door_lock",
+                "evidence":"interviewed_lock_at_network_security",
+                "lock_type":lock.lock_type,"door_sensor":lock.door}));
+        }
         if let Some(m) = crate::multistate::classify(&report, &ep) {
             functions.push(json!({"source_endpoint":ep.id,"function":matter_frontend::Kind::ModeSelect,
                 "evidence":"settable_multistate_present_value","modes":m.definition.labels}));

@@ -12,6 +12,7 @@ use weft_node::app::air_quality as aq;
 use weft_node::app::boolean_state as bs;
 use weft_node::app::smoke_co_alarm as sca;
 use weft_node::app::valve;
+use weft_node::app::door_lock as dl;
 use weft_node::app::boolean_state_configuration as bsc;
 use weft_node::app::mode_select as mode;
 use weft_node::app::concentration as cm;
@@ -87,6 +88,9 @@ pub fn config(interface: &str) -> weft_node::runtime::Config {
     let memberships = u16::try_from(8 * matter_api::MAX_BRIDGED_ENDPOINTS).unwrap_or(u16::MAX);
     cfg.group_limits.memberships = memberships;
     cfg.group_limits.mcast_addrs = memberships;
+    // A Door Lock endpoint needs the Access Control Extension (DEV
+    // 8.1.4); offered always, so a lock can be added while serving.
+    cfg.acl_extension = true;
     cfg
 }
 
@@ -602,6 +606,25 @@ fn device(ep: u16, kind: Kind, features: &EndpointFeatures) -> Result<(Vec<(u32,
             switched().with_level(level(lighting)).with_color(color(c)),
         ),
         Kind::Outlet => ((0x010A, 5), switched()),
+        // Door Lock (DEV 8.1): the node grants remote Lock and Unlock and
+        // keeps the operating mode; LockState and DoorState are what the
+        // lock reports. Only Normal and NoRemoteLockUnlock, which the node
+        // enforces itself, are offered: the lock's own modes are not
+        // carried over.
+        Kind::DoorLock => {
+            let shape = features.door_locks.get(&ep).copied().ok_or_else(|| anyhow!("door lock {ep} without its shape"))?;
+            (
+                (0x000A, 4),
+                Device::new()
+                    .with_identify(identify(ep, features))
+                    .with_door_lock(dl::Config {
+                        supported_operating_modes: 0xFFF6,
+                        door: shape.door.then_some(dl::Door { state: None, counters: false }),
+                        ..dl::Config::new(shape.lock_type)
+                    })
+                    .following_reports(),
+            )
+        }
         // Water Valve (DEV 5.6): open and close go to the device's On/Off,
         // its state is what the device reports. A Zigbee valve reports no
         // faults, so ValveFault is left out and none blocks a move.
@@ -1102,7 +1125,9 @@ mod tests {
             (5, Kind::SmokeAlarm),
             (6, Kind::CoAlarm),
             (7, Kind::WaterValve),
+            (8, Kind::DoorLock),
         ];
+        features.door_locks.insert(8, matter_api::DoorLock { lock_type: 0, door: true });
         assert_eq!(refused(&kinds, &features), Vec::<String>::new());
     }
 

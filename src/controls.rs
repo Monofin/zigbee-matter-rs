@@ -216,6 +216,84 @@ pub(crate) fn answers(
     }
 }
 
+/// Whether `r` is the cluster-specific response `response` to the frame sent
+/// to `peer` on `cluster` with sequence number `token`.
+pub(crate) fn answers_specific(
+    r: &Report,
+    peer: (u64, u8),
+    cluster: u16,
+    token: u8,
+    response: u8,
+) -> Option<&[u8]> {
+    if r.ieee == peer.0
+        && r.endpoint == peer.1
+        && r.destination == 1
+        && r.profile == 0x0104
+        && r.cluster == cluster
+        && let [control, tsn, cmd, payload @ ..] = r.body.as_slice()
+        && control & 0xef == 0x09
+        && *tsn == token
+        && *cmd == response
+    {
+        Some(payload)
+    } else {
+        None
+    }
+}
+
+/// A Default Response standing in for a cluster-specific response.
+#[derive(Debug)]
+pub(crate) struct DefaultResponse {
+    command: u8,
+    status: u8,
+}
+impl std::fmt::Display for DefaultResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "device answered command {:#04x} with status {:#04x}", self.command, self.status)
+    }
+}
+impl std::error::Error for DefaultResponse {}
+
+/// Send a cluster-specific command and wait for its response, which has
+/// the same command ID (as Door Lock's do) and a status first: refused
+/// unless it is SUCCESS.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn command_response(
+    radio: &mut Ezsp<'_>,
+    directory: &Directory,
+    member: &Member,
+    peer: (u64, u8),
+    cluster: u16,
+    frame: &mut [u8],
+    seq: &mut u8,
+    until: Instant,
+    other: &mut impl FnMut(&Report) -> Result<()>,
+    mutation: &mut crate::controls::Mutation,
+) -> Result<Reply<Vec<u8>>> {
+    ensure!(
+        Instant::now() < until && member.current(radio),
+        "command expired before send"
+    );
+    mutation.admit()?;
+    let reply = exchange(radio, directory, member, peer, cluster, frame, frame[2], seq, until, other)
+        .await;
+    mutation.sent();
+    let reply = match reply {
+        Ok(r) => r,
+        Err(e) => {
+            if e.downcast_ref::<DefaultResponse>().is_some() {
+                mutation.state = MutationState::Refused;
+            }
+            return Err(e);
+        }
+    };
+    if reply.value.first() != Some(&0) {
+        mutation.state = MutationState::Refused;
+        bail!("device refused command: {:02x?}", reply.value);
+    }
+    Ok(reply)
+}
+
 /// Resolve `ieee` to a current member. An address the directory and adapter
 /// do not know is asked of the network; while the answer is on its way,
 /// pipelined commands keep going and unrelated reports are routed.
@@ -287,6 +365,10 @@ pub(crate) async fn exchange(
         Instant::now() < until && member.current(radio),
         "transaction expired before send"
     );
+    // A cluster-specific command answered by its own response, which a
+    // Default Response stands in for when the device refuses it.
+    let specific = frame[0] & 0x03 == 0x01 && response != 0x0b;
+    let command = frame[2];
     let token = member.send(radio, peer.1, cluster, frame, seq).await?;
     loop {
         ensure!(Instant::now() < until, "Zigbee response timed out");
@@ -307,7 +389,19 @@ pub(crate) async fn exchange(
             Activity::Wake(false) => bail!("Zigbee response timed out"),
         };
         ensure!(member.current(radio), "device rejoined during transaction");
-        if let Some(payload) = answers(&r, peer, cluster, token, response) {
+        if specific {
+            if let Some(payload) = answers_specific(&r, peer, cluster, token, response) {
+                return Ok(Reply {
+                    value: payload.to_vec(),
+                    received: r.received,
+                });
+            }
+            if let Some(&[c, status]) = answers(&r, peer, cluster, token, 0x0b)
+                && c == command
+            {
+                return Err(DefaultResponse { command, status }.into());
+            }
+        } else if let Some(payload) = answers(&r, peer, cluster, token, response) {
             return Ok(Reply {
                 value: payload.to_vec(),
                 received: r.received,

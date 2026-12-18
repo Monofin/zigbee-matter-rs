@@ -285,6 +285,8 @@ pub enum Kind {
     ExtendedColorLight(ColorFeatures),
     DimmableOutlet,
     Outlet,
+    /// A ZCL Door Lock (its shape in [`EndpointFeatures::door_locks`]).
+    DoorLock,
     /// A valve switched by On/Off, served as a Water Valve. Apple Home
     /// does not take the device type; an Outlet serves the same valve
     /// to it.
@@ -371,7 +373,7 @@ impl Kind {
             | Self::CumulativeExportedEnergy(_)
             | Self::ElectricalMeasurement(_) => cfg!(feature = "energy"),
             Self::Air(_) => cfg!(feature = "air"),
-            Self::PositionAwareCover(_) => cfg!(feature = "covers"),
+            Self::PositionAwareCover(_) | Self::DoorLock => cfg!(feature = "covers"),
             Self::Button => cfg!(feature = "buttons"),
             Self::OnOffLight
             | Self::DimmableLight
@@ -393,6 +395,7 @@ impl Kind {
             Self::CumulativeImportedEnergy(_) | Self::CumulativeExportedEnergy(_) => 0x91,
             Self::Air(substance) => substance.cluster(),
             Self::PositionAwareCover(_) => 0x0102,
+            Self::DoorLock => 0x0101,
             Self::Contact | Self::WaterLeak => 0x0045,
             Self::SmokeAlarm | Self::CoAlarm => 0x005C,
             Self::Occupancy(_) => 0x0406,
@@ -445,6 +448,8 @@ pub struct EndpointFeatures {
     /// Thermostats with Thermostat User Interface Configuration, and
     /// whether they have its ScheduleProgrammingVisibility.
     pub thermostat_ui: BTreeMap<u16, bool>,
+    /// Door locks, as their interview found them.
+    pub door_locks: BTreeMap<u16, DoorLock>,
     /// Bridged UniqueID per endpoint. Without an entry it is the first 28
     /// characters of the instance ID followed by `-{endpoint:x}`.
     pub unique_ids: BTreeMap<u16, String>,
@@ -456,6 +461,15 @@ pub struct EndpointFeatures {
     /// Contact, leak and occupancy detectors that read false instead of
     /// failing when no value is known.
     pub false_when_unknown: std::collections::BTreeSet<u16>,
+}
+
+/// A Zigbee door lock as its interview found it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DoorLock {
+    /// LockType: ZCL's values are Matter's LockTypeEnum, 0 to 10.
+    pub lock_type: u8,
+    /// Whether it has the optional DoorState attribute: a door sensor.
+    pub door: bool,
 }
 
 /// What a Zigbee device says of its make and versions, in Matter's terms.
@@ -507,6 +521,7 @@ pub fn check_endpoints(kinds: &BTreeMap<u16, Kind>, features: &EndpointFeatures)
     ensure!(
         kinds.values().all(|kind| kind.available())
             && (cfg!(feature = "modes") || features.modes.is_empty())
+            && (cfg!(feature = "covers") || features.door_locks.is_empty())
             && (cfg!(feature = "radar") || features.radar.is_empty())
             && (cfg!(feature = "lighting") || features.lighting.is_empty())
             && (cfg!(feature = "battery") || features.batteries.is_empty())
@@ -757,6 +772,12 @@ pub fn check_endpoints(kinds: &BTreeMap<u16, Kind>, features: &EndpointFeatures)
                 |(id, k)| !matches!(k, Kind::AcVoltage(a) if features.voltages.get(id) != Some(a))
             ),
         "invalid voltage calibration"
+    );
+    ensure!(
+        features.door_locks.iter().all(|(id, l)| kinds.get(id) == Some(&Kind::DoorLock)
+            && l.lock_type <= 10)
+            && kinds.iter().all(|(id, k)| *k != Kind::DoorLock || features.door_locks.contains_key(id)),
+        "invalid door lock"
     );
     Ok(())
 }

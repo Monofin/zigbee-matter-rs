@@ -37,6 +37,8 @@ pub enum Operation {
     Fan(u8),
     /// A Thermostat User Interface Configuration setting: attribute, value.
     ThermostatUi { attribute: u16, value: u8 },
+    /// Lock (true) or unlock a door lock.
+    Lock(bool),
     Power(PowerCommand),
     Lighting(LightingCommand),
     ReadStartup { level: bool },

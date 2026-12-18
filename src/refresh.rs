@@ -13,6 +13,7 @@ pub enum Function {
     Fan,
     ThermostatUi,
     Multistate,
+    DoorLock,
     Power,
     Level,
     Cover,
@@ -32,6 +33,7 @@ pub fn startup(routes: &Routes) -> Vec<(u16, Function)> {
     work.extend(routes.fans.keys().map(|ep| (*ep, Function::Fan)));
     work.extend(routes.thermostat_ui.keys().map(|ep| (*ep, Function::ThermostatUi)));
     work.extend(routes.multistate.keys().map(|ep| (*ep, Function::Multistate)));
+    work.extend(routes.door_locks.keys().map(|ep| (*ep, Function::DoorLock)));
     for &ep in routes.power.keys() {
         work.push((
             ep,
@@ -99,6 +101,10 @@ pub async fn read(
         Function::Multistate => {
             let (peer, m) = &routes.multistate[&ep];
             crate::multistate::read(radio, directory, *peer, m, seq, until, other).await
+        }
+        Function::DoorLock => {
+            let (peer, lock) = routes.door_locks[&ep];
+            crate::door_lock::read(radio, directory, peer, lock, seq, until, other).await
         }
         Function::ThermostatUi => {
             let (peer, visibility) = routes.thermostat_ui[&ep];
@@ -314,6 +320,7 @@ pub fn reconcile(
                 Operation::Heat(_) => Function::Heat,
                 Operation::Fan(_) => Function::Fan,
                 Operation::ThermostatUi { .. } => Function::ThermostatUi,
+                Operation::Lock(_) => Function::DoorLock,
                 Operation::Power(_) => Function::Power,
                 Operation::Level(_) => Function::Level,
                 Operation::Color(_) => Function::Color,
@@ -549,6 +556,7 @@ pub fn affected(
             add(u32::from(crate::thermostat_ui::CLUSTER), &[u32::from(attribute)])
         }
         Operation::Power(_) => add(6, &[0]),
+        Operation::Lock(_) => add(0x0101, &[0]),
         Operation::Level(LevelCommand::Action { with_on_off, .. }) => {
             add(8, &[0, 1]);
             if with_on_off {

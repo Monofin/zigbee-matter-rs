@@ -11,6 +11,7 @@ use matter_api::{
 };
 use weft_im::Status;
 use weft_node::app::Effect;
+use weft_node::app::door_lock::DoorLockEffect;
 use weft_node::app::color::ColorEffect;
 use weft_node::app::window_covering::Motion;
 use weft_tlv::{Tag, Value};
@@ -421,6 +422,11 @@ pub fn effects(
                 Operation::Fan(f.mode)
             }
             Effect::Mode { cluster: 0x0050, mode } => Operation::SelectMode(mode),
+            // The node granted the operation; Zigbee locks have no
+            // unbolting.
+            Effect::DoorLock(DoorLockEffect::Operate { operation, .. }) => Operation::Lock(
+                operation == weft_node::app::door_lock::Operation::Lock,
+            ),
             // A Zigbee valve opens and closes with On/Off; the node keeps
             // the open duration and closes it when that runs out.
             Effect::Valve(m) => Operation::Power(if m.open {
@@ -696,6 +702,23 @@ mod identify_tests {
         let e = [Effect::Mode { cluster: 0x0050, mode: 2 }];
         let off = Identifies { physically: false, effects: false };
         assert!(matches!(effects(Kind::ModeSelect, &e, off, &|_, _| None).unwrap()[..], [Operation::SelectMode(2)]));
+    }
+
+    #[test]
+    fn a_granted_lock_operation_goes_to_the_lock() {
+        use weft_node::app::door_lock::Operation as Op;
+        let off = Identifies { physically: false, effects: false };
+        let e = |operation| {
+            [Effect::DoorLock(DoorLockEffect::Operate {
+                operation,
+                source: 7,
+                user: None,
+                credentials: vec![],
+                pin: None,
+            })]
+        };
+        assert!(matches!(effects(Kind::DoorLock, &e(Op::Lock), off, &|_, _| None).unwrap()[..], [Operation::Lock(true)]));
+        assert!(matches!(effects(Kind::DoorLock, &e(Op::Unlock), off, &|_, _| None).unwrap()[..], [Operation::Lock(false)]));
     }
 
     #[test]

@@ -126,6 +126,7 @@ composition! {
         versions: crate::Versions,
         wired: bool,
         thermostat_ui: bool,
+        door_locks: crate::DoorLock,
     }
     sets {
         lighting,

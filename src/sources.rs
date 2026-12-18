@@ -52,6 +52,8 @@ pub struct Routes {
     inputs: BTreeMap<u16, Kind>,
     /// Settable multistate servers, as Mode Select.
     pub multistate: BTreeMap<u16, ((u64, u8), crate::multistate::Multistate)>,
+    /// Door locks.
+    pub door_locks: BTreeMap<u16, ((u64, u8), matter_frontend::DoorLock)>,
     pub meters: BTreeMap<(u16, u32, u32), crate::meter::Probe>,
     pub features: matter_frontend::EndpointFeatures,
     pub identify_peers: BTreeMap<u16, (u64, u8)>,
@@ -76,6 +78,7 @@ impl Routes {
         let mut thermostat_ui = BTreeMap::new();
         let mut inputs = BTreeMap::new();
         let mut multistate = BTreeMap::new();
+        let mut door_locks = BTreeMap::new();
         let mut features = matter_frontend::EndpointFeatures::default();
         let mut measurement_peers = BTreeMap::new();
         let mut electrical_peers = BTreeMap::new();
@@ -152,8 +155,12 @@ impl Routes {
                         | Kind::SmokeAlarm
                         | Kind::CoAlarm
                         | Kind::Occupancy(_)
+                        | Kind::ModeSelect
+                        | Kind::DoorLock
                 )
-                || (s.kind == Kind::Illuminance && s.interview.is_some())
+                // A measurement with its interview: a standard server, or
+                // an Analog Input naming the quantity.
+                || (Kind::measurement(s.kind.cluster()) == Some(s.kind) && s.interview.is_some())
             {
                 let name = s
                     .interview
@@ -444,6 +451,13 @@ impl Routes {
                                     "interview did not establish the selected detector type"
                                 );
                             }
+                        }
+                        Kind::DoorLock => {
+                            let lock = crate::door_lock::classify(&report, &ep).ok_or_else(|| {
+                                anyhow::anyhow!("missing door lock evidence at network security")
+                            })?;
+                            features.door_locks.insert(s.matter_endpoint, lock);
+                            door_locks.insert(s.matter_endpoint, ((ieee, s.endpoint), lock));
                         }
                         // A settable Multistate Output or Value.
                         Kind::ModeSelect => {
@@ -865,6 +879,7 @@ impl Routes {
             thermostat_ui,
             inputs,
             multistate,
+            door_locks,
             meters,
             features,
             identify_peers,
@@ -967,6 +982,12 @@ impl Routes {
             && let Some((_, m)) = self.multistate.get(&id)
         {
             return crate::multistate::reports(id, m, body);
+        }
+        if cl == crate::door_lock::CLUSTER
+            && let Some(&id) = self.routes.get(&(ieee, ep, cl))
+            && let Some(&(_, lock)) = self.door_locks.get(&id)
+        {
+            return crate::door_lock::reports(id, lock, body);
         }
         if cl == crate::thermostat_ui::CLUSTER
             && let Some(&id) = self.routes.get(&(ieee, ep, cl))
