@@ -21,7 +21,7 @@ use weft_node::io::{
     LinuxPlatform, bind_matter, bind_mdns, interfaces_changed, recv_matter, send_all, sync_multicast,
     watch_interfaces,
 };
-use weft_node::runtime::{Config, ExposeError, FileStore, MdnsHost, Node, PeerDelivery};
+use weft_node::runtime::{ExposeError, FileStore, MdnsHost, Node, PeerDelivery};
 use weft_tlv::Value;
 
 type N = Node<FileStore>;
@@ -488,6 +488,8 @@ fn value(path: AttributePath, v: Option<i64>) -> Option<Value> {
         (0x0008, 0) if !(1..=254).contains(&v) => Value::Null,
         // OnLevel: 0xFF (and 0, which ZCL devices use alike) is null.
         (0x0008, 0x0011) if v == 0 || v == 0xFF => Value::Null,
+        // TargetPosition follows the commands the node took.
+        (0x0102, 0x000B | 0x000C) => return None,
         // StartUpColorTemperatureMireds: 0xFFFF is null.
         (0x0300, 0x4010) if v == 0xFFFF => Value::Null,
         // A color value the device gave out of its range.
@@ -520,14 +522,8 @@ pub async fn serve(
         host: weft_dnssd::matter::host_name(&mac).map_err(|e| anyhow!("host name: {e:?}"))?,
         addresses: iface.usable_addresses(),
     };
-    let mut cfg = Config::new(&ifname);
+    let mut cfg = endpoints::config(&ifname);
     cfg.port = settings.matter_port;
-    // Every light and outlet has a Groups cluster, which needs four
-    // memberships per fabric, and a fabric may use half of them
-    // (11.27.6.1): room for as many as the bridge can serve.
-    let memberships = u16::try_from(8 * matter_api::MAX_BRIDGED_ENDPOINTS).unwrap_or(u16::MAX);
-    cfg.group_limits.memberships = memberships;
-    cfg.group_limits.mcast_addrs = memberships;
     let matter = bind_matter(cfg.port).with_context(|| format!("UDP port {}", cfg.port))?;
     let mdns = bind_mdns(iface.index).with_context(|| format!("mDNS on {ifname}"))?;
     mdns.set_nonblocking(true)?;

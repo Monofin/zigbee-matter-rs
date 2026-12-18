@@ -6,12 +6,13 @@
 //! constraints. The checks here are the ones the backend's devices need
 //! beyond those, as the bridge made them on rs-matter.
 use matter_api::{
-    ColorCommand, ColorFeatures, Kind, LevelAction, LevelCommand, LightingCommand, Operation,
+    ColorCommand, ColorFeatures, CoverCommand, Kind, LevelAction, LevelCommand, LightingCommand, Operation,
     PowerCommand,
 };
 use weft_im::Status;
 use weft_node::app::Effect;
 use weft_node::app::color::ColorEffect;
+use weft_node::app::window_covering::Motion;
 use weft_tlv::{Tag, Value};
 
 const ON_OFF: u32 = 0x0006;
@@ -392,6 +393,13 @@ pub fn effects(kind: Kind, effects: &[Effect], identifies: Identifies) -> Result
             Effect::TriggerEffect { effect, .. } if identifies.physically && identifies.effects => {
                 Operation::IdentifyEffect(effect)
             }
+            Effect::WindowCovering(m) => Operation::Cover(match m {
+                Motion::Open => CoverCommand::Open,
+                Motion::Close => CoverCommand::Close,
+                Motion::Stop => CoverCommand::Stop,
+                Motion::Lift(p) => CoverCommand::Position(p),
+                Motion::Tilt(p) => CoverCommand::TiltPosition(p),
+            }),
             Effect::Color(ref c) => {
                 let features = features.ok_or(Status::UNSUPPORTED_CLUSTER)?;
                 Operation::Color(scene_color(features, c, IF_OFF).ok_or(Status::FAILURE)?)
@@ -489,6 +497,8 @@ pub fn written(cluster: u32, attribute: u32, value: &Value) -> Option<Operation>
             n => Some(u8v(n)?),
         })),
         (COLOR, 0x000F) => Operation::Color(ColorCommand::Options(u8v(n)?)),
+        // Window Covering Mode.
+        (0x0102, 0x0017) => Operation::Cover(CoverCommand::Mode(u8v(n)?)),
         (COLOR, 0x4010) => Operation::Color(ColorCommand::Startup(match n {
             None => None,
             n => Some(u16v(n)?),

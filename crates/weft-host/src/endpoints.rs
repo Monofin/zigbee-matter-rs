@@ -2,7 +2,7 @@
 //! description of them.
 use anyhow::{Context as _, Result, anyhow, bail};
 use matter_api::{
-    Battery, ColorFeatures, EndpointFeatures, Instance, Kind, Presentation, PrimaryCell, Technology,
+    Accuracy, Battery, ColorFeatures, CoverType, EndpointFeatures, Instance, Kind, Presentation, PrimaryCell, Technology,
 };
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,6 +13,8 @@ use weft_node::app::color as cc;
 use weft_node::app::level as lvl;
 use weft_node::app::on_off as oo;
 use weft_node::app::scenes;
+use weft_node::app::soil;
+use weft_node::app::window_covering as wc;
 use weft_node::app::identify::{self as idf, IdentifyType};
 use weft_node::app::measurement::{self as ms, Measure};
 use weft_node::app::occupancy as oc;
@@ -59,6 +61,18 @@ fn fit(s: &str, n: usize) -> String {
         end -= 1;
     }
     s[..end].to_string()
+}
+
+/// The node's configuration on network interface `interface`.
+pub fn config(interface: &str) -> weft_node::runtime::Config {
+    let mut cfg = weft_node::runtime::Config::new(interface);
+    // Every light, outlet and covering has a Groups cluster, which needs
+    // four memberships per fabric, and a fabric may use half of them
+    // (11.27.6.1): room for as many as the bridge can serve.
+    let memberships = u16::try_from(8 * matter_api::MAX_BRIDGED_ENDPOINTS).unwrap_or(u16::MAX);
+    cfg.group_limits.memberships = memberships;
+    cfg.group_limits.mcast_addrs = memberships;
+    cfg
 }
 
 /// The node's factory data: kept in `dir/factory.tlv`, made on the first
@@ -211,6 +225,43 @@ fn color(c: ColorFeatures) -> cc::Config {
     config
 }
 
+/// The Window Covering of a position-aware covering of type `t`: the axes
+/// the type moves, each position aware, and the Mode bits the device
+/// takes (all four when its interview did not narrow them).
+fn cover(t: CoverType, modes: Option<u8>) -> wc::Config {
+    let features = if t.combined() {
+        wc::feature::LF | wc::feature::PA_LF | wc::feature::TL | wc::feature::PA_TL
+    } else if t.tilt() {
+        wc::feature::TL | wc::feature::PA_TL
+    } else {
+        wc::feature::LF | wc::feature::PA_LF
+    };
+    wc::Config {
+        features,
+        covering_type: t as u8,
+        end_product_type: wc::end_product_type::UNKNOWN,
+        modes: modes.unwrap_or(0x0F),
+        percentages: true,
+        actuations: false,
+        safety_status: false,
+        encoder: false,
+    }
+}
+
+/// The Soil Measurement limits of a sensor whose accuracy is `a`: whole
+/// percents, its absolute error stated relative to the full range.
+fn soil(a: Accuracy) -> Result<soil::Config> {
+    let span = u64::try_from(a.maximum.max(1)).unwrap_or(100);
+    let (Ok(min), Ok(max)) = (u8::try_from(a.minimum), u8::try_from(a.maximum)) else {
+        bail!("soil moisture limits {a:?} are not percents");
+    };
+    let percent_max = u16::try_from(a.fixed_max.saturating_mul(10_000).div_ceil(span))
+        .ok()
+        .filter(|p| *p <= 1000)
+        .with_context(|| format!("soil moisture accuracy {a:?} is beyond 10%"))?;
+    Ok(soil::Config { min, max, percent_max, measured: true })
+}
+
 /// What endpoint `ep` of `kind` is on Matter: its application device type
 /// and the device behind it.
 fn device(ep: u16, kind: Kind, features: &EndpointFeatures) -> Result<((u32, u16), Device)> {
@@ -292,6 +343,19 @@ fn device(ep: u16, kind: Kind, features: &EndpointFeatures) -> Result<((u32, u16
             switched().with_level(level(lighting)).with_color(color(c)),
         ),
         Kind::Outlet => ((0x010A, 5), switched()),
+        // Window Covering (DEV 8.3): its moves go to the device, and its
+        // position is what the device reports. Groups is mandatory on an
+        // active (not sleepy) node.
+        Kind::PositionAwareCover(t) => (
+            (0x0202, 7),
+            Device::new()
+                .with_identify(identify(ep, features))
+                .with_groups(true)
+                .with_window_covering(cover(t, features.cover_mode_masks.get(&ep).copied()))
+                .following_reports(),
+        ),
+        // Soil Sensor (DEV 7.14).
+        Kind::SoilMoisture(a) => ((0x0045, 1), sensor().with_soil_measurement(soil(a)?)),
         Kind::DimmableOutlet => ((0x010B, 6), switched().with_level(level(lighting))),
         k => bail!("{k:?} is not served on Weft yet"),
     })
@@ -408,7 +472,7 @@ pub fn verify_restored_state(root: &Path, kinds: &std::collections::BTreeMap<u16
     let store = weft_node::runtime::MemoryStore(std::sync::Arc::new(std::sync::Mutex::new(state)));
     let node = Node::new(
         factory,
-        weft_node::runtime::Config::new("lo"),
+        config("lo"),
         store,
         None,
         std::time::Instant::now(),
@@ -416,4 +480,105 @@ pub fn verify_restored_state(root: &Path, kinds: &std::collections::BTreeMap<u16
     .map_err(|e| anyhow!("restored node state: {e}"))?;
     let n = node.core().fabrics.len();
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    /// Exposes each kind on a node, as the bridge would, and returns the
+    /// ones the node refused.
+    fn refused(kinds: &[(u16, Kind)], features: &EndpointFeatures) -> Vec<String> {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("weft-host-test-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = Instance {
+            instance_id: "0123456789abcdef0123456789abcdef",
+            passcode: 20202021,
+            discriminator: 3840,
+            matter_port: 5540,
+            freshness: std::time::Duration::from_secs(3600),
+            bridge_name: "Test bridge",
+        };
+        let factory = factory(&settings, &dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = weft_node::runtime::MemoryStore(std::sync::Arc::new(std::sync::Mutex::new(None)));
+        let mut node = Node::new(
+            factory,
+            config("lo"),
+            store,
+            None,
+            std::time::Instant::now(),
+        )
+        .unwrap();
+        let aggregator = Endpoint {
+            device_types: vec![AGGREGATOR],
+            full_family: true,
+            ..Default::default()
+        };
+        let parent = node.expose(AGGREGATOR_KEY, aggregator, std::time::Instant::now()).unwrap();
+        let mut out = Vec::new();
+        for &(ep, kind) in kinds {
+            let r = endpoint(&node, parent, ep, kind, features, settings.instance_id)
+                .and_then(|e| {
+                    node.expose(&key(ep), e, std::time::Instant::now())
+                        .map_err(|e| anyhow!("{e:?}"))
+                });
+            if let Err(e) = r {
+                out.push(format!("{ep} {kind:?}: {e:#}"));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn serves_the_bridge_kinds() {
+        let mut features = EndpointFeatures::default();
+        for ep in 2..=7 {
+            features.lighting.insert(ep);
+            features.identification.insert(ep, Presentation::LightOutput);
+            features.identification_effects.insert(ep);
+        }
+        features.identification.insert(9, Presentation::Actuator);
+        let limits = matter_api::ColorLimits { min_mireds: 153, max_mireds: 454 };
+        let kinds = [
+            (2, Kind::OnOffLight),
+            (3, Kind::DimmableLight),
+            (4, Kind::ColorTemperatureLight(limits)),
+            (
+                5,
+                Kind::ExtendedColorLight(ColorFeatures {
+                    hue_saturation: true,
+                    enhanced_hue: true,
+                    xy: true,
+                    temperature: Some(limits),
+                    startup_temperature: true,
+                }),
+            ),
+            (6, Kind::Outlet),
+            (7, Kind::DimmableOutlet),
+            (8, Kind::SoilMoisture(Accuracy { minimum: 0, maximum: 100, fixed_max: 5 })),
+            (9, Kind::PositionAwareCover(CoverType::Drapery)),
+            (10, Kind::WaterLeak),
+            (11, Kind::Button),
+        ];
+        let _: BTreeMap<u16, Kind> = kinds.into_iter().collect();
+        assert_eq!(refused(&kinds, &features), Vec::<String>::new());
+    }
+
+    #[test]
+    fn roller_shades() {
+        let features = EndpointFeatures::default();
+        let kinds = [
+            (2, Kind::PositionAwareCover(CoverType::RollerShade)),
+            (3, Kind::PositionAwareCover(CoverType::TiltBlindLiftAndTilt)),
+            (4, Kind::PositionAwareCover(CoverType::Shutter)),
+        ];
+        // Weft refuses Type Rollershade with Lift only (asked about it:
+        // the bridge served roller shades so on rs-matter).
+        let r = refused(&kinds, &features);
+        assert!(r.len() == 1 && r[0].starts_with("2 "), "{r:?}");
+    }
 }

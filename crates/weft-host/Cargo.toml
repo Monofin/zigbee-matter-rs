@@ -7,7 +7,7 @@ license = "MIT OR Apache-2.0"
 description = "Serves the bridge's endpoints (matter-api) as a Matter bridge on Weft"
 
 [dependencies]
-matter-api = { path = "../matter-api", features = ["measurements", "buttons", "battery", "lighting"] }
+matter-api = { path = "../matter-api", features = ["measurements", "buttons", "battery", "lighting", "covers"] }
 weft-node = { git = "https://github.com/Monofin/weft", rev = "d81aedc6f4203f52970569458a04d7384c2981fe" }
 weft-im = { git = "https://github.com/Monofin/weft", rev = "d81aedc6f4203f52970569458a04d7384c2981fe" }
 weft-tlv = { git = "https://github.com/Monofin/weft", rev = "d81aedc6f4203f52970569458a04d7384c2981fe" }
