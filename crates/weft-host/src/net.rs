@@ -6,17 +6,18 @@ use matter_api::{
     Updates,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
+use std::net::Ipv6Addr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{Notify, mpsc, watch};
-use weft_dnssd::Destination;
-use weft_dnssd::responder::{MDNS_GROUP_V6, MDNS_PORT};
 use weft_im::engine::model::Endpoint;
 use weft_node::app::switch as sw;
 use weft_node::factory::FactoryData;
-use weft_node::io::{LinuxPlatform, bind_matter, bind_mdns, watch_interfaces};
+use weft_node::io::{
+    LinuxPlatform, bind_matter, bind_mdns, interfaces_changed, recv_matter, send_all, sync_multicast,
+    watch_interfaces,
+};
 use weft_node::runtime::{Config, ExposeError, FileStore, MdnsHost, Node};
 use weft_tlv::Value;
 
@@ -220,33 +221,6 @@ fn give(node: &mut N, key: &[u8], path: AttributePath, v: Option<i64>, now: Inst
     }
 }
 
-fn send_all(node: &mut N, matter: &UdpSocket, mdns: &UdpSocket, index: u32) {
-    // A datagram the network refuses is lost as it would be on the wire;
-    // MRP retransmits what needs it.
-    while let Some(t) = node.poll_transmit() {
-        let _ = matter.send_to(&t.data, t.to);
-    }
-    while let Some(t) = node.poll_mdns_transmit() {
-        let to = match t.to {
-            Destination::Multicast => SocketAddr::V6(SocketAddrV6::new(MDNS_GROUP_V6, MDNS_PORT, 0, index)),
-            Destination::Unicast(a) => a,
-        };
-        let _ = mdns.send_to(&t.data, to);
-    }
-}
-
-fn sync_multicast(matter: &UdpSocket, index: u32, joined: &mut BTreeSet<Ipv6Addr>, want: &BTreeSet<Ipv6Addr>) {
-    for a in joined.difference(want) {
-        let _ = matter.leave_multicast_v6(a, index);
-    }
-    for a in want.difference(joined) {
-        if let Err(e) = matter.join_multicast_v6(a, index) {
-            eprintln!("Matter: joining group address {a}: {e}");
-        }
-    }
-    *joined = want.clone();
-}
-
 #[allow(clippy::too_many_arguments)]
 pub async fn serve(
     settings: Instance<'_>,
@@ -335,7 +309,7 @@ pub async fn serve(
     let mut joined = BTreeSet::new();
     let mut buf = vec![0u8; 9000];
     loop {
-        send_all(&mut node, matter.get_ref(), mdns.get_ref(), index);
+        send_all(&mut node, matter.get_ref(), Some((mdns.get_ref(), index)));
         let want: BTreeSet<Ipv6Addr> = node.multicast_addresses().into_iter().collect();
         if want != joined {
             sync_multicast(matter.get_ref(), index, &mut joined, &want);
@@ -358,12 +332,9 @@ pub async fn serve(
             match &links {
                 Some(l) => {
                     let mut g = l.readable().await?;
-                    // Empty the netlink socket: what changed is read again
-                    // from the interfaces.
-                    let mut b = [0u8; 8192];
-                    while nix_recv(l.get_ref(), &mut b) {}
+                    let changed = interfaces_changed(l.get_ref());
                     g.clear_ready();
-                    Ok::<_, std::io::Error>(())
+                    Ok::<_, std::io::Error>(changed)
                 }
                 None => std::future::pending().await,
             }
@@ -372,8 +343,8 @@ pub async fn serve(
             r = matter.readable() => {
                 let mut g = r?;
                 loop {
-                    match g.get_inner().recv_from(&mut buf) {
-                        Ok((n, from)) => node.receive(&buf[..n], from, Instant::now())?,
+                    match recv_matter(g.get_inner(), &mut buf) {
+                        Ok((n, from, to)) => node.receive_at(&buf[..n], from, to, Instant::now())?,
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => { g.clear_ready(); break; }
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                         // ICMP errors of earlier sends surface here on Linux.
@@ -394,8 +365,9 @@ pub async fn serve(
                 }
             }
             r = links_ready => {
-                r?;
-                node.network_interfaces_changed(Instant::now())?;
+                if r? {
+                    node.network_interfaces_changed(Instant::now())?;
+                }
             }
             () = sleep => {}
             r = rx.changed() => {
@@ -420,7 +392,7 @@ pub async fn serve(
             }
             () = stop.notified() => {
                 node.shut_down(Instant::now())?;
-                send_all(&mut node, matter.get_ref(), mdns.get_ref(), index);
+                send_all(&mut node, matter.get_ref(), Some((mdns.get_ref(), index)));
                 return Ok(());
             }
         }
@@ -434,10 +406,3 @@ pub async fn serve(
     }
 }
 
-/// Reads one message from a non-blocking socket; whether there was one.
-fn nix_recv(fd: &std::os::fd::OwnedFd, buf: &mut [u8]) -> bool {
-    use std::os::fd::AsRawFd;
-    // SAFETY: a plain read into a buffer we own, on a descriptor we own.
-    let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-    n > 0
-}
