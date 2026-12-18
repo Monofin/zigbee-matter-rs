@@ -60,6 +60,8 @@ enum Purpose {
     Startup,
     /// The setpoints and SystemMode the thermostat is to use.
     Thermostat,
+    /// The mode the fan is to run in.
+    Fan,
     /// Identify.
     Identify,
 }
@@ -265,6 +267,16 @@ impl Bridge {
         let r = match path.1 {
             // Power Source.
             0x002F => node.set_power_source(&s.key, path.2, value, now),
+            // A fan with modes only runs at its mode's share of full speed.
+            0x0202 if path.2 == 0 => node.report_attribute(&s.key, path.1, path.2, value, now).and_then(|()| {
+                match (s.kind, v.and_then(|m| u8::try_from(m).ok())) {
+                    (Kind::Fan(seq), Some(m)) => match endpoints::fan_percent(seq, m) {
+                        Some(p) => node.report_attribute(&s.key, 0x0202, 3, Value::Unsigned(p.into()), now),
+                        None => Ok(()),
+                    },
+                    _ => Ok(()),
+                }
+            }),
             _ => node.report_attribute(&s.key, path.1, path.2, value, now),
         };
         if let Err(e) = r
@@ -356,6 +368,12 @@ impl Bridge {
                     self.give(node, path, v, now, now);
                 }
             }
+            // The fan runs in the mode it ran in.
+            Purpose::Fan if outcome.is_err() => {
+                if let Some(v) = self.given.remove(&(job.ep, 0x0202, 0)) {
+                    self.give(node, (job.ep, 0x0202, 0), v, now, now);
+                }
+            }
             // The device holds the setpoints and mode it held.
             Purpose::Thermostat if outcome.is_err() => {
                 for a in [0x11, 0x12, 0x13, 0x14, 0x1C] {
@@ -437,6 +455,20 @@ impl Bridge {
             Effect::TriggerEffect { effect, .. } if i.physically && i.effects => {
                 (Purpose::Identify, Operation::IdentifyEffect(effect))
             }
+            Effect::Fan(ref f) => {
+                let given = &self.given;
+                let ops = commands::effects(s.kind, &[Effect::Fan(*f)], i, &|cl, a| {
+                    given.get(&(ep, cl, a)).copied().flatten()
+                })
+                .unwrap_or_default();
+                if ops.is_empty() {
+                    return;
+                }
+                return self.advance(
+                    node,
+                    Job { ep, purpose: Purpose::Fan, ops: VecDeque::from(ops), permit: None, waiting: None },
+                );
+            }
             Effect::Thermostat(ref t) => {
                 let given = &self.given;
                 let ops = commands::thermostat(t, &|a| given.get(&(ep, 0x0201, a)).copied().flatten());
@@ -512,9 +544,10 @@ fn value(path: AttributePath, v: Option<i64>, received: Instant, now: Instant) -
     Some(match (path.1, path.2) {
         // Thermostat temperatures, setpoints, limits and deadband are signed;
         // ControlSequenceOfOperation and the absolute limits are the node's.
-        // LocalTemperatureCalibration is not served (see endpoints).
-        (0x0201, 0x0003..=0x0006 | 0x0010 | 0x001B) => return None,
-        (0x0201, 0x0000 | 0x0001 | 0x0011..=0x0019) => Value::Signed(v),
+        // Thermostat: the node keeps the setpoint limits it was given; PI
+        // demand is deprecated (ThermostatRunningState carries it).
+        (0x0201, 0x0003..=0x0008 | 0x001B) => return None,
+        (0x0201, 0x0000 | 0x0001 | 0x0010 | 0x0011..=0x0019) => Value::Signed(v),
         // Electrical Power Measurement readings are signed.
         (0x0090, _) => Value::Signed(v),
         // Cumulative energy, as read at the moment the device answered.

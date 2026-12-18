@@ -14,6 +14,7 @@ use weft_node::app::level as lvl;
 use weft_node::app::on_off as oo;
 use weft_node::app::scenes;
 use weft_node::app::soil;
+use weft_node::app::fan_control as fc;
 use weft_node::app::thermostat as th;
 use weft_node::app::window_covering as wc;
 use weft_node::app::accuracy::{self as acc, measurement_type as mt};
@@ -442,9 +443,16 @@ fn thermostat(c: ThermostatCapabilities, deadband: Option<i8>) -> Result<th::Con
     if c.running_state {
         attributes.insert(THERMOSTAT_RUNNING_STATE);
     }
-    // LocalTemperatureCalibration and PI demand wait on Weft: the node adds
-    // its calibration to the temperature a Zigbee thermostat has already
-    // calibrated, and takes no PI demand from the device.
+    // The Zigbee thermostat calibrates its own LocalTemperature; the node
+    // passes the writes on and shows what the device applied. PI demand is
+    // deprecated in Matter 1.6.1; ThermostatRunningState carries it.
+    let calibration = match c.calibration {
+        Some(r) if r.valid() => {
+            attributes.insert(LOCAL_TEMPERATURE_CALIBRATION);
+            (r.minimum as i8, r.maximum as i8)
+        }
+        _ => (0, 0),
+    };
     let limits = |l: Option<matter_api::HeatLimits>, d: (i16, i16)| {
         l.map(|l| (l.minimum, l.maximum)).unwrap_or(d)
     };
@@ -461,10 +469,11 @@ fn thermostat(c: ThermostatCapabilities, deadband: Option<i8>) -> Result<th::Con
         } else {
             base.deadband
         },
-        calibration: (0, 0),
+        calibration,
         presets: None,
         schedules: None,
         max_suggestions: 0,
+        calibrated_by_thing: true,
     })
 }
 
@@ -582,9 +591,18 @@ fn device(ep: u16, kind: Kind, features: &EndpointFeatures) -> Result<(Vec<(u32,
         | Kind::ElectricalMeasurement(_)
         | Kind::CumulativeImportedEnergy(_)
         | Kind::CumulativeExportedEnergy(_) => (ELECTRICAL_SENSOR, Device::new()),
-        // Waiting on Weft: Fan Control, the Concentration Measurement
+        // Waiting on Weft: the Concentration Measurement
         // clusters with Air Quality, Mode Select, and manufacturer clusters.
-        Kind::Fan(_) | Kind::Air(_) | Kind::ModeSelect | Kind::DeviceConfiguration(_) => {
+        // Fan (DEV 9.2): the Zigbee fan's modes; it has no speeds of its own.
+        Kind::Fan(sequence) => (
+            (0x002B, 3),
+            Device::new()
+                .with_identify(identify(ep, features))
+                .with_groups(true)
+                .with_fan_control(fc::Config::new(sequence.wire()))
+                .following_reports(),
+        ),
+        Kind::Air(_) | Kind::ModeSelect | Kind::DeviceConfiguration(_) => {
             bail!("{kind:?} is not served on Weft yet (Weft gap)")
         }
     };
@@ -655,6 +673,24 @@ fn common_designation(c: PrimaryCell) -> Option<u64> {
         PrimaryCell::Cr123a => 0x1D,
         PrimaryCell::Cr2 => 0x1E,
     })
+}
+
+/// The speed, as a percent, a fan that has only modes runs at in `mode`:
+/// each of its speeds an equal share, highest at 100.
+pub fn fan_percent(sequence: matter_api::FanSequence, mode: u8) -> Option<u8> {
+    use matter_api::FanSequence::*;
+    let speeds: &[u8] = match sequence {
+        LowMediumHigh | LowMediumHighAuto => &[1, 2, 3],
+        LowHigh | LowHighAuto => &[1, 3],
+        OnAuto => &[3],
+    };
+    match mode {
+        0 => Some(0),
+        m => speeds
+            .iter()
+            .position(|s| *s == m)
+            .map(|i| (100 * (i + 1) / speeds.len()) as u8),
+    }
 }
 
 /// The Power Source values of a wired device: active, mains or DC.
@@ -980,7 +1016,12 @@ mod tests {
         };
         let mut features = EndpointFeatures::default();
         features.deadbands.insert(3, 20);
-        let kinds = [(2, Kind::HeatThermostat(heat)), (3, Kind::Thermostat(full))];
+        let kinds = [
+            (2, Kind::HeatThermostat(heat)),
+            (3, Kind::Thermostat(full)),
+            (4, Kind::Fan(matter_api::FanSequence::LowMediumHighAuto)),
+            (5, Kind::Fan(matter_api::FanSequence::OnAuto)),
+        ];
         assert_eq!(refused(&kinds, &features), Vec::<String>::new());
         // Auto without the device's deadband is refused, not guessed.
         assert_eq!(refused(&[(3, Kind::Thermostat(full))], &EndpointFeatures::default()).len(), 1);

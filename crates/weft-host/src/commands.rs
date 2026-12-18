@@ -413,6 +413,13 @@ pub fn effects(
                 ops.extend(thermostat(t, &|a| current(0x0201, a)));
                 continue;
             }
+            // A Zigbee fan takes a mode, nothing finer.
+            Effect::Fan(ref f) => {
+                if current(0x0202, 0) == Some(i64::from(f.mode)) {
+                    continue;
+                }
+                Operation::Fan(f.mode)
+            }
             _ => continue,
         });
     }
@@ -519,10 +526,11 @@ pub fn written(cluster: u32, attribute: u32, value: &Value) -> Option<Operation>
         Value::Unsigned(n) => i16::try_from(*n).ok(),
         _ => None,
     };
-    // Thermostat user setpoint limits and deadband. Setpoints and
-    // SystemMode come as the thermostat's effect.
+    // Thermostat calibration, which the device applies, user setpoint
+    // limits and deadband. Setpoints and SystemMode come as the
+    // thermostat's effect.
     if cluster == 0x0201 {
-        return matches!(attribute, 0x0015..=0x0019).then(|| {
+        return matches!(attribute, 0x0010 | 0x0015..=0x0019).then(|| {
             signed(value).map(|value| {
                 Operation::Heat(HeatCommand::Attribute { attribute: attribute as u16, value })
             })
@@ -708,5 +716,9 @@ mod thermostat_tests {
             Some(Operation::Heat(HeatCommand::Attribute { attribute: 0x15, value: 700 }))
         ));
         assert!(written(0x0201, 0x12, &Value::Signed(2100)).is_none());
+        assert!(matches!(
+            written(0x0201, 0x10, &Value::Signed(-5)),
+            Some(Operation::Heat(HeatCommand::Attribute { attribute: 0x10, value: -5 }))
+        ));
     }
 }
