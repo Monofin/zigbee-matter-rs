@@ -2,7 +2,6 @@
 #![recursion_limit = "256"]
 mod air;
 mod alive;
-mod analog;
 mod battery;
 mod cache;
 mod catalogue;
@@ -15,6 +14,7 @@ mod emulation;
 mod fan;
 mod identification;
 mod identity;
+mod inputs;
 mod inventory;
 mod lighting;
 mod logging;

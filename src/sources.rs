@@ -49,7 +49,7 @@ pub struct Routes {
     /// Thermostats' display settings, and whether ScheduleProgrammingVisibility is there.
     pub thermostat_ui: BTreeMap<u16, ((u64, u8), bool)>,
     /// Measurements an Analog Input gives, by Matter endpoint.
-    analog: BTreeMap<u16, Kind>,
+    inputs: BTreeMap<u16, Kind>,
     pub meters: BTreeMap<(u16, u32, u32), crate::meter::Probe>,
     pub features: matter_frontend::EndpointFeatures,
     pub identify_peers: BTreeMap<u16, (u64, u8)>,
@@ -72,7 +72,7 @@ impl Routes {
         let mut thermostats = BTreeMap::new();
         let mut fans = BTreeMap::new();
         let mut thermostat_ui = BTreeMap::new();
-        let mut analog = BTreeMap::new();
+        let mut inputs = BTreeMap::new();
         let mut features = matter_frontend::EndpointFeatures::default();
         let mut measurement_peers = BTreeMap::new();
         let mut electrical_peers = BTreeMap::new();
@@ -122,7 +122,7 @@ impl Routes {
             );
             let mut motion_cluster = None;
             let mut lux_cluster = None;
-            let mut analog_cluster = None;
+            let mut input_cluster = None;
             let mut button_cluster = None;
             let mut profile = 0x0104;
             let cluster = if s.tuya.is_some()
@@ -379,10 +379,19 @@ impl Routes {
                                 );
                             }
                         }
-                        Kind::Air(substance) => ensure!(
-                            crate::air::supported(substance, &ep, maker, model),
-                            "interview did not establish the air measurement or its wire unit"
-                        ),
+                        Kind::Air(substance) => {
+                            if let Some(cluster) = crate::inputs::source(&report, &ep, s.kind)
+                                .filter(|_| !crate::air::supported(substance, &ep, maker, model))
+                            {
+                                input_cluster = Some(cluster);
+                                inputs.insert(s.matter_endpoint, s.kind);
+                            } else {
+                                ensure!(
+                                    crate::air::supported(substance, &ep, maker, model),
+                                    "interview did not establish the air measurement or its wire unit"
+                                );
+                            }
+                        }
                         Kind::Contact | Kind::WaterLeak | Kind::Occupancy(_) => {
                             ensure!(
                                 s.phase == crate::meter::Phase::A
@@ -411,6 +420,11 @@ impl Routes {
                                         s.motion_hold_seconds,
                                     )?,
                                 )?;
+                            } else if let Some(cluster) = crate::inputs::source(&report, &ep, s.kind)
+                                .filter(|_| !servers.contains(&zigbee_devices::ias::CLUSTER))
+                            {
+                                input_cluster = Some(cluster);
+                                inputs.insert(s.matter_endpoint, s.kind);
                             } else {
                                 let cluster = if matches!(s.kind, Kind::Occupancy(_)) {
                                     0x0406
@@ -638,10 +652,10 @@ impl Routes {
                         // Without the standard server, an Analog Input whose
                         // ApplicationType names this quantity.
                         kind if !servers.contains(&u16::try_from(kind.cluster())?)
-                            && crate::analog::measurement(&report, &ep) == Some(kind) =>
+                            && crate::inputs::measurement(&report, &ep) == Some(kind) =>
                         {
-                            analog_cluster = Some(crate::analog::CLUSTER);
-                            analog.insert(s.matter_endpoint, kind);
+                            input_cluster = Some(crate::inputs::ANALOG);
+                            inputs.insert(s.matter_endpoint, kind);
                         }
                         _ => ensure!(
                             servers.contains(&u16::try_from(s.kind.cluster())?),
@@ -659,8 +673,10 @@ impl Routes {
                         Kind::CumulativeImportedEnergy(_) | Kind::CumulativeExportedEnergy(_) => {
                             zigbee_devices::metering::METERING
                         }
-                        Kind::Air(substance) => substance.cluster() as u16,
-                        Kind::Contact | Kind::WaterLeak => zigbee_devices::ias::CLUSTER,
+                        Kind::Air(substance) => input_cluster.unwrap_or(substance.cluster() as u16),
+                        Kind::Contact | Kind::WaterLeak => {
+                            input_cluster.unwrap_or(zigbee_devices::ias::CLUSTER)
+                        }
                         Kind::Occupancy(_) => motion_cluster.unwrap_or(0x0406),
                         Kind::Illuminance => lux_cluster.unwrap_or(0x0400),
                         Kind::PositionAwareCover(_) => 0x0102,
@@ -671,7 +687,7 @@ impl Routes {
                         | Kind::DimmableOutlet
                         | Kind::DimmableLight
                         | Kind::Outlet => 6,
-                        _ => match analog_cluster {
+                        _ => match input_cluster {
                             Some(cluster) => cluster,
                             None => u16::try_from(s.kind.cluster())?,
                         },
@@ -820,7 +836,7 @@ impl Routes {
             thermostats,
             fans,
             thermostat_ui,
-            analog,
+            inputs,
             meters,
             features,
             identify_peers,
@@ -993,13 +1009,18 @@ impl Routes {
         {
             return None;
         }
-        if cl == crate::analog::CLUSTER {
-            let kind = *self.analog.get(&id)?;
+        if matches!(cl, crate::inputs::ANALOG | crate::inputs::BINARY) {
+            let kind = *self.inputs.get(&id)?;
             let Payload::ReportAttributes(attrs) = Payload::decode(f).ok()? else {
                 return None;
             };
-            let a = attrs.iter().find(|a| a.id == crate::analog::PRESENT_VALUE)?;
-            let value = crate::analog::value(kind, a.value.data_type().id(), a.value.as_bytes())?;
+            let a = attrs.iter().find(|a| a.id == crate::inputs::PRESENT_VALUE)?;
+            let (ty, bytes) = (a.value.data_type().id(), a.value.as_bytes());
+            let value = if cl == crate::inputs::ANALOG {
+                crate::inputs::value(kind, ty, bytes)?
+            } else {
+                crate::inputs::state(kind, ty, bytes)?
+            };
             return Some(((id, kind.cluster(), 0), value));
         }
         let kind = match self.kinds[&id] {

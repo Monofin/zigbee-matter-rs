@@ -968,6 +968,12 @@ pub(crate) async fn interview(
         {
             use zigbee_devices::basic_io::{PRESENT, probe};
             t.read(link, d.profile, ep, cluster, probe(cluster)).await?;
+            // Every Basic I/O cluster's ApplicationType (ZCL 3.14.11.19)
+            // says what it is for; the shared probe reads it for analog
+            // clusters only.
+            if !probe(cluster).contains(&0x0100) {
+                t.read(link, d.profile, ep, cluster, &[0x0100]).await?;
+            }
             let query = zigbee_zcl::discovery::Discover {
                 start: PRESENT,
                 maximum: 1,
