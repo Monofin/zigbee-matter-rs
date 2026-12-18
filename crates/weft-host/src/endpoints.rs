@@ -10,6 +10,7 @@ use weft_im::engine::model::Endpoint;
 use weft_im::model::cluster::InstanceConfig;
 use weft_node::app::air_quality as aq;
 use weft_node::app::boolean_state as bs;
+use weft_node::app::boolean_state_configuration as bsc;
 use weft_node::app::mode_select as mode;
 use weft_node::app::concentration as cm;
 use weft_node::app::ui_configuration as ui;
@@ -541,10 +542,27 @@ fn device(ep: u16, kind: Kind, features: &EndpointFeatures) -> Result<(Vec<(u32,
                 ..Default::default()
             }),
         ),
-        Kind::Occupancy(t) => (
-            (0x0107, 4),
-            sensor().with_occupancy(occupancy(t, features.radar.get(&ep).copied())),
-        ),
+        // A radar's sensitivity is a Boolean State Configuration on the
+        // same endpoint (DEV 7.3); the sensor reports the level it uses,
+        // and a written level goes to it.
+        Kind::Occupancy(t) => {
+            let radar = features.radar.get(&ep).copied();
+            let mut d = sensor().with_occupancy(occupancy(t, radar));
+            if let Some(r) = radar {
+                d = d
+                    .with_boolean_state_configuration(bsc::Config {
+                        trigger: bsc::Trigger::Occupied,
+                        sensitivity: Some(bsc::Sensitivity {
+                            levels: r.sensitivity_levels,
+                            default: 0,
+                            serve_default: false,
+                        }),
+                        ..bsc::Config::default()
+                    })
+                    .following_reports();
+            }
+            ((0x0107, 4), d)
+        }
         // Generic Switch (DEV 6.6): the momentary features the bridge
         // served on rs-matter, MS|MSR|MSL|MSM.
         Kind::Button => (
@@ -770,17 +788,6 @@ pub fn battery_values(b: Battery) -> Vec<(u32, weft_tlv::Value)> {
     v
 }
 
-/// Fails for an endpoint with parts this host does not serve yet, so none
-/// is silently left out.
-fn unserved(ep: u16, f: &EndpointFeatures) -> Result<()> {
-    let parts = [
-        ("radar sensitivity (Weft gap: Boolean State Configuration)", f.radar.contains_key(&ep)),
-    ];
-    let missing: Vec<&str> = parts.iter().filter(|p| p.1).map(|p| p.0).collect();
-    anyhow::ensure!(missing.is_empty(), "{} not served on Weft yet", missing.join(", "));
-    Ok(())
-}
-
 fn types_metered(e: &Endpoint) -> bool {
     e.device_types.contains(&ELECTRICAL_SENSOR)
 }
@@ -794,7 +801,6 @@ pub fn endpoint<St: Store>(
     features: &EndpointFeatures,
     instance_id: &str,
 ) -> Result<Endpoint> {
-    unserved(ep, features)?;
     let (device_types, device) = device(ep, kind, features)?;
     let (_, clusters) = node
         .device(device)
@@ -1005,7 +1011,15 @@ mod tests {
             (12, Kind::Air(matter_api::AirSubstance::CarbonDioxide)),
             (13, Kind::Air(matter_api::AirSubstance::Pm25Mass)),
             (14, Kind::ModeSelect),
+            (15, Kind::Occupancy(Technology::Radar)),
         ];
+        features.radar.insert(
+            15,
+            matter_api::radar::Settings {
+                sensitivity_levels: 3,
+                hold_time: Some(matter_api::radar::HoldLimits { minimum: 1, maximum: 1800, default: 30 }),
+            },
+        );
         features.modes.insert(
             14,
             matter_api::modes::Definition {
