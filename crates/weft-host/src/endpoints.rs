@@ -10,6 +10,7 @@ use weft_im::engine::model::Endpoint;
 use weft_im::model::cluster::InstanceConfig;
 use weft_node::app::air_quality as aq;
 use weft_node::app::boolean_state as bs;
+use weft_node::app::mode_select as mode;
 use weft_node::app::concentration as cm;
 use weft_node::app::ui_configuration as ui;
 use weft_node::app::color as cc;
@@ -636,7 +637,19 @@ fn device(ep: u16, kind: Kind, features: &EndpointFeatures) -> Result<(Vec<(u32,
             }
             ((0x002C, 1), d)
         }
-        Kind::ModeSelect | Kind::DeviceConfiguration(_) => {
+        // Mode Select (DEV 11.1): the device's modes, numbered by their
+        // place in its list; it reports the one it is in.
+        Kind::ModeSelect => {
+            let d = features.modes.get(&ep).context("a mode select endpoint needs its modes")?;
+            let labels: Vec<&str> = d.labels.iter().map(String::as_str).collect();
+            (
+                (0x0027, 1),
+                Device::new()
+                    .with_mode_select(mode::Config::new(&d.description, &labels))
+                    .following_reports(),
+            )
+        }
+        Kind::DeviceConfiguration(_) => {
             bail!("{kind:?} is not served on Weft yet (Weft gap)")
         }
     };
@@ -762,7 +775,6 @@ pub fn battery_values(b: Battery) -> Vec<(u32, weft_tlv::Value)> {
 fn unserved(ep: u16, f: &EndpointFeatures) -> Result<()> {
     let parts = [
         ("radar sensitivity (Weft gap: Boolean State Configuration)", f.radar.contains_key(&ep)),
-        ("mode select", f.modes.contains_key(&ep)),
     ];
     let missing: Vec<&str> = parts.iter().filter(|p| p.1).map(|p| p.0).collect();
     anyhow::ensure!(missing.is_empty(), "{} not served on Weft yet", missing.join(", "));
@@ -992,7 +1004,15 @@ mod tests {
             (11, Kind::Button),
             (12, Kind::Air(matter_api::AirSubstance::CarbonDioxide)),
             (13, Kind::Air(matter_api::AirSubstance::Pm25Mass)),
+            (14, Kind::ModeSelect),
         ];
+        features.modes.insert(
+            14,
+            matter_api::modes::Definition {
+                description: "Power-on behaviour".into(),
+                labels: vec!["Off".into(), "On".into(), "Previous".into()],
+            },
+        );
         use matter_api::AirSubstance::*;
         features.concentrations.insert(
             12,

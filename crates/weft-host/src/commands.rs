@@ -420,6 +420,7 @@ pub fn effects(
                 }
                 Operation::Fan(f.mode)
             }
+            Effect::Mode { cluster: 0x0050, mode } => Operation::SelectMode(mode),
             _ => continue,
         });
     }
@@ -680,6 +681,13 @@ mod identify_tests {
         let off = Identifies { physically: false, effects: false };
         assert!(matches!(effects(Kind::OnOffLight, &e, on, &|_, _| None).unwrap()[..], [Operation::Identify(3)]));
         assert!(effects(Kind::OnOffLight, &e, off, &|_, _| None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_mode_change_goes_to_the_device() {
+        let e = [Effect::Mode { cluster: 0x0050, mode: 2 }];
+        let off = Identifies { physically: false, effects: false };
+        assert!(matches!(effects(Kind::ModeSelect, &e, off, &|_, _| None).unwrap()[..], [Operation::SelectMode(2)]));
     }
 }
 
