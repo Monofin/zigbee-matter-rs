@@ -287,52 +287,9 @@ fn record(subject: Subject, measure: Measure, micros: u64, failed: bool, detail:
     });
 }
 
-/// The transport's observer: a reliable message to a controller was
-/// acknowledged, or given up on.
-pub fn on_delivery(d: &rs_matter::transport::stats::Delivery) {
-    // Only operational (CASE) sessions name a controller.
-    let Some(node) = d.peer_node_id.filter(|_| d.fab_idx != 0) else { return };
-    let subject = Subject::Controller { fabric: d.fab_idx, node };
-    let us = d.elapsed.as_micros();
-    let address = d.peer_addr.to_string();
-    let outcome = if d.acknowledged { format!("acknowledged after {}", show(us)) } else { format!("not acknowledged, given up after {}", show(us)) };
-    let resends = match d.retransmissions {
-        0 => String::new(),
-        1 => ", 1 resend".to_owned(),
-        n => format!(", {n} resends"),
-    };
-    let line = format!("Matter message to fab {} node {node:x} at {address}: {outcome}{resends}", d.fab_idx);
-    if d.retransmissions > 0 || !d.acknowledged {
-        log::info!(target: "latency", "{line}");
-    }
-    with(|s| {
-        let at = SystemTime::now();
-        s.hour.start.get_or_insert(at);
-        let spread = s.hour.record(subject, Measure::MatterAck, Measurement { micros: us, failed: !d.acknowledged, at, detail: line });
-        if d.retransmissions > 0 {
-            spread.resent += 1;
-            spread.resends += u64::from(d.retransmissions);
-        }
-        spread.address = Some(address);
-    });
-}
-
-/// The reporters' observer: a report carrying state changes to a controller.
-pub fn on_report(r: &rs_matter::im::stats::ReportWait) {
-    let subject = Subject::Controller { fabric: r.fab_idx, node: r.peer_node_id };
-    let (waited, held, ack) = (r.waited.as_micros(), r.held_for.as_micros(), r.sent_and_acknowledged.as_micros());
-    let who = format!("fab {} node {:x} sub {}", r.fab_idx, r.peer_node_id, r.subscription_id);
-    let reason = r.held_by.as_str();
-    with(|s| {
-        let at = SystemTime::now();
-        s.hour.start.get_or_insert(at);
-        let detail = format!("update to {who}: waited {} ({reason}: {})", show(waited), show(held));
-        let spread = s.hour.record(subject, Measure::UpdateWait, Measurement { micros: waited, failed: false, at, detail });
-        *spread.held.entry(reason).or_default() += 1;
-        let detail = format!("update to {who}: {} after {}", if r.failed { "failed" } else { "acknowledged" }, show(ack));
-        s.hour.record(subject, Measure::UpdateAck, Measurement { micros: ack, failed: r.failed, at, detail });
-    });
-}
+// Matter deliveries and reports to controllers are not measured on Weft
+// yet: Weft does not report per-peer MRP outcomes to the application. The
+// Zigbee side's measures are kept.
 
 /// A frame to a Zigbee device was delivered (`status` 0) or not.
 pub fn zigbee_delivery(ieee: u64, endpoint: u8, cluster: u16, elapsed: Duration, status: u8) {
@@ -486,11 +443,9 @@ impl Digest {
     }
 }
 
-/// Install the Matter observers, and keep digests in `dir`.
+/// Keep digests in `dir`.
 pub fn start(dir: &Path) {
     with(|s| s.dir = Some(dir.to_owned()));
-    rs_matter::transport::stats::set_delivery_observer(on_delivery);
-    rs_matter::im::stats::set_report_observer(on_report);
     tokio::spawn(async {
         loop {
             // Until the next wall-clock hour.

@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 license = "MIT OR Apache-2.0"
 [workspace]
-members = ["crates/ember-coordinator", "crates/zigbee-services"]
+members = ["crates/ember-coordinator", "crates/zigbee-services", "crates/matter-api", "crates/weft-host"]
 resolver = "3"
 
 [workspace.dependencies]
@@ -14,16 +14,9 @@ zigbee-devices = { git = "https://github.com/Monofin/zigbee-bridge-rs", rev = "2
 zigbee-catalogue = { git = "https://github.com/Monofin/zigbee-bridge-rs", rev = "2756abcec6aa00ebf08bb1b579ade94ad6b977e4" }
 
 [dependencies]
-# The shared Matter bridge layer, kept under its old name in this crate.
-matter-frontend = { package = "matter-bridge-host", git = "https://github.com/Monofin/matter-bridge-rs", rev = "1a50facece9bd3a6a0a4395745d5d640185eeab4" }
-# This bridge's Matter sizing and storage policy. Cargo unifies these features
-# into the shared crate's rs-matter: the Monofin/rs-matter fork, the same
-# revision as the shared crate's.
-rs-matter = { git = "https://github.com/Monofin/rs-matter", rev = "13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c", features = ["max-fabrics-5", "max-groups-per-fabric-32", "max-group-keys-per-fabric-5", "max-sessions-64", "max-exchanges-per-session-16", "stack-max-responders-16", "stack-max-subscriptions-64", "max-acls-per-fabric-8", "max-subjects-per-acl-16", "persistent-subscriptions"] }
-rs-matter-node-core = { git = "https://github.com/Monofin/rs-matter", rev = "13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c", default-features = false, features = ["strict-fabric-storage"] }
-# Two IM buffers per responder (16) plus one per concurrent subscription
-# reporter (rs_matter_im::REPORTERS, 8): see FORK.md in Monofin/rs-matter.
-rs-matter-stack = { git = "https://github.com/Monofin/rs-matter", rev = "13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c", default-features = false, features = ["max-im-buffers-64"] }
+# The bridge's Matter side: the endpoint interface (crates/matter-api),
+# served on Weft by crates/weft-host. Kept under its old name in this crate.
+matter-frontend = { package = "weft-host", path = "crates/weft-host" }
 ember-coordinator = { path = "crates/ember-coordinator" }
 anyhow = "1"
 tokio = { version = "1", features = ["io-util", "net", "rt", "signal", "sync", "time"] }

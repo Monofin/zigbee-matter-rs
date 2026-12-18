@@ -1,0 +1,23 @@
+[package]
+name = "weft-host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "Serves the bridge's endpoints (matter-api) as a Matter bridge on Weft"
+
+[dependencies]
+matter-api = { path = "../matter-api", features = ["measurements", "buttons", "battery"] }
+weft-node = { git = "https://github.com/Monofin/weft", rev = "ab2f27670c0fcd1f22bc1272ccc00fdfa2c2c81d" }
+weft-im = { git = "https://github.com/Monofin/weft", rev = "ab2f27670c0fcd1f22bc1272ccc00fdfa2c2c81d" }
+weft-tlv = { git = "https://github.com/Monofin/weft", rev = "ab2f27670c0fcd1f22bc1272ccc00fdfa2c2c81d" }
+weft-crypto = { git = "https://github.com/Monofin/weft", rev = "ab2f27670c0fcd1f22bc1272ccc00fdfa2c2c81d" }
+weft-dnssd = { git = "https://github.com/Monofin/weft", rev = "ab2f27670c0fcd1f22bc1272ccc00fdfa2c2c81d" }
+weft-onboarding = { git = "https://github.com/Monofin/weft", rev = "ab2f27670c0fcd1f22bc1272ccc00fdfa2c2c81d" }
+weft-message = { git = "https://github.com/Monofin/weft", rev = "ab2f27670c0fcd1f22bc1272ccc00fdfa2c2c81d" }
+anyhow = "1"
+libc = "0.2"
+tokio = { version = "1", features = ["macros", "net", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
