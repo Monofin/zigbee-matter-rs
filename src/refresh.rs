@@ -12,6 +12,7 @@ pub enum Function {
     Heat,
     Fan,
     ThermostatUi,
+    Multistate,
     Power,
     Level,
     Cover,
@@ -30,6 +31,7 @@ pub fn startup(routes: &Routes) -> Vec<(u16, Function)> {
     work.extend(routes.thermostats.keys().map(|ep| (*ep, Function::Heat)));
     work.extend(routes.fans.keys().map(|ep| (*ep, Function::Fan)));
     work.extend(routes.thermostat_ui.keys().map(|ep| (*ep, Function::ThermostatUi)));
+    work.extend(routes.multistate.keys().map(|ep| (*ep, Function::Multistate)));
     for &ep in routes.power.keys() {
         work.push((
             ep,
@@ -93,6 +95,10 @@ pub async fn read(
         Function::Heat => {
             let (peer, limits) = routes.thermostats[&ep];
             crate::thermostat::read(radio, directory, peer, limits, seq, until, other).await
+        }
+        Function::Multistate => {
+            let (peer, m) = &routes.multistate[&ep];
+            crate::multistate::read(radio, directory, *peer, m, seq, until, other).await
         }
         Function::ThermostatUi => {
             let (peer, visibility) = routes.thermostat_ui[&ep];
@@ -538,6 +544,7 @@ pub fn affected(
             }
         }
         Operation::Fan(_) => add(0x202, &[0]),
+        Operation::SelectMode(_) if routes.multistate.contains_key(&endpoint) => add(0x50, &[3]),
         Operation::ThermostatUi { attribute, .. } => {
             add(u32::from(crate::thermostat_ui::CLUSTER), &[u32::from(attribute)])
         }

@@ -20,6 +20,7 @@ mod lighting;
 mod logging;
 mod meter;
 mod motion;
+mod multistate;
 mod observed;
 mod operator;
 mod ota_admin;
@@ -1589,6 +1590,11 @@ async fn main() -> Result<()> {
                             continue;
                         }
                         let result = match q.operation {
+                            Operation::SelectMode(value) if routes.multistate.contains_key(&q.endpoint) => {
+                                let (peer, m) = &routes.multistate[&q.endpoint];
+                                multistate::execute(&mut radio, &mut directory, *peer, m, value,
+                                    &mut sequence, q.deadline, &mut handle, &mut mutation).await
+                            }
                             Operation::SelectMode(value) => {
                                 match routes.tuya.setting(q.endpoint).filter(|p| p.kind == Kind::ModeSelect) {
                                     Some(p) => p.configure(&mut radio, &mut directory,

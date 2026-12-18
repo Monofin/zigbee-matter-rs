@@ -50,6 +50,8 @@ pub struct Routes {
     pub thermostat_ui: BTreeMap<u16, ((u64, u8), bool)>,
     /// Measurements an Analog Input gives, by Matter endpoint.
     inputs: BTreeMap<u16, Kind>,
+    /// Settable multistate servers, as Mode Select.
+    pub multistate: BTreeMap<u16, ((u64, u8), crate::multistate::Multistate)>,
     pub meters: BTreeMap<(u16, u32, u32), crate::meter::Probe>,
     pub features: matter_frontend::EndpointFeatures,
     pub identify_peers: BTreeMap<u16, (u64, u8)>,
@@ -73,6 +75,7 @@ impl Routes {
         let mut fans = BTreeMap::new();
         let mut thermostat_ui = BTreeMap::new();
         let mut inputs = BTreeMap::new();
+        let mut multistate = BTreeMap::new();
         let mut features = matter_frontend::EndpointFeatures::default();
         let mut measurement_peers = BTreeMap::new();
         let mut electrical_peers = BTreeMap::new();
@@ -105,10 +108,7 @@ impl Routes {
             ensure!(
                 !matches!(
                     s.kind,
-                    Kind::SoilMoisture(_)
-                        | Kind::DeviceConfiguration(_)
-                        | Kind::ModeSelect
-                        | Kind::AcVoltage(_)
+                    Kind::SoilMoisture(_) | Kind::DeviceConfiguration(_) | Kind::AcVoltage(_)
                 ) || s.tuya.is_some(),
                 "function requires reviewed Tuya evidence"
             );
@@ -437,6 +437,15 @@ impl Routes {
                                     "interview did not establish the selected detector type"
                                 );
                             }
+                        }
+                        // A settable Multistate Output or Value.
+                        Kind::ModeSelect => {
+                            let m = crate::multistate::classify(&report, &ep).ok_or_else(|| {
+                                anyhow::anyhow!("missing settable multistate evidence")
+                            })?;
+                            input_cluster = Some(m.cluster);
+                            features.modes.insert(s.matter_endpoint, m.definition.clone());
+                            multistate.insert(s.matter_endpoint, ((ieee, s.endpoint), m));
                         }
                         Kind::PositionAwareCover(kind) => {
                             ensure!(
@@ -837,6 +846,7 @@ impl Routes {
             fans,
             thermostat_ui,
             inputs,
+            multistate,
             meters,
             features,
             identify_peers,
@@ -933,6 +943,12 @@ impl Routes {
                 matter_frontend::ThermostatCapabilities::from_kind(self.kinds[&id])
         {
             return crate::thermostat::reports(id, limits, body);
+        }
+        if matches!(cl, crate::multistate::OUTPUT | crate::multistate::VALUE)
+            && let Some(&id) = self.routes.get(&(ieee, ep, cl))
+            && let Some((_, m)) = self.multistate.get(&id)
+        {
+            return crate::multistate::reports(id, m, body);
         }
         if cl == crate::thermostat_ui::CLUSTER
             && let Some(&id) = self.routes.get(&(ieee, ep, cl))

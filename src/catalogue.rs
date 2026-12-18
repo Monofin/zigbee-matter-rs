@@ -247,6 +247,10 @@ pub fn describe(database: &Path, light_index: &Path, interview: &Path) -> Result
         {
             functions.push(json!({"source_endpoint":ep.id,"function":kind,"evidence":"analog_input_application_type"}));
         }
+        if let Some(m) = crate::multistate::classify(&report, &ep) {
+            functions.push(json!({"source_endpoint":ep.id,"function":matter_frontend::Kind::ModeSelect,
+                "evidence":"settable_multistate_present_value","modes":m.definition.labels}));
+        }
         if let Some(kind) = crate::inputs::detector(&report, &ep)
             && !ep.servers.contains(&zigbee_devices::ias::CLUSTER)
         {
