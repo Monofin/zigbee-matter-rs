@@ -35,6 +35,8 @@ pub enum Operation {
     Configure { field: u32, value: i64 },
     Heat(crate::HeatCommand),
     Fan(u8),
+    /// A Thermostat User Interface Configuration setting: attribute, value.
+    ThermostatUi { attribute: u16, value: u8 },
     Power(PowerCommand),
     Lighting(LightingCommand),
     ReadStartup { level: bool },

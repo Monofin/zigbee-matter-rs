@@ -427,6 +427,9 @@ pub struct EndpointFeatures {
     /// Devices powered by a wire, by current type (true for AC), as their
     /// Basic PowerSource says; never one with a battery source here.
     pub wired: BTreeMap<u16, bool>,
+    /// Thermostats with Thermostat User Interface Configuration, and
+    /// whether they have its ScheduleProgrammingVisibility.
+    pub thermostat_ui: BTreeMap<u16, bool>,
     /// Bridged UniqueID per endpoint. Without an entry it is the first 28
     /// characters of the instance ID followed by `-{endpoint:x}`.
     pub unique_ids: BTreeMap<u16, String>,

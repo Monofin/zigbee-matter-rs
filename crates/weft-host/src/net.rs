@@ -548,6 +548,12 @@ fn value(path: AttributePath, v: Option<i64>, received: Instant, now: Instant) -
         // demand is deprecated (ThermostatRunningState carries it).
         (0x0201, 0x0003..=0x0008 | 0x001B) => return None,
         (0x0201, 0x0000 | 0x0001 | 0x0010 | 0x0011..=0x0019) => Value::Signed(v),
+        // Concentration MeasuredValue: the f32 the back end gives, its
+        // unknown as null.
+        (0x040C | 0x040D | 0x0413 | 0x0415 | 0x042A | 0x042B, 0) => {
+            let f = f32::from_bits(v as u32);
+            if f.is_nan() { Value::Null } else { Value::F32(f) }
+        }
         // Electrical Power Measurement readings are signed.
         (0x0090, _) => Value::Signed(v),
         // Cumulative energy, as read at the moment the device answered.
@@ -774,3 +780,20 @@ pub async fn serve(
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn values_the_node_takes() {
+        let now = Instant::now();
+        let v = |path, n| value(path, Some(n), now, now);
+        let bits = |f: f32| i64::from(f.to_bits() as i32);
+        assert!(matches!(v((1, 0x040D, 0), bits(415.5)), Some(Value::F32(f)) if f == 415.5));
+        assert!(matches!(v((1, 0x042A, 0), bits(f32::NAN)), Some(Value::Null)));
+        assert!(matches!(v((1, 0x0201, 0x0010), -5), Some(Value::Signed(-5))));
+        assert!(v((1, 0x0201, 0x0007), 40).is_none());
+        assert!(matches!(v((1, 0x0204, 1), 3), Some(Value::Unsigned(3))));
+    }
+}

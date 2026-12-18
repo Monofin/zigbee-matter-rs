@@ -46,6 +46,8 @@ pub struct Routes {
     pub emulated_effects: BTreeSet<u16>,
     pub thermostats: BTreeMap<u16, ((u64, u8), matter_frontend::ThermostatCapabilities)>,
     pub fans: BTreeMap<u16, ((u64, u8), matter_frontend::FanSequence)>,
+    /// Thermostats' display settings, and whether ScheduleProgrammingVisibility is there.
+    pub thermostat_ui: BTreeMap<u16, ((u64, u8), bool)>,
     pub meters: BTreeMap<(u16, u32, u32), crate::meter::Probe>,
     pub features: matter_frontend::EndpointFeatures,
     pub identify_peers: BTreeMap<u16, (u64, u8)>,
@@ -67,6 +69,7 @@ impl Routes {
         let mut emulated_effects = BTreeSet::new();
         let mut thermostats = BTreeMap::new();
         let mut fans = BTreeMap::new();
+        let mut thermostat_ui = BTreeMap::new();
         let mut features = matter_frontend::EndpointFeatures::default();
         let mut measurement_peers = BTreeMap::new();
         let mut electrical_peers = BTreeMap::new();
@@ -306,6 +309,23 @@ impl Routes {
                             }
                             thermostats.insert(s.matter_endpoint, ((ieee, s.endpoint), cap));
                         }
+                        _ => (),
+                    }
+                    // Either thermostat kind may have its display settings.
+                    if matches!(s.kind, Kind::HeatThermostat(_) | Kind::Thermostat(_))
+                        && let Some(visibility) = crate::thermostat_ui::classify(&report, &ep)
+                    {
+                        features.thermostat_ui.insert(s.matter_endpoint, visibility);
+                        thermostat_ui.insert(s.matter_endpoint, ((ieee, s.endpoint), visibility));
+                        ensure!(
+                            routes
+                                .insert((ieee, s.endpoint, crate::thermostat_ui::CLUSTER), s.matter_endpoint)
+                                .is_none(),
+                            "duplicate thermostat display function"
+                        );
+                        wanted.insert((s.endpoint, crate::thermostat_ui::CLUSTER));
+                    }
+                    match s.kind {
                         Kind::Fan(sequence) => {
                             ensure!(
                                 s.identify.is_some(),
@@ -784,6 +804,7 @@ impl Routes {
             emulated_effects,
             thermostats,
             fans,
+            thermostat_ui,
             meters,
             features,
             identify_peers,
@@ -880,6 +901,12 @@ impl Routes {
                 matter_frontend::ThermostatCapabilities::from_kind(self.kinds[&id])
         {
             return crate::thermostat::reports(id, limits, body);
+        }
+        if cl == crate::thermostat_ui::CLUSTER
+            && let Some(&id) = self.routes.get(&(ieee, ep, cl))
+            && let Some(&(_, visibility)) = self.thermostat_ui.get(&id)
+        {
+            return crate::thermostat_ui::reports(id, visibility, body);
         }
         if cl == 0x202
             && let Some(&id) = self.routes.get(&(ieee, ep, cl))

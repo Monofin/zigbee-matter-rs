@@ -558,6 +558,7 @@ pub fn written(cluster: u32, attribute: u32, value: &Value) -> Option<Operation>
         (COLOR, 0x000F) => Operation::Color(ColorCommand::Options(u8v(n)?)),
         // Occupancy Sensing HoldTime: the sensor's own hold timer.
         (0x0406, 0x0003) => Operation::HoldTime(u16v(n)?),
+        (0x0204, 0..=2) => Operation::ThermostatUi { attribute: attribute as u16, value: u8v(n)? },
         // Window Covering Mode.
         (0x0102, 0x0017) => Operation::Cover(CoverCommand::Mode(u8v(n)?)),
         (COLOR, 0x4010) => Operation::Color(ColorCommand::Startup(match n {

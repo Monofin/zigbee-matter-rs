@@ -29,6 +29,7 @@ mod sources;
 mod stats;
 mod supersede;
 mod thermostat;
+mod thermostat_ui;
 mod tuya;
 mod tuya_cover;
 mod tuya_radar;
@@ -1764,6 +1765,25 @@ async fn main() -> Result<()> {
                                 }
                                 None => Err(anyhow::anyhow!("unbound thermostat")),
                             },
+                            Operation::ThermostatUi { attribute, value } => {
+                                match routes.thermostat_ui.get(&q.endpoint) {
+                                    Some(&(peer, visibility)) => {
+                                        thermostat_ui::execute(
+                                            &mut radio,
+                                            &mut directory,
+                                            peer,
+                                            visibility,
+                                            (attribute, value),
+                                            &mut sequence,
+                                            q.deadline,
+                                            &mut handle,
+                                            &mut mutation,
+                                        )
+                                        .await
+                                    }
+                                    None => Err(anyhow::anyhow!("unbound thermostat display")),
+                                }
+                            }
                             Operation::Fan(mode) => match routes.fans.get(&q.endpoint) {
                                 Some(&(peer, fan_sequence)) => {
                                     fan::execute(

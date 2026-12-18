@@ -11,6 +11,7 @@ pub enum Function {
     Lighting,
     Heat,
     Fan,
+    ThermostatUi,
     Power,
     Level,
     Cover,
@@ -28,6 +29,7 @@ pub fn startup(routes: &Routes) -> Vec<(u16, Function)> {
     let mut work = Vec::new();
     work.extend(routes.thermostats.keys().map(|ep| (*ep, Function::Heat)));
     work.extend(routes.fans.keys().map(|ep| (*ep, Function::Fan)));
+    work.extend(routes.thermostat_ui.keys().map(|ep| (*ep, Function::ThermostatUi)));
     for &ep in routes.power.keys() {
         work.push((
             ep,
@@ -91,6 +93,10 @@ pub async fn read(
         Function::Heat => {
             let (peer, limits) = routes.thermostats[&ep];
             crate::thermostat::read(radio, directory, peer, limits, seq, until, other).await
+        }
+        Function::ThermostatUi => {
+            let (peer, visibility) = routes.thermostat_ui[&ep];
+            crate::thermostat_ui::read(radio, directory, peer, visibility, seq, until, other).await
         }
         Function::Fan => {
             let (peer, sequence) = routes.fans[&ep];
@@ -301,6 +307,7 @@ pub fn reconcile(
                 Operation::Lighting(_) => Function::Lighting,
                 Operation::Heat(_) => Function::Heat,
                 Operation::Fan(_) => Function::Fan,
+                Operation::ThermostatUi { .. } => Function::ThermostatUi,
                 Operation::Power(_) => Function::Power,
                 Operation::Level(_) => Function::Level,
                 Operation::Color(_) => Function::Color,
@@ -531,6 +538,9 @@ pub fn affected(
             }
         }
         Operation::Fan(_) => add(0x202, &[0]),
+        Operation::ThermostatUi { attribute, .. } => {
+            add(u32::from(crate::thermostat_ui::CLUSTER), &[u32::from(attribute)])
+        }
         Operation::Power(_) => add(6, &[0]),
         Operation::Level(LevelCommand::Action { with_on_off, .. }) => {
             add(8, &[0, 1]);

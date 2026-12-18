@@ -125,6 +125,7 @@ composition! {
         deadbands: i8,
         versions: crate::Versions,
         wired: bool,
+        thermostat_ui: bool,
     }
     sets {
         lighting,

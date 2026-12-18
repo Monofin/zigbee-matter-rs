@@ -8,7 +8,10 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use weft_im::engine::model::Endpoint;
 use weft_im::model::cluster::InstanceConfig;
+use weft_node::app::air_quality as aq;
 use weft_node::app::boolean_state as bs;
+use weft_node::app::concentration as cm;
+use weft_node::app::ui_configuration as ui;
 use weft_node::app::color as cc;
 use weft_node::app::level as lvl;
 use weft_node::app::on_off as oo;
@@ -414,6 +417,18 @@ fn occupancy(t: Technology, radar: Option<matter_api::radar::Settings>) -> oc::C
     c
 }
 
+/// A Concentration Measurement in the unit the back end gives: parts per
+/// million for gases (ZCL's fraction), micrograms per cubic metre for
+/// particles. Zigbee gives no range the Matter side could trust.
+fn concentration(s: matter_api::AirSubstance) -> cm::Config {
+    use matter_api::AirSubstance::Pm25Mass;
+    let unit = if s == Pm25Mass { cm::unit::UGM3 } else { cm::unit::PPM };
+    cm::Config::numeric(
+        s.cluster(),
+        cm::Numeric { min: None, max: None, ..cm::Numeric::new(unit, 0.0, 0.0) },
+    )
+}
+
 /// A thermostat with the capabilities its interview established. The
 /// device runs the heating and cooling; the node keeps the settings' rules
 /// and hands each change to the device.
@@ -573,17 +588,27 @@ fn device(ep: u16, kind: Kind, features: &EndpointFeatures) -> Result<(Vec<(u32,
         Kind::SoilMoisture(a) => ((0x0045, 1), sensor().with_soil_measurement(soil(a)?)),
         Kind::DimmableOutlet => ((0x010B, 6), switched().with_level(level(lighting))),
         // Thermostat (DEV 9.1): Groups is mandatory on an active node.
-        Kind::HeatThermostat(_) | Kind::Thermostat(_) => (
-            (0x0301, 7),
-            Device::new()
+        Kind::HeatThermostat(_) | Kind::Thermostat(_) => {
+            let d = Device::new()
                 .with_identify(identify(ep, features))
                 .with_groups(true)
                 .with_thermostat(thermostat(
                     ThermostatCapabilities::from_kind(kind).expect("thermostat kind"),
                     features.deadbands.get(&ep).copied(),
                 )?)
-                .following_reports(),
-        ),
+                .following_reports();
+            // Its display settings; the device's own replace these
+            // starting values as it reports them.
+            let d = match features.thermostat_ui.get(&ep) {
+                Some(&visibility) => d.with_ui_configuration(ui::Config {
+                    display_mode: 0,
+                    keypad_lockout: 0,
+                    schedule_visibility: visibility.then_some(0),
+                }),
+                None => d,
+            };
+            ((0x0301, 7), d)
+        }
         // Electrical Sensor (DEV 2.6): its clusters come from the meters
         // below.
         Kind::AcActivePower(_)
@@ -591,18 +616,27 @@ fn device(ep: u16, kind: Kind, features: &EndpointFeatures) -> Result<(Vec<(u32,
         | Kind::ElectricalMeasurement(_)
         | Kind::CumulativeImportedEnergy(_)
         | Kind::CumulativeExportedEnergy(_) => (ELECTRICAL_SENSOR, Device::new()),
-        // Waiting on Weft: the Concentration Measurement
-        // clusters with Air Quality, Mode Select, and manufacturer clusters.
         // Fan (DEV 9.2): the Zigbee fan's modes; it has no speeds of its own.
         Kind::Fan(sequence) => (
-            (0x002B, 3),
+            (0x002B, 5),
             Device::new()
                 .with_identify(identify(ep, features))
                 .with_groups(true)
                 .with_fan_control(fc::Config::new(sequence.wire()))
                 .following_reports(),
         ),
-        Kind::Air(_) | Kind::ModeSelect | Kind::DeviceConfiguration(_) => {
+        // Air Quality Sensor (DEV 7.10). Zigbee has no overall rating, so
+        // AirQuality stays Unknown; each gas the device measures is its own
+        // Concentration Measurement.
+        Kind::Air(first) => {
+            let substances = features.concentrations.get(&ep).cloned().unwrap_or_else(|| vec![first]);
+            let mut d = sensor().with_air_quality(aq::Config { features: 0 });
+            for s in substances {
+                d = d.with_concentration(concentration(s));
+            }
+            ((0x002C, 1), d)
+        }
+        Kind::ModeSelect | Kind::DeviceConfiguration(_) => {
             bail!("{kind:?} is not served on Weft yet (Weft gap)")
         }
     };
@@ -729,7 +763,6 @@ fn unserved(ep: u16, f: &EndpointFeatures) -> Result<()> {
     let parts = [
         ("radar sensitivity (Weft gap: Boolean State Configuration)", f.radar.contains_key(&ep)),
         ("mode select", f.modes.contains_key(&ep)),
-        ("air quality", f.concentrations.contains_key(&ep)),
     ];
     let missing: Vec<&str> = parts.iter().filter(|p| p.1).map(|p| p.0).collect();
     anyhow::ensure!(missing.is_empty(), "{} not served on Weft yet", missing.join(", "));
@@ -957,7 +990,14 @@ mod tests {
             (9, Kind::PositionAwareCover(CoverType::Drapery)),
             (10, Kind::WaterLeak),
             (11, Kind::Button),
+            (12, Kind::Air(matter_api::AirSubstance::CarbonDioxide)),
+            (13, Kind::Air(matter_api::AirSubstance::Pm25Mass)),
         ];
+        use matter_api::AirSubstance::*;
+        features.concentrations.insert(
+            12,
+            vec![CarbonMonoxide, CarbonDioxide, NitrogenDioxide, Ozone, Formaldehyde],
+        );
         let _: BTreeMap<u16, Kind> = kinds.into_iter().collect();
         assert_eq!(refused(&kinds, &features), Vec::<String>::new());
     }
@@ -1008,7 +1048,7 @@ mod tests {
             cooling: Some(cool),
             occupancy: true,
             auto_mode: true,
-            calibration: None,
+            calibration: Some(matter_api::CalibrationRange { minimum: -25, maximum: 25 }),
             running_mode: true,
             running_state: true,
             heating_demand: false,
@@ -1016,6 +1056,8 @@ mod tests {
         };
         let mut features = EndpointFeatures::default();
         features.deadbands.insert(3, 20);
+        features.thermostat_ui.insert(2, false);
+        features.thermostat_ui.insert(3, true);
         let kinds = [
             (2, Kind::HeatThermostat(heat)),
             (3, Kind::Thermostat(full)),
