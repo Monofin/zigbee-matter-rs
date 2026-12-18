@@ -8,13 +8,13 @@ description = "Serves the bridge's endpoints (matter-api) as a Matter bridge on 
 
 [dependencies]
 matter-api = { path = "../matter-api", features = ["measurements", "buttons", "battery", "lighting"] }
-weft-node = { git = "https://github.com/Monofin/weft", rev = "60a695ba89b69ecb60999bde5cb643f40255966c" }
-weft-im = { git = "https://github.com/Monofin/weft", rev = "60a695ba89b69ecb60999bde5cb643f40255966c" }
-weft-tlv = { git = "https://github.com/Monofin/weft", rev = "60a695ba89b69ecb60999bde5cb643f40255966c" }
-weft-crypto = { git = "https://github.com/Monofin/weft", rev = "60a695ba89b69ecb60999bde5cb643f40255966c" }
-weft-dnssd = { git = "https://github.com/Monofin/weft", rev = "60a695ba89b69ecb60999bde5cb643f40255966c" }
-weft-onboarding = { git = "https://github.com/Monofin/weft", rev = "60a695ba89b69ecb60999bde5cb643f40255966c" }
-weft-message = { git = "https://github.com/Monofin/weft", rev = "60a695ba89b69ecb60999bde5cb643f40255966c" }
+weft-node = { git = "https://github.com/Monofin/weft", rev = "d81aedc6f4203f52970569458a04d7384c2981fe" }
+weft-im = { git = "https://github.com/Monofin/weft", rev = "d81aedc6f4203f52970569458a04d7384c2981fe" }
+weft-tlv = { git = "https://github.com/Monofin/weft", rev = "d81aedc6f4203f52970569458a04d7384c2981fe" }
+weft-crypto = { git = "https://github.com/Monofin/weft", rev = "d81aedc6f4203f52970569458a04d7384c2981fe" }
+weft-dnssd = { git = "https://github.com/Monofin/weft", rev = "d81aedc6f4203f52970569458a04d7384c2981fe" }
+weft-onboarding = { git = "https://github.com/Monofin/weft", rev = "d81aedc6f4203f52970569458a04d7384c2981fe" }
+weft-message = { git = "https://github.com/Monofin/weft", rev = "d81aedc6f4203f52970569458a04d7384c2981fe" }
 anyhow = "1"
 tokio = { version = "1", features = ["macros", "net", "sync", "time"] }
 

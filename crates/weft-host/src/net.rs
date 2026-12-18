@@ -434,8 +434,9 @@ fn value(path: AttributePath, v: Option<i64>) -> Option<Value> {
         return Some(Value::Null);
     };
     Some(match (path.1, path.2) {
-        // IdentifyTime counts down on the node.
-        (0x0003, _) => return None,
+        // IdentifyTime counts down on the node, and the Switch moves with
+        // the gestures the node is given.
+        (0x0003 | 0x003B, _) => return None,
         // Temperature and Pressure MeasuredValue are int16.
         (0x0402 | 0x0403, 0..=3) => Value::Signed(v),
         // Boolean State StateValue; OnOff and GlobalSceneControl.
