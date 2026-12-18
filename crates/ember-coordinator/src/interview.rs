@@ -782,6 +782,10 @@ impl Target<'_> {
                 link.query_tuya_version(ep).await?;
             }
         }
+        // ApplicationVersion, HWVersion and DateCode, for the bridged
+        // device's Basic Information; after any Tuya setup, which keeps its
+        // own order.
+        self.read(link, d.profile, ep, 0, &[1, 3, 6]).await?;
         Ok(())
     }
 

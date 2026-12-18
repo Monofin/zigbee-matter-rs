@@ -182,6 +182,17 @@ impl Bridge {
             .expose(&k, e, Instant::now())
             .map_err(|e| anyhow!("endpoint {ep}: {e:?}"))?;
         self.numbers.insert(n, ep);
+        let power = match (features.batteries.get(&ep), features.wired.get(&ep)) {
+            (Some(&b), _) => endpoints::battery_values(b),
+            (None, Some(&ac)) => endpoints::wired_values(ac),
+            _ => Vec::new(),
+        };
+        {
+            for (attribute, value) in power {
+                node.set_power_source(&k, attribute, value, Instant::now())
+                    .map_err(|e| anyhow!("endpoint {ep}: power source {attribute:#06x}: {e:?}"))?;
+            }
+        }
         if features.lighting.contains(&ep) {
             self.startup.insert(ep);
         }

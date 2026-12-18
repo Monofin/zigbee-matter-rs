@@ -421,6 +421,12 @@ pub struct EndpointFeatures {
     /// A thermostat's MinSetpointDeadBand, in tenths of a degree, as its
     /// interview read it.
     pub deadbands: BTreeMap<u16, i8>,
+    /// Bridged VendorID, versions and manufacturing date, from the Zigbee
+    /// node descriptor and Basic cluster.
+    pub versions: BTreeMap<u16, Versions>,
+    /// Devices powered by a wire, by current type (true for AC), as their
+    /// Basic PowerSource says; never one with a battery source here.
+    pub wired: BTreeMap<u16, bool>,
     /// Bridged UniqueID per endpoint. Without an entry it is the first 28
     /// characters of the instance ID followed by `-{endpoint:x}`.
     pub unique_ids: BTreeMap<u16, String>,
@@ -432,6 +438,22 @@ pub struct EndpointFeatures {
     /// Contact, leak and occupancy detectors that read false instead of
     /// failing when no value is known.
     pub false_when_unknown: std::collections::BTreeSet<u16>,
+}
+
+/// What a Zigbee device says of its make and versions, in Matter's terms.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Versions {
+    /// The Zigbee manufacturer code: the Alliance assigns Zigbee
+    /// manufacturer codes and Matter Vendor IDs from one registry.
+    pub vendor_id: Option<u16>,
+    /// Basic ApplicationVersion.
+    pub software: Option<u32>,
+    /// Basic SWBuildID.
+    pub software_string: Option<String>,
+    /// Basic HWVersion.
+    pub hardware: Option<u16>,
+    /// Basic DateCode, when it starts with a date as YYYYMMDD.
+    pub manufacturing_date: Option<String>,
 }
 
 pub struct Instance<'a> {

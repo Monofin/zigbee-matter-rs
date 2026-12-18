@@ -233,6 +233,13 @@ impl Routes {
                     .names
                     .entry(s.matter_endpoint)
                     .or_insert_with(|| (bounded_name(vendor_display(maker)), bounded_name(model)));
+                features
+                    .versions
+                    .entry(s.matter_endpoint)
+                    .or_insert_with(|| versions(&report, s.endpoint, maker, descriptor.manufacturer_id));
+                if let Some(ac) = wired(&report, s.endpoint) {
+                    features.wired.insert(s.matter_endpoint, ac);
+                }
                 let device_type = observed
                     .device
                     .ok_or_else(|| anyhow::anyhow!("missing endpoint device type"))?;
@@ -1295,6 +1302,105 @@ mod tests {
 }
 
 /// Tuya white-label modules report an opaque `_TZ…`/`_TY…` manufacturer code.
+/// Codes Zigbee stacks ship by default, which name the chip's maker rather
+/// than the device's: Silicon Labs (Ember) and Telink; and the unset values.
+const STACK_MANUFACTURER_CODES: [u16; 4] = [0x0000, 0x1002, 0x1141, 0xFFFF];
+
+/// The device's make and versions, from its node descriptor and the Basic
+/// attributes the interview read: from the function's own endpoint, or else
+/// any endpoint with Basic.
+fn versions(
+    report: &ember_coordinator::interview_log::InterviewReport,
+    endpoint: u8,
+    maker: &str,
+    manufacturer_id: Option<u16>,
+) -> matter_frontend::Versions {
+    use ember_coordinator::interview_log::{AttributeResult, Observation};
+    let mut found: BTreeMap<u16, (bool, u8, &[u8])> = BTreeMap::new();
+    for entry in &report.entries {
+        if let Observation::Attribute {
+            endpoint: ep,
+            cluster: 0,
+            attribute,
+            result: AttributeResult::Value { data_type, bytes },
+            ..
+        } = &entry.observation
+        {
+            let own = *ep == endpoint;
+            if found.get(attribute).is_none_or(|(was_own, ..)| own && !was_own) {
+                found.insert(*attribute, (own, *data_type, bytes.as_slice()));
+            }
+        }
+    }
+    let uint8 = |a: u16| match found.get(&a) {
+        Some((_, 0x20, [v])) => Some(*v),
+        _ => None,
+    };
+    let text = |a: u16| match found.get(&a) {
+        Some((_, 0x42, bytes)) => {
+            let (&len, text) = bytes.split_first()?;
+            (len != 0xff && usize::from(len) == text.len())
+                .then(|| std::str::from_utf8(text).ok())
+                .flatten()
+                .map(|t| t.trim_matches(|c: char| c.is_whitespace() || c == '\0'))
+                .filter(|t| !t.is_empty())
+                .map(|t| bounded_text(t, 64))
+        }
+        _ => None,
+    };
+    // ManufacturingDate begins with a date as YYYYMMDD (Core 11.1.5.12).
+    let date = text(6).filter(|d| {
+        let b = d.as_bytes();
+        b.len() >= 8
+            && b[..8].iter().all(u8::is_ascii_digit)
+            && (1..=12).contains(&(u32::from(b[4] - b'0') * 10 + u32::from(b[5] - b'0')))
+            && (1..=31).contains(&(u32::from(b[6] - b'0') * 10 + u32::from(b[7] - b'0')))
+    });
+    matter_frontend::Versions {
+        vendor_id: manufacturer_id
+            .filter(|c| !STACK_MANUFACTURER_CODES.contains(c) && vendor_display(maker) != "Tuya"),
+        software: uint8(1).map(u32::from),
+        software_string: text(0x4000),
+        hardware: uint8(3).map(u16::from),
+        manufacturing_date: date.map(|d| bounded_text(&d, 16)),
+    }
+}
+
+/// Whether the device runs from a wire, by Basic PowerSource (ZCL 3.2.2.2.8):
+/// Some(true) for mains, Some(false) for a DC source, None for a battery or
+/// an unknown source. A battery backup (bit 7) does not change the primary.
+fn wired(report: &ember_coordinator::interview_log::InterviewReport, endpoint: u8) -> Option<bool> {
+    use ember_coordinator::interview_log::{AttributeResult, Observation};
+    let mut source = None;
+    for entry in &report.entries {
+        if let Observation::Attribute {
+            endpoint: ep,
+            cluster: 0,
+            attribute: 7,
+            result: AttributeResult::Value { data_type: 0x30, bytes },
+            ..
+        } = &entry.observation
+            && let [v] = bytes.as_slice()
+            && (source.is_none() || *ep == endpoint)
+        {
+            source = Some(*v & 0x7f);
+        }
+    }
+    match source? {
+        1 | 2 | 5 | 6 => Some(true),
+        4 => Some(false),
+        _ => None,
+    }
+}
+
+fn bounded_text(value: &str, n: usize) -> String {
+    let mut end = value.len().min(n);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_owned()
+}
+
 fn vendor_display(maker: &str) -> &str {
     if maker.starts_with("_TZ") || maker.starts_with("_TY") {
         "Tuya"
@@ -1324,5 +1430,56 @@ mod name_tests {
         assert_eq!(super::bounded_name(""), "");
         assert_eq!(super::vendor_display("_TZ3000_qgwcxxws"), "Tuya");
         assert_eq!(super::vendor_display("innr"), "innr");
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use ember_coordinator::interview_log::{AttributeResult, Entry, InterviewReport, Observation};
+
+    fn report(attrs: &[(u8, u16, u8, &[u8])]) -> InterviewReport {
+        InterviewReport {
+            finished: true,
+            entries: attrs
+                .iter()
+                .map(|&(endpoint, attribute, data_type, bytes)| Entry {
+                    unix_ms: 0,
+                    observation: Observation::Attribute {
+                        sequence: 1,
+                        endpoint,
+                        cluster: 0,
+                        attribute,
+                        result: AttributeResult::Value { data_type, bytes: bytes.to_vec() },
+                    },
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn versions_come_from_basic_and_prefer_the_functions_own_endpoint() {
+        let r = report(&[
+            (1, 1, 0x20, &[7]),
+            (2, 1, 0x20, &[9]),
+            (1, 3, 0x20, &[2]),
+            (1, 6, 0x42, b"\x0a20230914AB"),
+            (1, 0x4000, 0x42, b"\x052.0.1"),
+        ]);
+        let v = super::versions(&r, 2, "IKEA of Sweden", Some(0x117C));
+        assert_eq!(v.software, Some(9));
+        assert_eq!(v.hardware, Some(2));
+        assert_eq!(v.software_string.as_deref(), Some("2.0.1"));
+        assert_eq!(v.manufacturing_date.as_deref(), Some("20230914AB"));
+        assert_eq!(v.vendor_id, Some(0x117C));
+    }
+
+    #[test]
+    fn a_stack_or_tuya_manufacturer_code_is_no_vendor_id() {
+        let r = report(&[(1, 6, 0x42, b"\x04NULL")]);
+        assert_eq!(super::versions(&r, 1, "IKEA", Some(0x1002)).vendor_id, None);
+        assert_eq!(super::versions(&r, 1, "_TZ3000_abc", Some(0x1141)).vendor_id, None);
+        assert_eq!(super::versions(&r, 1, "_TZ3000_abc", Some(0x1234)).vendor_id, None);
+        // A DateCode that is no date is left out.
+        assert_eq!(super::versions(&r, 1, "IKEA", None).manufacturing_date, None);
     }
 }

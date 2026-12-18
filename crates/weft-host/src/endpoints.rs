@@ -638,7 +638,53 @@ fn battery_cluster(b: Battery) -> Result<weft_im::engine::model::Cluster> {
     if b.voltage {
         ic.attributes.insert(ps::attr::BAT_VOLTAGE);
     }
+    if common_designation(b.cell).is_some() {
+        ic.attributes.insert(ps::attr::BAT_COMMON_DESIGNATION);
+    }
     ps::cluster(&ic).map_err(|e| anyhow!("power source: {e:?}"))
+}
+
+/// BatCommonDesignationEnum (Core 11.7.6.6).
+fn common_designation(c: PrimaryCell) -> Option<u64> {
+    Some(match c {
+        PrimaryCell::Unspecified => return None,
+        PrimaryCell::Aaa => 0x01,
+        PrimaryCell::Aa => 0x02,
+        PrimaryCell::C => 0x03,
+        PrimaryCell::D => 0x04,
+        PrimaryCell::Cr123a => 0x1D,
+        PrimaryCell::Cr2 => 0x1E,
+    })
+}
+
+/// The Power Source values of a wired device: active, mains or DC.
+pub fn wired_values(ac: bool) -> Vec<(u32, weft_tlv::Value)> {
+    use weft_tlv::Value;
+    vec![
+        (ps::attr::STATUS, Value::Unsigned(1)),
+        (ps::attr::DESCRIPTION, Value::Utf8(if ac { "Mains" } else { "DC supply" }.into())),
+        (ps::attr::WIRED_CURRENT_TYPE, Value::Unsigned(if ac { 0 } else { 1 })),
+    ]
+}
+
+/// The Power Source values that describe the battery itself: the source is
+/// the device's active one, and a known cell is user-replaceable, of this
+/// kind and count.
+pub fn battery_values(b: Battery) -> Vec<(u32, weft_tlv::Value)> {
+    use weft_tlv::Value;
+    let mut v = vec![
+        (ps::attr::STATUS, Value::Unsigned(1)),
+        (ps::attr::DESCRIPTION, Value::Utf8(b.cell.description().into())),
+    ];
+    if let Some(d) = common_designation(b.cell) {
+        v.extend([
+            (ps::attr::BAT_REPLACEABILITY, Value::Unsigned(2)),
+            (ps::attr::BAT_REPLACEMENT_DESCRIPTION, Value::Utf8(b.cell.description().into())),
+            (ps::attr::BAT_QUANTITY, Value::Unsigned(b.quantity.into())),
+            (ps::attr::BAT_COMMON_DESIGNATION, Value::Unsigned(d)),
+        ]);
+    }
+    v
 }
 
 /// Fails for an endpoint with parts this host does not serve yet, so none
@@ -689,6 +735,11 @@ pub fn endpoint<St: Store>(
     if let Some(&b) = features.batteries.get(&ep) {
         e.device_types.push(POWER_SOURCE);
         e.clusters.insert(ps::ID, battery_cluster(b)?);
+    } else if features.wired.contains_key(&ep) {
+        e.device_types.push(POWER_SOURCE);
+        let ic = InstanceConfig { feature_map: ps::feature::WIRED, ..Default::default() };
+        e.clusters
+            .insert(ps::ID, ps::cluster(&ic).map_err(|e| anyhow!("power source: {e:?}"))?);
     }
     let (vendor, product) = features
         .names
@@ -700,7 +751,13 @@ pub fn endpoint<St: Store>(
         let id: String = instance_id.chars().take(28).collect();
         format!("{id}-{ep:x}")
     });
+    let versions = features.versions.get(&ep).cloned().unwrap_or_default();
     let info = BridgedInfo {
+        vendor_id: versions.vendor_id.filter(|_| !minimal),
+        software_version: versions.software.filter(|_| !minimal),
+        software_version_string: versions.software_string.filter(|_| !minimal),
+        hardware_version: versions.hardware.filter(|_| !minimal),
+        manufacturing_date: versions.manufacturing_date.filter(|_| !minimal),
         vendor_name: vendor.filter(|_| !minimal),
         product_name: product.filter(|_| !minimal),
         node_label: features.labels.get(&ep).map(|l| fit(l, 32)).filter(|_| !minimal),
@@ -814,6 +871,18 @@ mod tests {
                 .and_then(|e| {
                     node.expose(&key(ep), e, std::time::Instant::now())
                         .map_err(|e| anyhow!("{e:?}"))
+                })
+                .and_then(|_| {
+                    let values = match (features.batteries.get(&ep), features.wired.get(&ep)) {
+                        (Some(&b), _) => battery_values(b),
+                        (None, Some(&ac)) => wired_values(ac),
+                        _ => Vec::new(),
+                    };
+                    for (a, v) in values {
+                        node.set_power_source(&key(ep), a, v, std::time::Instant::now())
+                            .map_err(|e| anyhow!("power source {a:#06x}: {e:?}"))?;
+                    }
+                    Ok(())
                 });
             if let Err(e) = r {
                 out.push(format!("{ep} {kind:?}: {e:#}"));
@@ -865,6 +934,31 @@ mod tests {
             (3, Kind::PositionAwareCover(CoverType::TiltBlindLiftAndTilt)),
             (4, Kind::PositionAwareCover(CoverType::Shutter)),
         ];
+        assert_eq!(refused(&kinds, &features), Vec::<String>::new());
+    }
+
+    #[test]
+    fn batteries() {
+        let mut features = EndpointFeatures::default();
+        features.batteries.insert(
+            2,
+            Battery { cell: PrimaryCell::Cr2, quantity: 1, voltage: true, percentage: true },
+        );
+        features.batteries.insert(3, Battery::reported_percentage());
+        // With what the device says of its make and versions.
+        features.versions.insert(
+            2,
+            matter_api::Versions {
+                vendor_id: Some(0x117C),
+                software: Some(32),
+                software_string: Some("2.4.5".into()),
+                hardware: Some(1),
+                manufacturing_date: Some("20240115".into()),
+            },
+        );
+        features.wired.insert(4, true);
+        features.lighting.insert(4);
+        let kinds = [(2, Kind::Contact), (3, Kind::Temperature), (4, Kind::OnOffLight)];
         assert_eq!(refused(&kinds, &features), Vec::<String>::new());
     }
 

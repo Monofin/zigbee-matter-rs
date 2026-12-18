@@ -122,6 +122,9 @@ composition! {
         identification: crate::Presentation,
         concentrations: Vec<crate::AirSubstance>,
         unique_ids: String,
+        deadbands: i8,
+        versions: crate::Versions,
+        wired: bool,
     }
     sets {
         lighting,
