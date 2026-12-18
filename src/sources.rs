@@ -294,6 +294,9 @@ impl Routes {
                                 crate::thermostat::classify_extended(&report, &ep) == Some(cap),
                                 "missing thermostat capability evidence"
                             );
+                            if let Some(band) = crate::thermostat::deadband(&report, &ep) {
+                                features.deadbands.insert(s.matter_endpoint, band);
+                            }
                             thermostats.insert(s.matter_endpoint, ((ieee, s.endpoint), cap));
                         }
                         Kind::Fan(sequence) => {

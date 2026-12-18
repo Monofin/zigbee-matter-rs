@@ -2,7 +2,7 @@
 //! description of them.
 use anyhow::{Context as _, Result, anyhow, bail};
 use matter_api::{
-    Accuracy, Battery, PowerMode, ColorFeatures, CoverType, EndpointFeatures, Instance, Kind, Presentation, PrimaryCell, Technology,
+    Accuracy, Battery, PowerMode, ThermostatCapabilities, ColorFeatures, CoverType, EndpointFeatures, Instance, Kind, Presentation, PrimaryCell, Technology,
 };
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,6 +14,7 @@ use weft_node::app::level as lvl;
 use weft_node::app::on_off as oo;
 use weft_node::app::scenes;
 use weft_node::app::soil;
+use weft_node::app::thermostat as th;
 use weft_node::app::window_covering as wc;
 use weft_node::app::accuracy::{self as acc, measurement_type as mt};
 use weft_node::app::electrical_energy as eem;
@@ -412,6 +413,61 @@ fn occupancy(t: Technology, radar: Option<matter_api::radar::Settings>) -> oc::C
     c
 }
 
+/// A thermostat with the capabilities its interview established. The
+/// device runs the heating and cooling; the node keeps the settings' rules
+/// and hands each change to the device.
+fn thermostat(c: ThermostatCapabilities, deadband: Option<i8>) -> Result<th::Config> {
+    use th::attr::*;
+    let base = th::Config::heat_cool();
+    let mut attributes = std::collections::BTreeSet::new();
+    if c.heating.is_some() {
+        attributes.extend([
+            ABS_MIN_HEAT_SETPOINT_LIMIT,
+            ABS_MAX_HEAT_SETPOINT_LIMIT,
+            MIN_HEAT_SETPOINT_LIMIT,
+            MAX_HEAT_SETPOINT_LIMIT,
+        ]);
+    }
+    if c.cooling.is_some() {
+        attributes.extend([
+            ABS_MIN_COOL_SETPOINT_LIMIT,
+            ABS_MAX_COOL_SETPOINT_LIMIT,
+            MIN_COOL_SETPOINT_LIMIT,
+            MAX_COOL_SETPOINT_LIMIT,
+        ]);
+    }
+    if c.running_mode {
+        attributes.insert(THERMOSTAT_RUNNING_MODE);
+    }
+    if c.running_state {
+        attributes.insert(THERMOSTAT_RUNNING_STATE);
+    }
+    // LocalTemperatureCalibration and PI demand wait on Weft: the node adds
+    // its calibration to the temperature a Zigbee thermostat has already
+    // calibrated, and takes no PI demand from the device.
+    let limits = |l: Option<matter_api::HeatLimits>, d: (i16, i16)| {
+        l.map(|l| (l.minimum, l.maximum)).unwrap_or(d)
+    };
+    Ok(th::Config {
+        // HEAT, COOL, OCC and AUTO share their bits with ThermostatCapabilities.
+        features: c.features(),
+        attributes,
+        control_sequence: c.control_sequence,
+        system_mode: if c.heating.is_some() { th::mode::HEAT } else { th::mode::COOL },
+        abs_heat: limits(c.heating, base.abs_heat),
+        abs_cool: limits(c.cooling, base.abs_cool),
+        deadband: if c.auto_mode {
+            deadband.context("a thermostat with Auto needs its MinSetpointDeadBand")?
+        } else {
+            base.deadband
+        },
+        calibration: (0, 0),
+        presets: None,
+        schedules: None,
+        max_suggestions: 0,
+    })
+}
+
 fn device(ep: u16, kind: Kind, features: &EndpointFeatures) -> Result<(Vec<(u32, u16)>, Device)> {
     let sensor = || {
         Device::new().with_identify(idf::Config {
@@ -507,6 +563,18 @@ fn device(ep: u16, kind: Kind, features: &EndpointFeatures) -> Result<(Vec<(u32,
         // Soil Sensor (DEV 7.14).
         Kind::SoilMoisture(a) => ((0x0045, 1), sensor().with_soil_measurement(soil(a)?)),
         Kind::DimmableOutlet => ((0x010B, 6), switched().with_level(level(lighting))),
+        // Thermostat (DEV 9.1): Groups is mandatory on an active node.
+        Kind::HeatThermostat(_) | Kind::Thermostat(_) => (
+            (0x0301, 7),
+            Device::new()
+                .with_identify(identify(ep, features))
+                .with_groups(true)
+                .with_thermostat(thermostat(
+                    ThermostatCapabilities::from_kind(kind).expect("thermostat kind"),
+                    features.deadbands.get(&ep).copied(),
+                )?)
+                .following_reports(),
+        ),
         // Electrical Sensor (DEV 2.6): its clusters come from the meters
         // below.
         Kind::AcActivePower(_)
@@ -514,7 +582,11 @@ fn device(ep: u16, kind: Kind, features: &EndpointFeatures) -> Result<(Vec<(u32,
         | Kind::ElectricalMeasurement(_)
         | Kind::CumulativeImportedEnergy(_)
         | Kind::CumulativeExportedEnergy(_) => (ELECTRICAL_SENSOR, Device::new()),
-        k => bail!("{k:?} is not served on Weft yet"),
+        // Waiting on Weft: Fan Control, the Concentration Measurement
+        // clusters with Air Quality, Mode Select, and manufacturer clusters.
+        Kind::Fan(_) | Kind::Air(_) | Kind::ModeSelect | Kind::DeviceConfiguration(_) => {
+            bail!("{kind:?} is not served on Weft yet (Weft gap)")
+        }
     };
     // A sensor that measures more than one quantity at one place: each
     // further measurement with its own device type.
@@ -794,6 +866,30 @@ mod tests {
             (4, Kind::PositionAwareCover(CoverType::Shutter)),
         ];
         assert_eq!(refused(&kinds, &features), Vec::<String>::new());
+    }
+
+    #[test]
+    fn thermostats() {
+        let heat = matter_api::HeatLimits { minimum: 500, maximum: 3000 };
+        let cool = matter_api::HeatLimits { minimum: 1600, maximum: 3200 };
+        let full = ThermostatCapabilities {
+            control_sequence: 4,
+            heating: Some(heat),
+            cooling: Some(cool),
+            occupancy: true,
+            auto_mode: true,
+            calibration: None,
+            running_mode: true,
+            running_state: true,
+            heating_demand: false,
+            cooling_demand: false,
+        };
+        let mut features = EndpointFeatures::default();
+        features.deadbands.insert(3, 20);
+        let kinds = [(2, Kind::HeatThermostat(heat)), (3, Kind::Thermostat(full))];
+        assert_eq!(refused(&kinds, &features), Vec::<String>::new());
+        // Auto without the device's deadband is refused, not guessed.
+        assert_eq!(refused(&[(3, Kind::Thermostat(full))], &EndpointFeatures::default()).len(), 1);
     }
 
     #[test]

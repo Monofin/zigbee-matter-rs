@@ -58,6 +58,8 @@ enum Purpose {
     Write(AttributePath),
     /// The StartUp settings the device holds.
     Startup,
+    /// The setpoints and SystemMode the thermostat is to use.
+    Thermostat,
     /// Identify.
     Identify,
 }
@@ -343,6 +345,14 @@ impl Bridge {
                     self.give(node, path, v, now, now);
                 }
             }
+            // The device holds the setpoints and mode it held.
+            Purpose::Thermostat if outcome.is_err() => {
+                for a in [0x11, 0x12, 0x13, 0x14, 0x1C] {
+                    if let Some(v) = self.given.remove(&(job.ep, 0x0201, a)) {
+                        self.give(node, (job.ep, 0x0201, a), v, now, now);
+                    }
+                }
+            }
             Purpose::Startup if outcome.is_err() && self.served.contains_key(&job.ep) => {
                 self.startup.insert(job.ep);
             }
@@ -370,7 +380,10 @@ impl Bridge {
         let ops = if commands::by_fields(c.cluster) {
             commands::command(s.kind, c.cluster, c.command, &c.fields).map(|op| vec![op])
         } else {
-            commands::effects(s.kind, &c.effects, identifies(ep, &s.features))
+            let given = &self.given;
+            commands::effects(s.kind, &c.effects, identifies(ep, &s.features), &|cl, a| {
+                given.get(&(ep, cl, a)).copied().flatten()
+            })
         };
         let ops = match ops {
             Ok(ops) => VecDeque::from(ops),
@@ -412,6 +425,17 @@ impl Bridge {
             }
             Effect::TriggerEffect { effect, .. } if i.physically && i.effects => {
                 (Purpose::Identify, Operation::IdentifyEffect(effect))
+            }
+            Effect::Thermostat(ref t) => {
+                let given = &self.given;
+                let ops = commands::thermostat(t, &|a| given.get(&(ep, 0x0201, a)).copied().flatten());
+                if ops.is_empty() {
+                    return;
+                }
+                return self.advance(
+                    node,
+                    Job { ep, purpose: Purpose::Thermostat, ops: VecDeque::from(ops), permit: None, waiting: None },
+                );
             }
             Effect::Written { cluster, attribute, ref value } => {
                 match commands::written(cluster, attribute, value) {
@@ -475,6 +499,11 @@ fn value(path: AttributePath, v: Option<i64>, received: Instant, now: Instant) -
         return Some(Value::Null);
     };
     Some(match (path.1, path.2) {
+        // Thermostat temperatures, setpoints, limits and deadband are signed;
+        // ControlSequenceOfOperation and the absolute limits are the node's.
+        // LocalTemperatureCalibration is not served (see endpoints).
+        (0x0201, 0x0003..=0x0006 | 0x0010 | 0x001B) => return None,
+        (0x0201, 0x0000 | 0x0001 | 0x0011..=0x0019) => Value::Signed(v),
         // Electrical Power Measurement readings are signed.
         (0x0090, _) => Value::Signed(v),
         // Cumulative energy, as read at the moment the device answered.

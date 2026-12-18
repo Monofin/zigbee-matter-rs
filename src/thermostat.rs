@@ -53,10 +53,8 @@ fn valid_source_value(attribute: u16, value: i16) -> bool {
     // a wider deadband; that must not relax validation of incoming Zigbee data.
     attribute != 0x19 || (10..=25).contains(&value)
 }
-pub fn classify_extended(
-    report: &InterviewReport,
-    ep: &Endpoint<'_>,
-) -> Option<ThermostatCapabilities> {
+/// The standard thermostat values the interview read, each consistent.
+fn interviewed(report: &InterviewReport, ep: &Endpoint<'_>) -> Option<BTreeMap<u16, i16>> {
     if ep.profile != 0x104 || !ep.servers.contains(&CLUSTER) {
         return None;
     }
@@ -86,6 +84,20 @@ pub fn classify_extended(
             return None;
         }
     }
+    Some(values)
+}
+/// The thermostat's MinSetpointDeadBand, in tenths of a degree, when it has
+/// one.
+pub fn deadband(report: &InterviewReport, ep: &Endpoint<'_>) -> Option<i8> {
+    interviewed(report, ep)?
+        .get(&0x19)
+        .and_then(|v| i8::try_from(*v).ok())
+}
+pub fn classify_extended(
+    report: &InterviewReport,
+    ep: &Endpoint<'_>,
+) -> Option<ThermostatCapabilities> {
+    let values = interviewed(report, ep)?;
     let sequence = u8::try_from(*values.get(&0x1b)?).ok()?;
     if sequence > 5 {
         return None;

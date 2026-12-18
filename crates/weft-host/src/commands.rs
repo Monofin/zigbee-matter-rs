@@ -6,7 +6,7 @@
 //! constraints. The checks here are the ones the backend's devices need
 //! beyond those, as the bridge made them on rs-matter.
 use matter_api::{
-    ColorCommand, ColorFeatures, CoverCommand, Kind, LevelAction, LevelCommand, LightingCommand, Operation,
+    ColorCommand, ColorFeatures, CoverCommand, HeatCommand, Kind, LevelAction, LevelCommand, LightingCommand, Operation,
     PowerCommand,
 };
 use weft_im::Status;
@@ -366,7 +366,12 @@ pub struct Identifies {
 /// even while the lamp is off (ExecuteIfOff in the mask and override), so
 /// its level and color are in place before it is turned on. Identify on a
 /// device that does not identify itself is the node's alone.
-pub fn effects(kind: Kind, effects: &[Effect], identifies: Identifies) -> Result<Vec<Operation>, Status> {
+pub fn effects(
+    kind: Kind,
+    effects: &[Effect],
+    identifies: Identifies,
+    current: &dyn Fn(u32, u32) -> Option<i64>,
+) -> Result<Vec<Operation>, Status> {
     const IF_OFF: (u8, u8) = (1, 1);
     let features = kind.color();
     let mut ops = Vec::new();
@@ -404,10 +409,42 @@ pub fn effects(kind: Kind, effects: &[Effect], identifies: Identifies) -> Result
                 let features = features.ok_or(Status::UNSUPPORTED_CLUSTER)?;
                 Operation::Color(scene_color(features, c, IF_OFF).ok_or(Status::FAILURE)?)
             }
+            Effect::Thermostat(ref t) => {
+                ops.extend(thermostat(t, &|a| current(0x0201, a)));
+                continue;
+            }
             _ => continue,
         });
     }
     Ok(ops)
+}
+
+/// The settings a thermostat is to use, as writes of those that differ
+/// from what the device holds: SystemMode, then the setpoints. The backend
+/// moves the opposite setpoint when the deadband needs it, and confirms
+/// each from the device.
+pub fn thermostat(
+    t: &weft_node::app::thermostat::ThermostatEffect,
+    current: &dyn Fn(u32) -> Option<i64>,
+) -> Vec<Operation> {
+    let mut ops = Vec::new();
+    let mut set = |attribute: u16, value: i16| {
+        if current(u32::from(attribute)) != Some(i64::from(value)) {
+            ops.push(Operation::Heat(HeatCommand::Attribute { attribute, value }));
+        }
+    };
+    set(0x1C, i16::from(t.system_mode));
+    for (attribute, value) in [
+        (0x12, t.occupied_heating),
+        (0x11, t.occupied_cooling),
+        (0x14, t.unoccupied_heating),
+        (0x13, t.unoccupied_cooling),
+    ] {
+        if let Some(v) = value {
+            set(attribute, v);
+        }
+    }
+    ops
 }
 
 fn scene_color(
@@ -477,6 +514,20 @@ pub fn written(cluster: u32, attribute: u32, value: &Value) -> Option<Operation>
         Value::Unsigned(n) => Some(Some(*n)),
         _ => None,
     };
+    let signed = |v: &Value| match v {
+        Value::Signed(n) => i16::try_from(*n).ok(),
+        Value::Unsigned(n) => i16::try_from(*n).ok(),
+        _ => None,
+    };
+    // Thermostat user setpoint limits and deadband. Setpoints and
+    // SystemMode come as the thermostat's effect.
+    if cluster == 0x0201 {
+        return matches!(attribute, 0x0015..=0x0019).then(|| {
+            signed(value).map(|value| {
+                Operation::Heat(HeatCommand::Attribute { attribute: attribute as u16, value })
+            })
+        })?;
+    }
     let n = nullable(value)?;
     let u16v = |n: Option<u64>| n.and_then(|n| u16::try_from(n).ok());
     let u8v = |n: Option<u64>| n.and_then(|n| u8::try_from(n).ok());
@@ -582,6 +633,7 @@ mod tests {
                 Effect::OnOff { on: true, transition_ms: 0 },
             ],
             Identifies { physically: true, effects: true },
+            &|_, _| None,
         )
         .unwrap();
         assert!(matches!(
@@ -617,7 +669,44 @@ mod identify_tests {
         let e = [Effect::Identify { time: 3 }];
         let on = Identifies { physically: true, effects: false };
         let off = Identifies { physically: false, effects: false };
-        assert!(matches!(effects(Kind::OnOffLight, &e, on).unwrap()[..], [Operation::Identify(3)]));
-        assert!(effects(Kind::OnOffLight, &e, off).unwrap().is_empty());
+        assert!(matches!(effects(Kind::OnOffLight, &e, on, &|_, _| None).unwrap()[..], [Operation::Identify(3)]));
+        assert!(effects(Kind::OnOffLight, &e, off, &|_, _| None).unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod thermostat_tests {
+    use super::*;
+    use weft_node::app::thermostat::ThermostatEffect;
+
+    #[test]
+    fn only_changed_settings_go_to_the_device() {
+        let t = ThermostatEffect {
+            system_mode: 4,
+            occupied_heating: Some(2100),
+            occupied_cooling: None,
+            unoccupied_heating: Some(1600),
+            unoccupied_cooling: None,
+        };
+        let held = |a: u32| match a {
+            0x1C => Some(4),
+            0x12 => Some(2000),
+            0x14 => Some(1600),
+            _ => None,
+        };
+        let ops = thermostat(&t, &held);
+        assert!(matches!(
+            ops[..],
+            [Operation::Heat(HeatCommand::Attribute { attribute: 0x12, value: 2100 })]
+        ));
+    }
+
+    #[test]
+    fn written_limits_go_to_the_device() {
+        assert!(matches!(
+            written(0x0201, 0x15, &Value::Signed(700)),
+            Some(Operation::Heat(HeatCommand::Attribute { attribute: 0x15, value: 700 }))
+        ));
+        assert!(written(0x0201, 0x12, &Value::Signed(2100)).is_none());
     }
 }

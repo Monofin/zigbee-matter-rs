@@ -418,6 +418,9 @@ pub struct EndpointFeatures {
     pub identification: BTreeMap<u16, Presentation>,
     pub identification_effects: std::collections::BTreeSet<u16>,
     pub concentrations: BTreeMap<u16, Vec<AirSubstance>>,
+    /// A thermostat's MinSetpointDeadBand, in tenths of a degree, as its
+    /// interview read it.
+    pub deadbands: BTreeMap<u16, i8>,
     /// Bridged UniqueID per endpoint. Without an entry it is the first 28
     /// characters of the instance ID followed by `-{endpoint:x}`.
     pub unique_ids: BTreeMap<u16, String>,
