@@ -11,6 +11,7 @@ use weft_im::model::cluster::InstanceConfig;
 use weft_node::app::air_quality as aq;
 use weft_node::app::boolean_state as bs;
 use weft_node::app::smoke_co_alarm as sca;
+use weft_node::app::valve;
 use weft_node::app::boolean_state_configuration as bsc;
 use weft_node::app::mode_select as mode;
 use weft_node::app::concentration as cm;
@@ -601,6 +602,21 @@ fn device(ep: u16, kind: Kind, features: &EndpointFeatures) -> Result<(Vec<(u32,
             switched().with_level(level(lighting)).with_color(color(c)),
         ),
         Kind::Outlet => ((0x010A, 5), switched()),
+        // Water Valve (DEV 5.6): open and close go to the device's On/Off,
+        // its state is what the device reports. A Zigbee valve reports no
+        // faults, so ValveFault is left out and none blocks a move.
+        Kind::WaterValve => (
+            (0x0042, 1),
+            Device::new()
+                .with_identify(identify(ep, features))
+                .with_valve(valve::Config {
+                    valve_fault: false,
+                    fault_event: false,
+                    blocking_faults: 0,
+                    ..valve::Config::new()
+                })
+                .following_reports(),
+        ),
         // Window Covering (DEV 8.3): its moves go to the device, and its
         // position is what the device reports. Groups is mandatory on an
         // active (not sleepy) node.
@@ -1081,7 +1097,12 @@ mod tests {
         assert_eq!(refused(&kinds, &features), Vec::<String>::new());
         // Smoke and CO alarms, on a node with a power source (DEV 7.9.4).
         features.batteries.insert(5, Battery::reported_percentage());
-        let kinds = [(4, Kind::OnOffLight), (5, Kind::SmokeAlarm), (6, Kind::CoAlarm)];
+        let kinds = [
+            (4, Kind::OnOffLight),
+            (5, Kind::SmokeAlarm),
+            (6, Kind::CoAlarm),
+            (7, Kind::WaterValve),
+        ];
         assert_eq!(refused(&kinds, &features), Vec::<String>::new());
     }
 

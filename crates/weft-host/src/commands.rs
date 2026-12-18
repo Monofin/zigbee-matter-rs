@@ -421,6 +421,13 @@ pub fn effects(
                 Operation::Fan(f.mode)
             }
             Effect::Mode { cluster: 0x0050, mode } => Operation::SelectMode(mode),
+            // A Zigbee valve opens and closes with On/Off; the node keeps
+            // the open duration and closes it when that runs out.
+            Effect::Valve(m) => Operation::Power(if m.open {
+                PowerCommand::On
+            } else {
+                PowerCommand::Off
+            }),
             _ => continue,
         });
     }
@@ -689,6 +696,21 @@ mod identify_tests {
         let e = [Effect::Mode { cluster: 0x0050, mode: 2 }];
         let off = Identifies { physically: false, effects: false };
         assert!(matches!(effects(Kind::ModeSelect, &e, off, &|_, _| None).unwrap()[..], [Operation::SelectMode(2)]));
+    }
+
+    #[test]
+    fn a_valve_opens_and_closes_with_on_off() {
+        use weft_node::app::valve::Motion;
+        let off = Identifies { physically: false, effects: false };
+        let m = |open| [Effect::Valve(Motion { open, level: None, duration_s: Some(60) })];
+        assert!(matches!(
+            effects(Kind::WaterValve, &m(true), off, &|_, _| None).unwrap()[..],
+            [Operation::Power(PowerCommand::On)]
+        ));
+        assert!(matches!(
+            effects(Kind::WaterValve, &m(false), off, &|_, _| None).unwrap()[..],
+            [Operation::Power(PowerCommand::Off)]
+        ));
     }
 }
 

@@ -285,6 +285,10 @@ pub enum Kind {
     ExtendedColorLight(ColorFeatures),
     DimmableOutlet,
     Outlet,
+    /// A valve switched by On/Off, served as a Water Valve. Apple Home
+    /// does not take the device type; an Outlet serves the same valve
+    /// to it.
+    WaterValve,
 }
 
 impl Kind {
@@ -374,7 +378,8 @@ impl Kind {
             | Self::ColorTemperatureLight(_)
             | Self::ExtendedColorLight(_)
             | Self::DimmableOutlet
-            | Self::Outlet => cfg!(feature = "lighting"),
+            | Self::Outlet
+            | Self::WaterValve => cfg!(feature = "lighting"),
         }
     }
     pub fn cluster(self) -> u32 {
@@ -402,7 +407,8 @@ impl Kind {
             | Self::ColorTemperatureLight(_)
             | Self::ExtendedColorLight(_)
             | Self::DimmableOutlet
-            | Self::Outlet => 6,
+            | Self::Outlet
+            | Self::WaterValve => 6,
         }
     }
 }

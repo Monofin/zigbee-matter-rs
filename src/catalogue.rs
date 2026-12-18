@@ -150,6 +150,11 @@ pub fn describe(database: &Path, light_index: &Path, interview: &Path) -> Result
             let (maker, model) = identity.unwrap_or_default();
             let reviewed = outlets.resolve(maker, model, &ep, device);
             // A valve is not an outlet, even though it switches with On/Off.
+            if reviewed.is_some_and(|o| o.kind() == zigbee_devices::outlet::Kind::Valve) {
+                functions.push(json!({"source_endpoint":ep.id,"function":"water_valve",
+                    "evidence":"reviewed_valve_fingerprint",
+                    "note":"Apple Home does not take a Matter Water Valve; serve it as an outlet there."}));
+            }
             if let Some(outlet) = reviewed
                 .or_else(|| zigbee_devices::outlet::Outlet::standard(&ep, device))
                 .filter(|o| o.kind() != zigbee_devices::outlet::Kind::Valve)

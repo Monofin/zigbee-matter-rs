@@ -64,6 +64,8 @@ enum Purpose {
     Fan,
     /// Identify.
     Identify,
+    /// The valve closing as its open duration ran out.
+    Valve,
 }
 
 /// Operations for one endpoint, carried out in order.
@@ -260,6 +262,11 @@ impl Bridge {
         let Some(s) = self.served.get(&path.0) else {
             return;
         };
+        // A valve's On/Off is its CurrentState: Open or Closed.
+        let path = match (s.kind, path) {
+            (Kind::WaterValve, (ep, 6, 0)) => (ep, 0x0081, 4),
+            _ => path,
+        };
         self.given.insert(path, v);
         let Some(value) = value(path, v, received, now) else {
             return;
@@ -352,8 +359,16 @@ impl Bridge {
 
     fn finish(&mut self, node: &mut N, job: Job, outcome: Result<(), CommandError>) {
         let now = Instant::now();
-        if let Err(e) = outcome {
+        if let Err(e) = &outcome {
             eprintln!("Matter: endpoint {}: {:?}: {e}", job.ep, job.purpose);
+            // A valve that did not move ends its movement where it is
+            // (App 4.6.7.6: TargetState null when no movement is underway).
+            if self.served.get(&job.ep).is_some_and(|s| s.kind == Kind::WaterValve) {
+                self.give(node, (job.ep, 0x0081, 5), None, now, now);
+                if let Some(v) = self.given.remove(&(job.ep, 0x0081, 4)) {
+                    self.give(node, (job.ep, 0x0081, 4), v, now, now);
+                }
+            }
         }
         match job.purpose {
             Purpose::Command(0) => {}
@@ -480,6 +495,10 @@ impl Bridge {
                     Job { ep, purpose: Purpose::Thermostat, ops: VecDeque::from(ops), permit: None, waiting: None },
                 );
             }
+            Effect::Valve(m) => (
+                Purpose::Valve,
+                Operation::Power(if m.open { matter_api::PowerCommand::On } else { matter_api::PowerCommand::Off }),
+            ),
             Effect::Written { cluster, attribute, ref value } => {
                 match commands::written(cluster, attribute, value) {
                     Some(op) => (Purpose::Write((ep, cluster, attribute)), op),

@@ -146,6 +146,7 @@ impl Routes {
                         | Kind::DimmableLight
                         | Kind::OnOffLight
                         | Kind::Outlet
+                        | Kind::WaterValve
                         | Kind::Contact
                         | Kind::WaterLeak
                         | Kind::SmokeAlarm
@@ -592,6 +593,16 @@ impl Routes {
                             }
                             power.insert(s.matter_endpoint, (ieee, s.endpoint));
                         }
+                        // A reviewed valve, opened and closed with On/Off.
+                        Kind::WaterValve => {
+                            ensure!(
+                                zigbee_devices::outlet::Outlets::builtin()?
+                                    .resolve(maker, model, &ep, device_type)
+                                    .is_some_and(|o| o.kind() == zigbee_devices::outlet::Kind::Valve),
+                                "not an interviewed valve"
+                            );
+                            power.insert(s.matter_endpoint, (ieee, s.endpoint));
+                        }
                         Kind::Outlet | Kind::DimmableOutlet => {
                             ensure!(
                                 zigbee_devices::outlet::Outlets::builtin()?
@@ -701,7 +712,8 @@ impl Routes {
                         | Kind::ExtendedColorLight(_)
                         | Kind::DimmableOutlet
                         | Kind::DimmableLight
-                        | Kind::Outlet => 6,
+                        | Kind::Outlet
+                        | Kind::WaterValve => 6,
                         _ => match input_cluster {
                             Some(cluster) => cluster,
                             None => u16::try_from(s.kind.cluster())?,
@@ -1102,6 +1114,7 @@ impl Routes {
                 | Kind::DimmableLight
                 | Kind::Outlet
                 | Kind::DimmableOutlet
+                | Kind::WaterValve
         ) {
             return match (attr.value.data_type().id(), attr.value.as_bytes()) {
                 (0x10, [v @ 0..=1]) => Some((path, Some(i32::from(*v)))),
