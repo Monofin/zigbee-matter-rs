@@ -14,6 +14,7 @@ use weft_node::app::smoke_co_alarm as sca;
 use weft_node::app::valve;
 use weft_node::app::door_lock as dl;
 use weft_node::app::pump as pu;
+use weft_node::app::closure_control as clc;
 use weft_node::app::boolean_state_configuration as bsc;
 use weft_node::app::mode_select as mode;
 use weft_node::app::concentration as cm;
@@ -626,6 +627,16 @@ fn device(ep: u16, kind: Kind, features: &EndpointFeatures) -> Result<(Vec<(u32,
                     .following_reports(),
             )
         }
+        // Closure (DEV 8.5): a barrier in discrete positions, whose
+        // state is what it reports. Percentages would need a Closure
+        // Panel endpoint beneath it.
+        Kind::Barrier => (
+            (0x0230, 1),
+            Device::new()
+                .with_identify(identify(ep, features))
+                .with_closure_control(clc::Config::new(clc::feature::PS))
+                .following_reports(),
+        ),
         // Pump (DEV 5.5): On/Off and the pump's settings go to the pump,
         // its limits are what its interview read, its state what it
         // reports.
@@ -897,6 +908,15 @@ pub fn endpoint<St: Store>(
         ..Default::default()
     };
     e.clusters.extend(clusters);
+    // A Closure says what it closes (DEV 8.5): a ZCL barrier, a Barrier.
+    if kind == Kind::Barrier {
+        e.tags.push(weft_im::model::common::SemanticTag {
+            mfg_code: None,
+            namespace: 0x44,
+            tag: 0x02,
+            label: None,
+        });
+    }
     // Power Topology (Core 11.8) with TreeTopology: the meters measure
     // the thing on this endpoint.
     if types_metered(&e) {
@@ -1165,6 +1185,7 @@ mod tests {
             (7, Kind::WaterValve),
             (8, Kind::DoorLock),
             (9, Kind::Pump),
+            (10, Kind::Barrier),
         ];
         features.door_locks.insert(8, matter_api::DoorLock { lock_type: 0, door: true });
         features.pumps.insert(

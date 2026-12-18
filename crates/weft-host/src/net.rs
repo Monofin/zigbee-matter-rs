@@ -573,6 +573,16 @@ fn value(path: AttributePath, v: Option<i64>, received: Instant, now: Instant) -
             let f = f32::from_bits(v as u32);
             if f.is_nan() { Value::Null } else { Value::F32(f) }
         }
+        // A barrier's OverallCurrentState and OverallTargetState: its
+        // position, the rest unknown.
+        (0x0104, 3) => Value::Structure(vec![
+            weft_tlv::Element::new(weft_tlv::Tag::Context(0), Value::Unsigned(v.max(0) as u64)),
+            weft_tlv::Element::new(weft_tlv::Tag::Context(3), Value::Null),
+        ]),
+        (0x0104, 4) => Value::Structure(vec![weft_tlv::Element::new(
+            weft_tlv::Tag::Context(0),
+            Value::Unsigned(v.max(0) as u64),
+        )]),
         // Pump Capacity is signed.
         (0x0200, 0x13) => Value::Signed(v),
         // Door Lock ActuatorEnabled.

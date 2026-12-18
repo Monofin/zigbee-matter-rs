@@ -39,6 +39,8 @@ pub enum Operation {
     ThermostatUi { attribute: u16, value: u8 },
     /// Lock (true) or unlock a door lock.
     Lock(bool),
+    /// Move a barrier to a percentage open, or stop it (`None`).
+    Barrier(Option<u8>),
     /// A pump's OperationMode (0x20) or ControlMode (0x21).
     PumpMode { attribute: u16, value: u8 },
     Power(PowerCommand),

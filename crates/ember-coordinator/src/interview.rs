@@ -1125,7 +1125,8 @@ pub(crate) async fn interview(
                     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15,
                     0x16, 0x17, 0x20, 0x21,
                 ]),
-                0x0103 => optional.push(3),
+                // MovingState, Capabilities and BarrierPosition.
+                0x0103 => optional.extend([1, 3, 0x0A]),
                 0x0502 => optional.push(0),
                 0x0201 => optional.extend([0x21, 0x22]),
                 // LockType and ActuatorEnabled, which a Matter Door Lock serves.

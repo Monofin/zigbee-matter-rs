@@ -12,6 +12,7 @@ use matter_api::{
 use weft_im::Status;
 use weft_node::app::Effect;
 use weft_node::app::door_lock::DoorLockEffect;
+use weft_node::app::closure_control as cl;
 use weft_node::app::color::ColorEffect;
 use weft_node::app::window_covering::Motion;
 use weft_tlv::{Tag, Value};
@@ -427,6 +428,17 @@ pub fn effects(
             Effect::DoorLock(DoorLockEffect::Operate { operation, .. }) => Operation::Lock(
                 operation == weft_node::app::door_lock::Operation::Lock,
             ),
+            // A barrier moves to fully closed or fully open; its
+            // Signature position is the fully open one.
+            Effect::ClosureControl(cl::Action::Stop) => Operation::Barrier(None),
+            Effect::ClosureControl(cl::Action::MoveTo { position: Some(p), .. }) => {
+                Operation::Barrier(Some(match p {
+                    cl::target_position::MOVE_TO_FULLY_CLOSED => 0,
+                    cl::target_position::MOVE_TO_FULLY_OPEN
+                    | cl::target_position::MOVE_TO_SIGNATURE_POSITION => 100,
+                    _ => return Err(Status::CONSTRAINT_ERROR),
+                }))
+            }
             // A Zigbee valve opens and closes with On/Off; the node keeps
             // the open duration and closes it when that runs out.
             Effect::Valve(m) => Operation::Power(if m.open {
@@ -721,6 +733,20 @@ mod identify_tests {
         };
         assert!(matches!(effects(Kind::DoorLock, &e(Op::Lock), off, &|_, _| None).unwrap()[..], [Operation::Lock(true)]));
         assert!(matches!(effects(Kind::DoorLock, &e(Op::Unlock), off, &|_, _| None).unwrap()[..], [Operation::Lock(false)]));
+    }
+
+    #[test]
+    fn a_closure_moves_its_barrier_fully() {
+        let off = Identifies { physically: false, effects: false };
+        let m = |position| {
+            [Effect::ClosureControl(cl::Action::MoveTo { position: Some(position), latch: None, speed: None })]
+        };
+        let run = |e: &[Effect]| effects(Kind::Barrier, e, off, &|_, _| None);
+        assert!(matches!(run(&m(0)).unwrap()[..], [Operation::Barrier(Some(0))]));
+        assert!(matches!(run(&m(1)).unwrap()[..], [Operation::Barrier(Some(100))]));
+        assert!(matches!(run(&m(4)).unwrap()[..], [Operation::Barrier(Some(100))]));
+        assert!(run(&m(2)).is_err());
+        assert!(matches!(run(&[Effect::ClosureControl(cl::Action::Stop)]).unwrap()[..], [Operation::Barrier(None)]));
     }
 
     #[test]

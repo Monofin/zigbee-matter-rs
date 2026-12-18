@@ -15,6 +15,7 @@ pub enum Function {
     Multistate,
     DoorLock,
     Pump,
+    Barrier,
     Power,
     Level,
     Cover,
@@ -36,6 +37,7 @@ pub fn startup(routes: &Routes) -> Vec<(u16, Function)> {
     work.extend(routes.multistate.keys().map(|ep| (*ep, Function::Multistate)));
     work.extend(routes.door_locks.keys().map(|ep| (*ep, Function::DoorLock)));
     work.extend(routes.pumps.keys().map(|ep| (*ep, Function::Pump)));
+    work.extend(routes.barriers.keys().map(|ep| (*ep, Function::Barrier)));
     for &ep in routes.power.keys() {
         work.push((
             ep,
@@ -103,6 +105,9 @@ pub async fn read(
         Function::Multistate => {
             let (peer, m) = &routes.multistate[&ep];
             crate::multistate::read(radio, directory, *peer, m, seq, until, other).await
+        }
+        Function::Barrier => {
+            crate::barrier::read(radio, directory, routes.barriers[&ep], seq, until, other).await
         }
         Function::Pump => {
             let (peer, p) = routes.pumps[&ep];
@@ -328,6 +333,7 @@ pub fn reconcile(
                 Operation::ThermostatUi { .. } => Function::ThermostatUi,
                 Operation::Lock(_) => Function::DoorLock,
                 Operation::PumpMode { .. } => Function::Pump,
+                Operation::Barrier(_) => Function::Barrier,
                 Operation::Power(_) => Function::Power,
                 Operation::Level(_) => Function::Level,
                 Operation::Color(_) => Function::Color,
@@ -565,6 +571,7 @@ pub fn affected(
         Operation::Power(_) => add(6, &[0]),
         Operation::Lock(_) => add(0x0101, &[0]),
         Operation::PumpMode { attribute, .. } => add(0x0200, &[u32::from(attribute)]),
+        Operation::Barrier(_) => add(0x0104, &[1, 3, 4]),
         Operation::Level(LevelCommand::Action { with_on_off, .. }) => {
             add(8, &[0, 1]);
             if with_on_off {

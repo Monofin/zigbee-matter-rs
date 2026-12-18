@@ -23,6 +23,7 @@ mod motion;
 mod multistate;
 mod door_lock;
 mod pump;
+mod barrier;
 mod observed;
 mod operator;
 mod ota_admin;
@@ -1773,6 +1774,22 @@ async fn main() -> Result<()> {
                                     .await
                                 }
                                 None => Err(anyhow::anyhow!("unbound thermostat")),
+                            },
+                            Operation::Barrier(percent) => match routes.barriers.get(&q.endpoint) {
+                                Some(&peer) => {
+                                    barrier::execute(
+                                        &mut radio,
+                                        &mut directory,
+                                        peer,
+                                        percent,
+                                        &mut sequence,
+                                        q.deadline,
+                                        &mut handle,
+                                        &mut mutation,
+                                    )
+                                    .await
+                                }
+                                None => Err(anyhow::anyhow!("unbound barrier")),
                             },
                             Operation::PumpMode { attribute, value } => match routes.pumps.get(&q.endpoint) {
                                 Some(&(peer, p)) => {

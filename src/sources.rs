@@ -54,6 +54,8 @@ pub struct Routes {
     pub multistate: BTreeMap<u16, ((u64, u8), crate::multistate::Multistate)>,
     /// Door locks.
     pub door_locks: BTreeMap<u16, ((u64, u8), matter_frontend::DoorLock)>,
+    /// Barriers.
+    pub barriers: BTreeMap<u16, (u64, u8)>,
     /// Pumps' Pump Configuration and Control.
     pub pumps: BTreeMap<u16, ((u64, u8), matter_frontend::Pump)>,
     pub meters: BTreeMap<(u16, u32, u32), crate::meter::Probe>,
@@ -82,6 +84,7 @@ impl Routes {
         let mut multistate = BTreeMap::new();
         let mut door_locks = BTreeMap::new();
         let mut pumps = BTreeMap::new();
+        let mut barriers = BTreeMap::new();
         let mut features = matter_frontend::EndpointFeatures::default();
         let mut measurement_peers = BTreeMap::new();
         let mut electrical_peers = BTreeMap::new();
@@ -161,6 +164,7 @@ impl Routes {
                         | Kind::ModeSelect
                         | Kind::DoorLock
                         | Kind::Pump
+                        | Kind::Barrier
                 )
                 // A measurement with its interview: a standard server, or
                 // an Analog Input naming the quantity.
@@ -471,6 +475,13 @@ impl Routes {
                             );
                             wanted.insert((s.endpoint, crate::pump::CLUSTER));
                             power.insert(s.matter_endpoint, (ieee, s.endpoint));
+                        }
+                        Kind::Barrier => {
+                            ensure!(
+                                crate::barrier::classify(&report, &ep),
+                                "missing barrier evidence"
+                            );
+                            barriers.insert(s.matter_endpoint, (ieee, s.endpoint));
                         }
                         Kind::DoorLock => {
                             let lock = crate::door_lock::classify(&report, &ep).ok_or_else(|| {
@@ -902,6 +913,7 @@ impl Routes {
             multistate,
             door_locks,
             pumps,
+            barriers,
             meters,
             features,
             identify_peers,
@@ -1004,6 +1016,12 @@ impl Routes {
             && let Some((_, m)) = self.multistate.get(&id)
         {
             return crate::multistate::reports(id, m, body);
+        }
+        if cl == crate::barrier::CLUSTER
+            && let Some(&id) = self.routes.get(&(ieee, ep, cl))
+            && self.barriers.contains_key(&id)
+        {
+            return crate::barrier::reports(id, body);
         }
         if cl == crate::pump::CLUSTER
             && let Some(&id) = self.routes.get(&(ieee, ep, cl))

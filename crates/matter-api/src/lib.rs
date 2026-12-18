@@ -287,6 +287,8 @@ pub enum Kind {
     Outlet,
     /// A ZCL Door Lock (its shape in [`EndpointFeatures::door_locks`]).
     DoorLock,
+    /// A ZCL Barrier Control (a garage door or gate), served as a Closure.
+    Barrier,
     /// A ZCL pump: On/Off and Pump Configuration and Control (its shape in
     /// [`EndpointFeatures::pumps`]).
     Pump,
@@ -376,7 +378,9 @@ impl Kind {
             | Self::CumulativeExportedEnergy(_)
             | Self::ElectricalMeasurement(_) => cfg!(feature = "energy"),
             Self::Air(_) => cfg!(feature = "air"),
-            Self::PositionAwareCover(_) | Self::DoorLock => cfg!(feature = "covers"),
+            Self::PositionAwareCover(_) | Self::DoorLock | Self::Barrier => {
+                cfg!(feature = "covers")
+            }
             Self::Button => cfg!(feature = "buttons"),
             Self::OnOffLight
             | Self::DimmableLight
@@ -400,6 +404,7 @@ impl Kind {
             Self::Air(substance) => substance.cluster(),
             Self::PositionAwareCover(_) => 0x0102,
             Self::DoorLock => 0x0101,
+            Self::Barrier => 0x0103,
             Self::Contact | Self::WaterLeak => 0x0045,
             Self::SmokeAlarm | Self::CoAlarm => 0x005C,
             Self::Occupancy(_) => 0x0406,

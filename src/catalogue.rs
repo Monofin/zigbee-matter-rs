@@ -252,6 +252,10 @@ pub fn describe(database: &Path, light_index: &Path, interview: &Path) -> Result
         {
             functions.push(json!({"source_endpoint":ep.id,"function":kind,"evidence":"analog_input_application_type"}));
         }
+        if crate::barrier::classify(&report, &ep) {
+            functions.push(json!({"source_endpoint":ep.id,"function":"barrier",
+                "evidence":"interviewed_barrier_moving_state"}));
+        }
         if let Some(p) = crate::pump::classify(&report, &ep) {
             functions.push(json!({"source_endpoint":ep.id,"function":"pump",
                 "evidence":"interviewed_pump_limits","pump_features":p.features}));
