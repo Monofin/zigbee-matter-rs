@@ -48,6 +48,8 @@ pub struct Routes {
     pub fans: BTreeMap<u16, ((u64, u8), matter_frontend::FanSequence)>,
     /// Thermostats' display settings, and whether ScheduleProgrammingVisibility is there.
     pub thermostat_ui: BTreeMap<u16, ((u64, u8), bool)>,
+    /// Measurements an Analog Input gives, by Matter endpoint.
+    analog: BTreeMap<u16, Kind>,
     pub meters: BTreeMap<(u16, u32, u32), crate::meter::Probe>,
     pub features: matter_frontend::EndpointFeatures,
     pub identify_peers: BTreeMap<u16, (u64, u8)>,
@@ -70,6 +72,7 @@ impl Routes {
         let mut thermostats = BTreeMap::new();
         let mut fans = BTreeMap::new();
         let mut thermostat_ui = BTreeMap::new();
+        let mut analog = BTreeMap::new();
         let mut features = matter_frontend::EndpointFeatures::default();
         let mut measurement_peers = BTreeMap::new();
         let mut electrical_peers = BTreeMap::new();
@@ -119,6 +122,7 @@ impl Routes {
             );
             let mut motion_cluster = None;
             let mut lux_cluster = None;
+            let mut analog_cluster = None;
             let mut button_cluster = None;
             let mut profile = 0x0104;
             let cluster = if s.tuya.is_some()
@@ -631,6 +635,14 @@ impl Routes {
                                 crate::motion::Lux::new(s.matter_endpoint, input, cluster),
                             )?;
                         }
+                        // Without the standard server, an Analog Input whose
+                        // ApplicationType names this quantity.
+                        kind if !servers.contains(&u16::try_from(kind.cluster())?)
+                            && crate::analog::measurement(&report, &ep) == Some(kind) =>
+                        {
+                            analog_cluster = Some(crate::analog::CLUSTER);
+                            analog.insert(s.matter_endpoint, kind);
+                        }
                         _ => ensure!(
                             servers.contains(&u16::try_from(s.kind.cluster())?),
                             "missing interviewed measurement server"
@@ -659,7 +671,10 @@ impl Routes {
                         | Kind::DimmableOutlet
                         | Kind::DimmableLight
                         | Kind::Outlet => 6,
-                        _ => u16::try_from(s.kind.cluster())?,
+                        _ => match analog_cluster {
+                            Some(cluster) => cluster,
+                            None => u16::try_from(s.kind.cluster())?,
+                        },
                     }
                 }
             } else {
@@ -805,6 +820,7 @@ impl Routes {
             thermostats,
             fans,
             thermostat_ui,
+            analog,
             meters,
             features,
             identify_peers,
@@ -976,6 +992,15 @@ impl Routes {
             .any(|((ep, _, _), p)| *ep == id && p.cluster == cl)
         {
             return None;
+        }
+        if cl == crate::analog::CLUSTER {
+            let kind = *self.analog.get(&id)?;
+            let Payload::ReportAttributes(attrs) = Payload::decode(f).ok()? else {
+                return None;
+            };
+            let a = attrs.iter().find(|a| a.id == crate::analog::PRESENT_VALUE)?;
+            let value = crate::analog::value(kind, a.value.data_type().id(), a.value.as_bytes())?;
+            return Some(((id, kind.cluster(), 0), value));
         }
         let kind = match self.kinds[&id] {
             Kind::Air(_) => Kind::Air(

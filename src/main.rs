@@ -2,6 +2,7 @@
 #![recursion_limit = "256"]
 mod air;
 mod alive;
+mod analog;
 mod battery;
 mod cache;
 mod catalogue;

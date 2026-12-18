@@ -242,6 +242,11 @@ pub fn describe(database: &Path, light_index: &Path, interview: &Path) -> Result
                 functions.push(json!({"source_endpoint":ep.id,"function":kind,"evidence":"interviewed_server"}));
             }
         }
+        if let Some(kind) = crate::analog::measurement(&report, &ep)
+            && !ep.servers.contains(&(kind.cluster() as u16))
+        {
+            functions.push(json!({"source_endpoint":ep.id,"function":kind,"evidence":"analog_input_application_type"}));
+        }
     }
     Ok(
         json!({"model":descriptor.model,"manufacturer":descriptor.manufacturer,"definitions":definitions,"functions":functions}),
