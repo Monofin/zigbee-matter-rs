@@ -7,9 +7,9 @@
 //! samples and gestures all wake the same loop.
 //!
 //! What this host serves so far: the measurement sensors, contact and leak
-//! detectors, occupancy, buttons and batteries. Kinds that need commands
-//! carried out on the device are refused by [`check_endpoints`] until Weft
-//! can answer a command after the device has acted (see the port plan).
+//! detectors, occupancy, buttons, batteries, lights and outlets. A light's
+//! commands go to the device side as [`Request`]s, and the controller's
+//! response waits for the device. Other kinds are refused when served.
 mod commands;
 mod endpoints;
 mod net;
@@ -21,6 +21,32 @@ use std::path::Path;
 use tokio::sync::watch;
 
 pub use endpoints::verify_restored_state;
+
+/// How reliable messages to one controller fared since the last
+/// [`Delivery`] for it.
+#[derive(Clone, Debug, Default)]
+pub struct Delivery {
+    pub fabric: u8,
+    pub node: u64,
+    /// Each acknowledged message's time from first transmission to
+    /// acknowledgement. Weft keeps the latest exactly; earlier ones in the
+    /// same batch are their mean.
+    pub acknowledged: Vec<std::time::Duration>,
+    /// Retransmissions in all.
+    pub retransmissions: u64,
+    /// Messages given up on, and of those, reports.
+    pub failed: u64,
+    pub reports_failed: u64,
+    /// Subscriptions ended by a failed report.
+    pub subscriptions_ended: u64,
+}
+
+static DELIVERY: std::sync::OnceLock<fn(&Delivery)> = std::sync::OnceLock::new();
+
+/// Call `f` with each controller's deliveries as they change. Set once.
+pub fn set_delivery_observer(f: fn(&Delivery)) {
+    let _ = DELIVERY.set(f);
+}
 
 static STOP: tokio::sync::Notify = tokio::sync::Notify::const_new();
 

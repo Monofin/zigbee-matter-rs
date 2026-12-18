@@ -21,7 +21,7 @@ use weft_node::io::{
     LinuxPlatform, bind_matter, bind_mdns, interfaces_changed, recv_matter, send_all, sync_multicast,
     watch_interfaces,
 };
-use weft_node::runtime::{Config, ExposeError, FileStore, MdnsHost, Node};
+use weft_node::runtime::{Config, ExposeError, FileStore, MdnsHost, Node, PeerDelivery};
 use weft_tlv::Value;
 
 type N = Node<FileStore>;
@@ -101,6 +101,47 @@ fn status(e: CommandError) -> Status {
     match e {
         CommandError::Busy => Status::BUSY,
         CommandError::Failure => Status::FAILURE,
+    }
+}
+
+/// What each controller's deliveries were when last told, to tell the
+/// observer what changed.
+#[derive(Default)]
+struct Deliveries(BTreeMap<(u8, u64), PeerDelivery>);
+
+impl Deliveries {
+    fn observe(&mut self, node: &N) {
+        let Some(observer) = crate::DELIVERY.get() else {
+            return;
+        };
+        for p in node.peer_delivery() {
+            let key = (p.fabric_index, p.node_id);
+            let before = self.0.get(&key).cloned().unwrap_or_default();
+            if before == p {
+                continue;
+            }
+            let acks = p.acknowledged.saturating_sub(before.acknowledged);
+            let mut acknowledged = Vec::new();
+            if acks > 0 {
+                let total = p.total_ack.saturating_sub(before.total_ack);
+                let last = p.last_ack.unwrap_or_default().min(total);
+                if acks > 1 {
+                    let rest = (total - last) / u32::try_from(acks - 1).unwrap_or(u32::MAX);
+                    acknowledged.extend(std::iter::repeat_n(rest, (acks - 1) as usize));
+                }
+                acknowledged.push(last);
+            }
+            observer(&crate::Delivery {
+                fabric: p.fabric_index,
+                node: p.node_id,
+                acknowledged,
+                retransmissions: p.retransmissions.saturating_sub(before.retransmissions),
+                failed: p.failed.saturating_sub(before.failed),
+                reports_failed: p.reports_failed.saturating_sub(before.reports_failed),
+                subscriptions_ended: p.subscriptions_ended.saturating_sub(before.subscriptions_ended),
+            });
+            self.0.insert(key, p);
+        }
     }
 }
 
@@ -550,6 +591,7 @@ pub async fn serve(
         }
     };
     let mut joined = BTreeSet::new();
+    let mut deliveries = Deliveries::default();
     let mut buf = vec![0u8; 9000];
     loop {
         send_all(&mut node, matter.get_ref(), Some((mdns.get_ref(), index)));
@@ -646,6 +688,7 @@ pub async fn serve(
         for (n, e) in node.take_effects() {
             bridge.effect(&mut node, n, e);
         }
+        deliveries.observe(&node);
     }
 }
 

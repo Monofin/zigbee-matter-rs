@@ -287,9 +287,39 @@ fn record(subject: Subject, measure: Measure, micros: u64, failed: bool, detail:
     });
 }
 
-// Matter deliveries and reports to controllers are not measured on Weft
-// yet: Weft does not report per-peer MRP outcomes to the application. The
-// Zigbee side's measures are kept.
+/// Reliable messages to a Matter controller were acknowledged or given up
+/// on. Weft counts them per controller, without addresses or report waits.
+pub fn on_delivery(d: &matter_frontend::Delivery) {
+    let subject = Subject::Controller { fabric: d.fabric, node: d.node };
+    let who = format!("fab {} node {:x}", d.fabric, d.node);
+    if d.retransmissions > 0 || d.failed > 0 {
+        log::info!(
+            target: "latency",
+            "Matter messages to {who}: {} acknowledged, {} given up ({} reports, {} subscriptions ended), {} resends",
+            d.acknowledged.len(), d.failed, d.reports_failed, d.subscriptions_ended, d.retransmissions
+        );
+    }
+    with(|s| {
+        let at = SystemTime::now();
+        s.hour.start.get_or_insert(at);
+        let mut spread = None;
+        for &elapsed in &d.acknowledged {
+            let us = micros(elapsed);
+            let detail = format!("Matter message to {who}: acknowledged after {}", show(us));
+            spread = Some(s.hour.record(subject, Measure::MatterAck, Measurement { micros: us, failed: false, at, detail }));
+        }
+        for _ in 0..d.failed {
+            let detail = format!("Matter message to {who}: not acknowledged, given up");
+            spread = Some(s.hour.record(subject, Measure::MatterAck, Measurement { micros: 0, failed: true, at, detail }));
+        }
+        if let Some(spread) = spread
+            && d.retransmissions > 0
+        {
+            spread.resent += 1;
+            spread.resends += d.retransmissions;
+        }
+    });
+}
 
 /// A frame to a Zigbee device was delivered (`status` 0) or not.
 pub fn zigbee_delivery(ieee: u64, endpoint: u8, cluster: u16, elapsed: Duration, status: u8) {
@@ -446,6 +476,7 @@ impl Digest {
 /// Keep digests in `dir`.
 pub fn start(dir: &Path) {
     with(|s| s.dir = Some(dir.to_owned()));
+    matter_frontend::set_delivery_observer(on_delivery);
     tokio::spawn(async {
         loop {
             // Until the next wall-clock hour.
