@@ -1,18 +1,21 @@
 //! The node's loop: Weft's sans-IO node driven from the bridge's tokio task.
+use crate::commands;
 use crate::endpoints::{self, AGGREGATOR, AGGREGATOR_KEY, key};
 use anyhow::{Context as _, Result, anyhow};
 use matter_api::{
-    Applied, AttributePath, EndpointFeatures, Gesture, Instance, Kind, Request, Samples, Update,
-    Updates,
+    Applied, AttributePath, CommandError, CommandPermit, Commands, EndpointFeatures, Gesture,
+    Instance, Kind, Operation, Receipt, Request, Samples, Update, Updates,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::Ipv6Addr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use tokio::io::unix::AsyncFd;
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
+use weft_im::Status;
 use weft_im::engine::model::Endpoint;
 use weft_node::app::switch as sw;
+use weft_node::app::{DeviceCommand, Effect};
 use weft_node::factory::FactoryData;
 use weft_node::io::{
     LinuxPlatform, bind_matter, bind_mdns, interfaces_changed, recv_matter, send_all, sync_multicast,
@@ -41,9 +44,62 @@ fn default_interface() -> Result<String> {
         .context("no default route: cannot choose the Matter interface")
 }
 
+/// How long the backend may work on one operation: its radio exchanges,
+/// retries and read-back. The backend answers every request by then.
+const OPERATION_WORK: Duration = Duration::from_secs(8);
+
+/// Why a job runs, and so what its end means.
+#[derive(Debug)]
+enum Purpose {
+    /// A client's command, by its ticket; 0 for a group command, which no
+    /// one awaits.
+    Command(u32),
+    /// A setting a client wrote, at this path.
+    Write(AttributePath),
+    /// The StartUp settings the device holds.
+    Startup,
+    /// Identify.
+    Identify,
+}
+
+/// Operations for one endpoint, carried out in order.
+struct Job {
+    ep: u16,
+    purpose: Purpose,
+    ops: VecDeque<Operation>,
+    /// A scene's: a newer command on the endpoint supersedes the rest.
+    permit: Option<CommandPermit>,
+    waiting: Option<oneshot::Receiver<Result<Receipt, CommandError>>>,
+}
+
+/// The next answer from the backend, by job.
+async fn next_reply(jobs: &mut [Job]) -> (usize, Result<Receipt, CommandError>) {
+    std::future::poll_fn(|cx| {
+        for (i, j) in jobs.iter_mut().enumerate() {
+            if let Some(rx) = &mut j.waiting
+                && let std::task::Poll::Ready(r) = std::pin::Pin::new(rx).poll(cx)
+            {
+                // A backend that drops a request did not carry it out.
+                return std::task::Poll::Ready((i, r.unwrap_or(Err(CommandError::Failure))));
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
+
+fn status(e: CommandError) -> Status {
+    match e {
+        CommandError::Busy => Status::BUSY,
+        CommandError::Failure => Status::FAILURE,
+    }
+}
+
 /// A bridged endpoint as the node serves it.
 struct Served {
     key: Vec<u8>,
+    /// The node's endpoint number.
+    number: u16,
     kind: Kind,
     features: EndpointFeatures,
     reachable: bool,
@@ -56,10 +112,13 @@ struct Bridge {
     given: BTreeMap<AttributePath, Option<i64>>,
     /// Paths the node refused, logged once each.
     refused: BTreeSet<AttributePath>,
-    /// Button releases due: the node derives long presses from how long a
-    /// press lasts, so a Hold gesture is a press held past the long-press
-    /// time.
-    releases: BTreeMap<Instant, Vec<u16>>,
+    /// The bridge's endpoint of each node endpoint.
+    numbers: BTreeMap<u16, u16>,
+    commands: Commands,
+    jobs: Vec<Job>,
+    /// Lights whose StartUp settings are still to be read: read when the
+    /// device is next heard from.
+    startup: BTreeSet<u16>,
     instance_id: String,
 }
 
@@ -70,10 +129,15 @@ impl Bridge {
         let n = node
             .expose(&k, e, Instant::now())
             .map_err(|e| anyhow!("endpoint {ep}: {e:?}"))?;
+        self.numbers.insert(n, ep);
+        if features.lighting.contains(&ep) {
+            self.startup.insert(ep);
+        }
         self.served.insert(
             ep,
             Served {
                 key: k,
+                number: n,
                 kind,
                 features: features.only(ep),
                 reachable: true,
@@ -86,7 +150,9 @@ impl Bridge {
     fn withdraw(&mut self, node: &mut N, ep: u16) -> Result<()> {
         if let Some(s) = self.served.remove(&ep) {
             node.withdraw(&s.key, Instant::now()).map_err(ex)?;
+            self.numbers.remove(&s.number);
         }
+        self.startup.remove(&ep);
         self.given.retain(|p, _| p.0 != ep);
         Ok(())
     }
@@ -94,19 +160,23 @@ impl Bridge {
     /// Gives the node every value and reachability that changed.
     fn sync(&mut self, node: &mut N, samples: &Samples, freshness: Duration) {
         let now = Instant::now();
+        let mut heard = BTreeSet::new();
         for (&path, sample) in samples.iter() {
-            let Some(s) = self.served.get(&path.0) else {
-                continue;
-            };
-            if self.given.get(&path) == Some(&sample.value) {
+            if !self.served.contains_key(&path.0) || self.given.get(&path) == Some(&sample.value) {
                 continue;
             }
-            let r = give(node, &s.key, path, sample.value, now);
-            if let Err(e) = r
-                && self.refused.insert(path) {
-                    eprintln!("Matter: endpoint {} {:#06x}/{:#06x}: value {:?} refused: {e:#}", path.0, path.1, path.2, sample.value);
-                }
-            self.given.insert(path, sample.value);
+            self.give(node, path, sample.value, now);
+            heard.insert(path.0);
+        }
+        let due: Vec<u16> = self.startup.intersection(&heard).copied().collect();
+        for ep in due {
+            self.startup.remove(&ep);
+            let mut ops = VecDeque::from([Operation::ReadStartup { level: false }]);
+            if self.served[&ep].kind.dimmable() {
+                ops.push_back(Operation::ReadStartup { level: true });
+            }
+            let job = Job { ep, purpose: Purpose::Startup, ops, permit: None, waiting: None };
+            self.advance(node, job);
         }
         for (&ep, s) in &mut self.served {
             let reachable = samples.reachable(ep, now, freshness);
@@ -119,44 +189,193 @@ impl Bridge {
         }
     }
 
+    /// Gives the node the value the device has at `path`, logging a
+    /// refusal once.
+    fn give(&mut self, node: &mut N, path: AttributePath, v: Option<i64>, now: Instant) {
+        let Some(s) = self.served.get(&path.0) else {
+            return;
+        };
+        self.given.insert(path, v);
+        let Some(value) = value(path, v) else {
+            return;
+        };
+        let r = match path.1 {
+            // Power Source.
+            0x002F => node.set_power_source(&s.key, path.2, value, now),
+            _ => node.report_attribute(&s.key, path.1, path.2, value, now),
+        };
+        if let Err(e) = r
+            && self.refused.insert(path)
+        {
+            eprintln!(
+                "Matter: endpoint {} {:#06x}/{:#06x}: value {v:?} refused: {e:?}",
+                path.0, path.1, path.2
+            );
+        }
+    }
+
+    /// A press the device classified: the node moves the switch and
+    /// generates its events.
     fn gesture(&mut self, node: &mut N, ep: u16, g: Gesture) {
         let Some(s) = self.served.get(&ep) else {
             return;
         };
         let now = Instant::now();
-        let mut position = |p: u64| {
-            node.report_attribute(&s.key, sw::ID, sw::attr::CURRENT_POSITION, Value::Unsigned(p), now)
-        };
+        let mut give = |g| node.switch_gesture(&s.key, g, now);
         let r = match g {
-            Gesture::Single => position(1).and_then(|()| position(0)),
-            Gesture::Double => position(1)
-                .and_then(|()| position(0))
-                .and_then(|()| position(1))
-                .and_then(|()| position(0)),
-            Gesture::Hold => {
-                let held = sw::Config::momentary(0).long_press_ms;
-                self.releases
-                    .entry(now + Duration::from_millis(held + 1))
-                    .or_default()
-                    .push(ep);
-                position(1)
-            }
+            Gesture::Single => give(sw::Gesture::Presses { position: 1, count: 1 }),
+            Gesture::Double => give(sw::Gesture::Presses { position: 1, count: 2 }),
+            // The device reports no release.
+            Gesture::Hold => give(sw::Gesture::LongPress { position: 1 })
+                .and_then(|()| give(sw::Gesture::LongRelease)),
         };
         if let Err(e) = r {
             eprintln!("Matter: button {ep}: {g:?}: {e:?}");
         }
     }
 
-    fn release_due(&mut self, node: &mut N) {
+    /// Sends a job's next operation to the backend, or ends the job when
+    /// none is left.
+    fn advance(&mut self, node: &mut N, mut job: Job) {
+        let Some(operation) = job.ops.pop_front() else {
+            return self.finish(node, job, Ok(()));
+        };
         let now = Instant::now();
-        let due: Vec<_> = self.releases.range(..=now).map(|(k, _)| *k).collect();
-        for at in due {
-            for ep in self.releases.remove(&at).unwrap_or_default() {
-                if let Some(s) = self.served.get(&ep) {
-                    let _ = node.report_attribute(&s.key, sw::ID, sw::attr::CURRENT_POSITION, Value::Unsigned(0), now);
+        let (reply, rx) = oneshot::channel();
+        let request = Request {
+            permit: None,
+            endpoint: job.ep,
+            operation,
+            submitted: job.permit.as_ref().map_or(now, |p| p.started),
+            deadline: now + OPERATION_WORK,
+            reply,
+        };
+        match self.commands.enqueue(request, job.permit.as_ref()) {
+            Ok(()) => {
+                job.waiting = Some(rx);
+                self.jobs.push(job);
+            }
+            Err(e) => self.finish(node, job, Err(e)),
+        }
+    }
+
+    /// The backend answered job `i`'s operation.
+    fn replied(&mut self, node: &mut N, i: usize, r: Result<Receipt, CommandError>) {
+        let mut job = self.jobs.swap_remove(i);
+        job.waiting = None;
+        match r {
+            Ok(receipt) => {
+                let now = Instant::now();
+                for (path, v) in receipt.confirmed {
+                    self.give(node, path, v, now);
+                }
+                self.advance(node, job);
+            }
+            Err(e) => self.finish(node, job, Err(e)),
+        }
+    }
+
+    fn finish(&mut self, node: &mut N, job: Job, outcome: Result<(), CommandError>) {
+        let now = Instant::now();
+        if let Err(e) = outcome {
+            eprintln!("Matter: endpoint {}: {:?}: {e}", job.ep, job.purpose);
+        }
+        match job.purpose {
+            Purpose::Command(0) => {}
+            Purpose::Command(ticket) => {
+                if let Err(e) = node.complete_command(ticket, outcome.map_err(status), now) {
+                    eprintln!("Matter: command {ticket}: {e}");
                 }
             }
+            // The node took the write; the device holds what it held.
+            Purpose::Write(path) if outcome.is_err() => {
+                if let Some(v) = self.given.remove(&path) {
+                    self.give(node, path, v, now);
+                }
+            }
+            Purpose::Startup if outcome.is_err() && self.served.contains_key(&job.ep) => {
+                self.startup.insert(job.ep);
+            }
+            _ => {}
         }
+    }
+
+    /// A command for a device that follows its reports.
+    fn command(&mut self, node: &mut N, number: u16, c: DeviceCommand) {
+        let ticket = c.ticket;
+        let fail = |node: &mut N, s: Status| {
+            if ticket != 0
+                && let Err(e) = node.complete_command(ticket, Err(s), Instant::now())
+            {
+                eprintln!("Matter: command {ticket}: {e}");
+            }
+        };
+        let Some((ep, kind)) = self
+            .numbers
+            .get(&number)
+            .and_then(|ep| self.served.get(ep).map(|s| (*ep, s.kind)))
+        else {
+            return fail(node, Status::FAILURE);
+        };
+        let ops = if commands::is_scene_recall(c.cluster) {
+            commands::scene(kind, &c.effects)
+        } else {
+            commands::command(kind, c.cluster, c.command, &c.fields).map(|op| vec![op])
+        };
+        let ops = match ops {
+            Ok(ops) => VecDeque::from(ops),
+            Err(s) => {
+                eprintln!(
+                    "Matter: endpoint {ep}: command {:#06x}/{:#04x} refused: {s:?}",
+                    c.cluster, c.command
+                );
+                return fail(node, s);
+            }
+        };
+        let permit = if ops.len() > 1 {
+            match self.commands.reserve_scene(ep) {
+                Ok(p) => Some(p),
+                Err(e) => return fail(node, status(e)),
+            }
+        } else {
+            None
+        };
+        self.advance(
+            node,
+            Job { ep, purpose: Purpose::Command(ticket), ops, permit, waiting: None },
+        );
+    }
+
+    /// What the node asks of a device beyond its commands: identify, and
+    /// settings written.
+    fn effect(&mut self, node: &mut N, number: u16, e: Effect) {
+        let Some(&ep) = self.numbers.get(&number) else {
+            return;
+        };
+        let Some(s) = self.served.get(&ep) else {
+            return;
+        };
+        let f = &s.features;
+        let physical = f.identification.contains_key(&ep) && !f.local_identify.contains(&ep);
+        let (purpose, op) = match e {
+            Effect::Identify { time } if physical => (Purpose::Identify, Operation::Identify(time)),
+            Effect::TriggerEffect { effect, .. }
+                if physical && f.identification_effects.contains(&ep) =>
+            {
+                (Purpose::Identify, Operation::IdentifyEffect(effect))
+            }
+            Effect::Written { cluster, attribute, ref value } => {
+                match commands::written(cluster, attribute, value) {
+                    Some(op) => (Purpose::Write((ep, cluster, attribute)), op),
+                    None => return,
+                }
+            }
+            _ => return,
+        };
+        self.advance(
+            node,
+            Job { ep, purpose, ops: VecDeque::from([op]), permit: None, waiting: None },
+        );
     }
 
     fn apply(&mut self, node: &mut N, update: &Update) -> Result<Applied> {
@@ -200,25 +419,29 @@ impl Bridge {
     }
 }
 
-/// The value the node takes for a sample at `path`.
-fn value(path: AttributePath, v: Option<i64>) -> Value {
-    match (path.1, path.2, v) {
-        (_, _, None) => Value::Null,
+/// The value the node takes for a sample at `path`; `None` for one the
+/// device holds no valid value for.
+fn value(path: AttributePath, v: Option<i64>) -> Option<Value> {
+    let Some(v) = v else {
+        return Some(Value::Null);
+    };
+    Some(match (path.1, path.2) {
         // Temperature and Pressure MeasuredValue are int16.
-        (0x0402 | 0x0403, 0..=3, Some(v)) => Value::Signed(v),
-        // Boolean State StateValue.
-        (0x0045, 0, Some(v)) => Value::Bool(v != 0),
-        (_, _, Some(v)) => Value::Unsigned(v.max(0) as u64),
-    }
-}
-
-fn give(node: &mut N, key: &[u8], path: AttributePath, v: Option<i64>, now: Instant) -> Result<()> {
-    let value = value(path, v);
-    match path.1 {
-        // Power Source.
-        0x002F => node.set_power_source(key, path.2, value, now).map_err(ex),
-        _ => node.report_attribute(key, path.1, path.2, value, now).map_err(ex),
-    }
+        (0x0402 | 0x0403, 0..=3) => Value::Signed(v),
+        // Boolean State StateValue; OnOff and GlobalSceneControl.
+        (0x0045, 0) | (0x0006, 0 | 0x4000) => Value::Bool(v != 0),
+        // StartUpOnOff, StartUpCurrentLevel: 0xFF is null.
+        (0x0006, 0x4003) | (0x0008, 0x4000) if v == 0xFF => Value::Null,
+        // CurrentLevel: ZCL 0xFF invalidates; MinLevel is 1.
+        (0x0008, 0) if !(1..=254).contains(&v) => Value::Null,
+        // OnLevel: 0xFF (and 0, which ZCL devices use alike) is null.
+        (0x0008, 0x0011) if v == 0 || v == 0xFF => Value::Null,
+        // StartUpColorTemperatureMireds: 0xFFFF is null.
+        (0x0300, 0x4010) if v == 0xFFFF => Value::Null,
+        // A color value the device gave out of its range.
+        (0x0300, _) if v < 0 => return None,
+        _ => Value::Unsigned(v.max(0) as u64),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -230,7 +453,7 @@ pub async fn serve(
     features: &EndpointFeatures,
     mut rx: watch::Receiver<Samples>,
     mut gestures: mpsc::Receiver<(u16, Gesture)>,
-    _requests: mpsc::Sender<Request>,
+    requests: mpsc::Sender<Request>,
     mut updates: Option<Updates>,
     stop: &Notify,
 ) -> Result<()> {
@@ -247,6 +470,12 @@ pub async fn serve(
     };
     let mut cfg = Config::new(&ifname);
     cfg.port = settings.matter_port;
+    // Every light and outlet has a Groups cluster, which needs four
+    // memberships per fabric, and a fabric may use half of them
+    // (11.27.6.1): room for as many as the bridge can serve.
+    let memberships = u16::try_from(8 * matter_api::MAX_BRIDGED_ENDPOINTS).unwrap_or(u16::MAX);
+    cfg.group_limits.memberships = memberships;
+    cfg.group_limits.mcast_addrs = memberships;
     let matter = bind_matter(cfg.port).with_context(|| format!("UDP port {}", cfg.port))?;
     let mdns = bind_mdns(iface.index).with_context(|| format!("mDNS on {ifname}"))?;
     mdns.set_nonblocking(true)?;
@@ -268,7 +497,10 @@ pub async fn serve(
         served: BTreeMap::new(),
         given: BTreeMap::new(),
         refused: BTreeSet::new(),
-        releases: BTreeMap::new(),
+        numbers: BTreeMap::new(),
+        commands: Commands::new(requests),
+        jobs: Vec::new(),
+        startup: BTreeSet::new(),
         instance_id: settings.instance_id.to_string(),
     };
     let mut numbers = Vec::new();
@@ -316,7 +548,6 @@ pub async fn serve(
         }
         let next = [
             node.poll_timeout(),
-            bridge.releases.keys().next().copied(),
             rx.borrow().activity_deadline(Instant::now(), freshness),
         ]
         .into_iter()
@@ -378,6 +609,7 @@ pub async fn serve(
                 bridge.sync(&mut node, &samples, freshness);
             }
             Some((ep, g)) = gestures.recv() => bridge.gesture(&mut node, ep, g),
+            (i, r) = next_reply(&mut bridge.jobs) => bridge.replied(&mut node, i, r),
             Some((update, reply)) = async {
                 match &mut updates {
                     Some(u) => u.recv().await,
@@ -397,11 +629,11 @@ pub async fn serve(
             }
         }
         node.handle_timeout(Instant::now())?;
-        bridge.release_due(&mut node);
-        // Values the node has for the application: the bridge's sensors
-        // take no commands, so effects are only logged.
-        for (ep, e) in node.take_effects() {
-            eprintln!("Matter: endpoint {ep}: {e:?}");
+        for (n, c) in node.take_commands() {
+            bridge.command(&mut node, n, c);
+        }
+        for (n, e) in node.take_effects() {
+            bridge.effect(&mut node, n, e);
         }
     }
 }

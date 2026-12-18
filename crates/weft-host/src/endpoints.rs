@@ -1,12 +1,18 @@
 //! The node's identity and the bridged endpoints, built from the bridge's
 //! description of them.
 use anyhow::{Context as _, Result, anyhow, bail};
-use matter_api::{Battery, EndpointFeatures, Instance, Kind, PrimaryCell, Technology};
+use matter_api::{
+    Battery, ColorFeatures, EndpointFeatures, Instance, Kind, Presentation, PrimaryCell, Technology,
+};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use weft_im::engine::model::Endpoint;
 use weft_im::model::cluster::InstanceConfig;
 use weft_node::app::boolean_state as bs;
+use weft_node::app::color as cc;
+use weft_node::app::level as lvl;
+use weft_node::app::on_off as oo;
+use weft_node::app::scenes;
 use weft_node::app::identify::{self as idf, IdentifyType};
 use weft_node::app::measurement::{self as ms, Measure};
 use weft_node::app::occupancy as oc;
@@ -136,9 +142,78 @@ fn write_private(p: &Path, b: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// What an endpoint of `kind` is on Matter: its application device type
+/// The Identify cluster of a light or outlet `ep`: its presentation, and
+/// TriggerEffect when the device shows effects. An endpoint identified on
+/// the bridge itself has no physical presentation.
+fn identify(ep: u16, features: &EndpointFeatures) -> idf::Config {
+    let identify_type = if features.local_identify.contains(&ep) {
+        IdentifyType::None
+    } else {
+        match features.identification.get(&ep) {
+            None => IdentifyType::None,
+            Some(Presentation::LightOutput) => IdentifyType::LightOutput,
+            Some(Presentation::VisibleIndicator) => IdentifyType::VisibleIndicator,
+            Some(Presentation::AudibleBeep) => IdentifyType::AudibleBeep,
+            Some(Presentation::Display) => IdentifyType::Display,
+            Some(Presentation::Actuator) => IdentifyType::Actuator,
+        }
+    };
+    idf::Config {
+        identify_type,
+        trigger_effect: features.identification_effects.contains(&ep),
+    }
+}
+
+/// The Level Control of a dimmable endpoint: 1 to 254, its level unknown
+/// until the device reports it. The bridge's devices fade at their own
+/// rate, so there are no transition-time attributes.
+fn level(lighting: bool) -> lvl::Config {
+    lvl::Config {
+        features: lvl::feature::OO | if lighting { lvl::feature::LT } else { 0 },
+        min: 1,
+        max: 254,
+        level: None,
+        transitions: false,
+    }
+}
+
+/// The Color Control of a color light with these capabilities. There is no
+/// color loop, and the primaries are unknown.
+fn color(c: ColorFeatures) -> cc::Config {
+    let mut features = 0;
+    if c.hue_saturation {
+        features |= cc::feature::HS;
+    }
+    if c.enhanced_hue {
+        features |= cc::feature::EHUE;
+    }
+    if c.xy {
+        features |= cc::feature::XY;
+    }
+    let mut config = match c.temperature {
+        Some(t) => cc::Config::color_temperature(t.min_mireds, t.max_mireds),
+        None => cc::Config {
+            temperatures: None,
+            ..cc::Config::extended_color()
+        },
+    };
+    config.features = features | if c.temperature.is_some() { cc::feature::CT } else { 0 };
+    config.primaries = None;
+    config.mode = if c.temperature.is_some() {
+        cc::mode::CT
+    } else if c.xy {
+        cc::mode::XY
+    } else if c.enhanced_hue {
+        cc::mode::EHS
+    } else {
+        cc::mode::HS
+    };
+    config
+}
+
+/// What endpoint `ep` of `kind` is on Matter: its application device type
 /// and the device behind it.
-fn device(kind: Kind) -> Result<((u32, u16), Device)> {
+fn device(ep: u16, kind: Kind, features: &EndpointFeatures) -> Result<((u32, u16), Device)> {
     let sensor = || {
         Device::new().with_identify(idf::Config {
             identify_type: IdentifyType::None,
@@ -146,6 +221,22 @@ fn device(kind: Kind) -> Result<((u32, u16), Device)> {
         })
     };
     let measurement = |m, min, max| sensor().with_measurement(ms::Config::new(m, min, max));
+    let lighting = features.lighting.contains(&ep);
+    // A light or outlet: its state is what the device reports, its commands
+    // go to the device, and the device applies its own StartUp settings
+    // when it is powered.
+    let switched = || {
+        Device::new()
+            .with_identify(identify(ep, features))
+            .with_groups(true)
+            .with_on_off(oo::Config {
+                features: if lighting { oo::feature::LT } else { 0 },
+                on: false,
+            })
+            .with_scenes(scenes::Config::default())
+            .following_reports()
+            .powered_by_application()
+    };
     Ok(match kind {
         Kind::Temperature => (
             (0x0302, 3),
@@ -162,10 +253,13 @@ fn device(kind: Kind) -> Result<((u32, u16), Device)> {
             (0x0015, 2),
             sensor().with_boolean_state(bs::Config::default()),
         ),
-        // Water Leak Detector (DEV 7.13).
+        // Water Leak Detector (DEV 7.13): StateChange events mandatory.
         Kind::WaterLeak => (
-            (0x0043, 1),
-            sensor().with_boolean_state(bs::Config::default()),
+            (0x0043, 2),
+            sensor().with_boolean_state(bs::Config {
+                change_event: true,
+                ..Default::default()
+            }),
         ),
         Kind::Occupancy(t) => (
             (0x0107, 4),
@@ -185,6 +279,20 @@ fn device(kind: Kind) -> Result<((u32, u16), Device)> {
                 sw::feature::MSR | sw::feature::MSL | sw::feature::MSM,
             )),
         ),
+        Kind::OnOffLight => ((0x0100, 4), switched()),
+        Kind::DimmableLight => ((0x0101, 4), switched().with_level(level(lighting))),
+        Kind::ColorTemperatureLight(limits) => (
+            (0x010C, 5),
+            switched()
+                .with_level(level(lighting))
+                .with_color(color(limits.into())),
+        ),
+        Kind::ExtendedColorLight(c) => (
+            (0x010D, 5),
+            switched().with_level(level(lighting)).with_color(color(c)),
+        ),
+        Kind::Outlet => ((0x010A, 5), switched()),
+        Kind::DimmableOutlet => ((0x010B, 6), switched().with_level(level(lighting))),
         k => bail!("{k:?} is not served on Weft yet"),
     })
 }
@@ -216,7 +324,7 @@ pub fn endpoint<St: Store>(
     features: &EndpointFeatures,
     instance_id: &str,
 ) -> Result<Endpoint> {
-    let (device_type, device) = device(kind)?;
+    let (device_type, device) = device(ep, kind, features)?;
     let (_, clusters) = node
         .device(device)
         .map_err(|e| anyhow!("endpoint {ep}: {e:?}"))?;
@@ -261,8 +369,15 @@ pub fn endpoint<St: Store>(
 /// cluster with its feature map and attributes.
 pub fn shape(ep: u16, kind: Kind, features: &EndpointFeatures) -> Result<String> {
     let mut out = String::new();
-    let (device_type, _) = device(kind)?;
-    out.push_str(&format!("{ep}:{device_type:?}"));
+    let (device_type, _) = device(ep, kind, features)?;
+    out.push_str(&format!("{ep}:{device_type:?}:{kind:?}"));
+    if kind.supports_scenes() {
+        out.push_str(&format!(
+            ";lighting:{};identify:{:?}",
+            features.lighting.contains(&ep),
+            identify(ep, features),
+        ));
+    }
     if let Some(b) = features.batteries.get(&ep) {
         out.push_str(&format!(";battery:{:?}", (b.cell, b.voltage, b.percentage)));
     }
@@ -279,8 +394,8 @@ pub fn verify_restored_state(root: &Path, kinds: &std::collections::BTreeMap<u16
         metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0,
         "restored fabric directory must be private"
     );
-    for &kind in kinds.values() {
-        device(kind)?;
+    for (&ep, &kind) in kinds {
+        device(ep, kind, &EndpointFeatures::default())?;
     }
     let dir = root.join("weft");
     let raw = std::fs::read(dir.join("factory.tlv")).context("weft/factory.tlv")?;

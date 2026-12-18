@@ -10,6 +10,7 @@
 //! detectors, occupancy, buttons and batteries. Kinds that need commands
 //! carried out on the device are refused by [`check_endpoints`] until Weft
 //! can answer a command after the device has acted (see the port plan).
+mod commands;
 mod endpoints;
 mod net;
 
