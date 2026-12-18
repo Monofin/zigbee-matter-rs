@@ -536,8 +536,7 @@ impl Bridge {
                     self.expose(node, ep, kind, &update.features)?;
                     applied.added.push(ep);
                 }
-                Some(s) if s.kind == kind && format!("{:?}", s.features.labels) == format!("{:?}", only.labels)
-                    && s.features.names == only.names && s.features.serials == only.serials => {}
+                Some(s) if unchanged((s.kind, &s.features), (kind, &only)) => {}
                 Some(s) => {
                     let reshaped = !crate::same_shape(ep, (s.kind, &s.features), (kind, &update.features))?;
                     self.withdraw(node, ep)?;
@@ -552,6 +551,19 @@ impl Bridge {
         }
         Ok(applied)
     }
+}
+
+/// Whether an endpoint served as `old` needs nothing re-exposed to be
+/// `new`: the same kind, labels, names, serials and versions (a device's
+/// firmware update changes its Bridged Basic versions, which are fixed until
+/// the endpoint is exposed again).
+fn unchanged(old: (Kind, &EndpointFeatures), new: (Kind, &EndpointFeatures)) -> bool {
+    let ((ok, o), (nk, n)) = (old, new);
+    ok == nk
+        && format!("{:?}", o.labels) == format!("{:?}", n.labels)
+        && o.names == n.names
+        && o.serials == n.serials
+        && o.versions == n.versions
 }
 
 /// The value the node takes for a sample at `path`; `None` for one the
@@ -830,5 +842,15 @@ mod tests {
         assert!(matches!(v((1, 0x0201, 0x0010), -5), Some(Value::Signed(-5))));
         assert!(v((1, 0x0201, 0x0007), 40).is_none());
         assert!(matches!(v((1, 0x0204, 1), 3), Some(Value::Unsigned(3))));
+    }
+
+    #[test]
+    fn a_firmware_update_re_exposes_the_endpoint() {
+        let mut old = EndpointFeatures::default();
+        old.versions.insert(3, matter_api::Versions { software: Some(1), ..Default::default() });
+        let mut new = old.clone();
+        assert!(unchanged((Kind::OnOffLight, &old), (Kind::OnOffLight, &new)));
+        new.versions.get_mut(&3).unwrap().software = Some(2);
+        assert!(!unchanged((Kind::OnOffLight, &old), (Kind::OnOffLight, &new)));
     }
 }
