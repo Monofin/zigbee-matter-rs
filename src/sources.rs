@@ -29,9 +29,10 @@ pub struct Source {
     /// The physical key of a reviewed multi-key remote, such as "on" or "left".
     #[serde(default)]
     pub button: Option<String>,
-    /// Let the bridge own the Matter Lighting services (timers, global scene,
-    /// power-on settings, Identify effects) that this lamp's interview did not
-    /// establish. See CONFIGURATION.md.
+    /// Kept so existing configurations still load. The bridge now always owns
+    /// the Matter Lighting services (timers, global scene, power-on settings,
+    /// Identify effects) a light's or outlet's interview did not establish,
+    /// because Matter requires them on both.
     #[serde(default)]
     pub emulate_lighting: bool,
 }
@@ -217,9 +218,10 @@ impl Routes {
                     }) || crate::lighting::silent_discovery(&report, s.endpoint)
                     {
                         features.identification_effects.insert(s.matter_endpoint);
-                    } else if s.emulate_lighting
-                        && method == matter_frontend::Presentation::LightOutput
-                    {
+                    } else {
+                        // TriggerEffect is mandatory on lights and plug-in
+                        // units: a device without effects identifies for
+                        // the effect's length instead.
                         features.identification_effects.insert(s.matter_endpoint);
                         emulated_effects.insert(s.matter_endpoint);
                     }
@@ -453,7 +455,6 @@ impl Routes {
                                 // the bridge's when the source asks for it.
                                 let own = physical.is_some_and(|p| colour_subset(limits, p));
                                 let emulated_startup = !own
-                                    && s.emulate_lighting
                                     && physical.is_some_and(|p| {
                                         colour_subset(
                                             limits,
@@ -508,7 +509,10 @@ impl Routes {
                             if physical.all() {
                                 lighting.insert(s.matter_endpoint, (ieee, s.endpoint));
                                 features.lighting.insert(s.matter_endpoint);
-                            } else if s.emulate_lighting {
+                            } else {
+                                // Matter requires the Lighting feature on every
+                                // light (DEV 4.1-4.4): the bridge owns what the
+                                // lamp lacks.
                                 ensure!(
                                     physical.base,
                                     "emulated Lighting needs an interviewed typed OnOff value"
@@ -557,12 +561,20 @@ impl Routes {
                                 );
                                 wanted.insert((s.endpoint, 8));
                             }
-                            // Matter plug-in units use the same Lighting feature
-                            // as lights. The physical endpoint owns the timers,
-                            // global scene and power-on settings in either case.
-                            if crate::lighting::classify(&report, &ep) {
+                            // Matter plug-in units require the same Lighting
+                            // feature as lights (DEV 5.1, 5.2). The outlet owns
+                            // the parts it has; the bridge emulates the rest.
+                            let physical = crate::lighting::physical(&report, &ep);
+                            if physical.all() {
                                 lighting.insert(s.matter_endpoint, (ieee, s.endpoint));
                                 features.lighting.insert(s.matter_endpoint);
+                            } else if physical.base {
+                                lighting.insert(s.matter_endpoint, (ieee, s.endpoint));
+                                features.lighting.insert(s.matter_endpoint);
+                                emulated.insert(
+                                    s.matter_endpoint,
+                                    physical.missing(s.kind.dimmable()),
+                                );
                             }
                             power.insert(s.matter_endpoint, (ieee, s.endpoint));
                         }

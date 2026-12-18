@@ -469,6 +469,19 @@ async fn main() -> Result<()> {
     )?;
     if check_only {
         identity::reconcile(&dir, &config.instance_id, &sources, false, false)?;
+        // Every endpoint must also be one the Matter node takes.
+        matter_frontend::check_served(
+            &Instance {
+                instance_id: &config.instance_id,
+                passcode: config.passcode,
+                discriminator: config.discriminator,
+                matter_port: config.matter_port,
+                freshness: Duration::from_secs(config.freshness_seconds.into()),
+                bridge_name: config.bridge_name.as_deref().unwrap_or("Zigbee Matter Bridge"),
+            },
+            &routes.kinds,
+            &routes.features,
+        )?;
         println!("Instance configuration valid");
         return Ok(());
     }

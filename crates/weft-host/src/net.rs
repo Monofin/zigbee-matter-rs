@@ -215,7 +215,7 @@ impl Bridge {
             if !self.served.contains_key(&path.0) || self.given.get(&path) == Some(&sample.value) {
                 continue;
             }
-            self.give(node, path, sample.value, now);
+            self.give(node, path, sample.value, sample.received, now);
             heard.insert(path.0);
         }
         let due: Vec<u16> = self.startup.intersection(&heard).copied().collect();
@@ -241,12 +241,12 @@ impl Bridge {
 
     /// Gives the node the value the device has at `path`, logging a
     /// refusal once.
-    fn give(&mut self, node: &mut N, path: AttributePath, v: Option<i64>, now: Instant) {
+    fn give(&mut self, node: &mut N, path: AttributePath, v: Option<i64>, received: Instant, now: Instant) {
         let Some(s) = self.served.get(&path.0) else {
             return;
         };
         self.given.insert(path, v);
-        let Some(value) = value(path, v) else {
+        let Some(value) = value(path, v, received, now) else {
             return;
         };
         let r = match path.1 {
@@ -317,7 +317,7 @@ impl Bridge {
             Ok(receipt) => {
                 let now = Instant::now();
                 for (path, v) in receipt.confirmed {
-                    self.give(node, path, v, now);
+                    self.give(node, path, v, now, now);
                 }
                 self.advance(node, job);
             }
@@ -340,7 +340,7 @@ impl Bridge {
             // The node took the write; the device holds what it held.
             Purpose::Write(path) if outcome.is_err() => {
                 if let Some(v) = self.given.remove(&path) {
-                    self.give(node, path, v, now);
+                    self.give(node, path, v, now, now);
                 }
             }
             Purpose::Startup if outcome.is_err() && self.served.contains_key(&job.ep) => {
@@ -470,11 +470,24 @@ impl Bridge {
 
 /// The value the node takes for a sample at `path`; `None` for one the
 /// device holds no valid value for.
-fn value(path: AttributePath, v: Option<i64>) -> Option<Value> {
+fn value(path: AttributePath, v: Option<i64>, received: Instant, now: Instant) -> Option<Value> {
     let Some(v) = v else {
         return Some(Value::Null);
     };
     Some(match (path.1, path.2) {
+        // Electrical Power Measurement readings are signed.
+        (0x0090, _) => Value::Signed(v),
+        // Cumulative energy, as read at the moment the device answered.
+        (0x0091, 1 | 2) => {
+            let at = std::time::SystemTime::now().checked_sub(now.saturating_duration_since(received))?;
+            let s = at.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs().checked_sub(crate::endpoints::MATTER_EPOCH)?;
+            weft_node::app::electrical_energy::Energy {
+                energy: v,
+                end_timestamp: u32::try_from(s).ok(),
+                ..Default::default()
+            }
+            .value()
+        }
         // IdentifyTime counts down on the node, and the Switch moves with
         // the gestures the node is given.
         (0x0003 | 0x003B, _) => return None,

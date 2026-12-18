@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use tokio::sync::watch;
 
-pub use endpoints::verify_restored_state;
+pub use endpoints::{check_served, verify_restored_state};
 
 /// How reliable messages to one controller fared since the last
 /// [`Delivery`] for it.

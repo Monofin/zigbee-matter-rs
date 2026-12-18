@@ -1,9 +1,10 @@
-//! Bridge-owned Lighting services for lamps whose interview did not establish
-//! them. Matter requires the OnOff Lighting feature (GlobalSceneControl,
-//! OnTime, OffWaitTime, StartUpOnOff and the three Lighting commands) and the
-//! Level StartUpCurrentLevel attribute on every dimmable light. A source opts in
-//! with `"emulate_lighting": true`; only the parts its interview lacks are
-//! emulated, and the physical parts stay owned by the lamp.
+//! Bridge-owned Lighting services for lamps and outlets whose interview did
+//! not establish them. Matter requires the OnOff Lighting feature
+//! (GlobalSceneControl, OnTime, OffWaitTime, StartUpOnOff and the three
+//! Lighting commands) on every light and plug-in unit, and the Level
+//! StartUpCurrentLevel attribute on every dimmable one. Only the parts the
+//! interview lacks are emulated, and the physical parts stay owned by the
+//! device.
 //!
 //! The emulation follows the Matter OnOff server (connectedhomeip
 //! on-off-server.cpp) but never claims more than the bridge does:

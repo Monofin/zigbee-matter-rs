@@ -2,7 +2,7 @@
 //! description of them.
 use anyhow::{Context as _, Result, anyhow, bail};
 use matter_api::{
-    Accuracy, Battery, ColorFeatures, CoverType, EndpointFeatures, Instance, Kind, Presentation, PrimaryCell, Technology,
+    Accuracy, Battery, PowerMode, ColorFeatures, CoverType, EndpointFeatures, Instance, Kind, Presentation, PrimaryCell, Technology,
 };
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -15,6 +15,10 @@ use weft_node::app::on_off as oo;
 use weft_node::app::scenes;
 use weft_node::app::soil;
 use weft_node::app::window_covering as wc;
+use weft_node::app::accuracy::{self as acc, measurement_type as mt};
+use weft_node::app::electrical_energy as eem;
+use weft_node::app::electrical_power as epm;
+use weft_node::clusters::power_topology as pt;
 use weft_node::app::identify::{self as idf, IdentifyType};
 use weft_node::app::measurement::{self as ms, Measure};
 use weft_node::app::occupancy as oc;
@@ -39,11 +43,13 @@ const VENDOR_ID: u16 = 0xFFF1;
 const PRODUCT_ID: u16 = 0x8001;
 
 /// Seconds from the Unix epoch to the Matter epoch, 2000-01-01.
-const MATTER_EPOCH: u64 = 946_684_800;
+pub(crate) const MATTER_EPOCH: u64 = 946_684_800;
 
 pub const AGGREGATOR: (u32, u16) = (bd::AGGREGATOR, 2);
 const BRIDGED_NODE: (u32, u16) = (bd::BRIDGED_NODE, 3);
 const POWER_SOURCE: (u32, u16) = (ps::DEVICE_TYPE, 1);
+/// Electrical Sensor (DEV 2.6).
+const ELECTRICAL_SENSOR: (u32, u16) = (0x0510, 1);
 
 /// The key of the Aggregator entity.
 pub const AGGREGATOR_KEY: &[u8] = b"aggregator";
@@ -87,6 +93,13 @@ pub fn factory(settings: &Instance<'_>, dir: &Path) -> Result<FactoryData> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e).with_context(|| format!("{}", path.display())),
     }
+    let data = make_factory(settings)?;
+    write_private(&path, &data.encode())?;
+    Ok(data)
+}
+
+/// New factory data for `settings`: identity, attestation and onboarding.
+fn make_factory(settings: &Instance<'_>) -> Result<FactoryData> {
     let unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .context("the clock is before 1970")?
@@ -134,8 +147,43 @@ pub fn factory(settings: &Instance<'_>, dir: &Path) -> Result<FactoryData> {
         &mut drbg,
     )
     .map_err(|e| anyhow!("factory data: {}", e.0))?;
-    write_private(&path, &data.encode())?;
     Ok(data)
+}
+
+/// Exposes every endpoint on a node of its own, as serving would, and
+/// fails naming each one the node refuses: a configuration the Matter side
+/// cannot serve fails before the radio is handed over.
+pub fn check_served(
+    settings: &Instance<'_>,
+    kinds: &std::collections::BTreeMap<u16, Kind>,
+    features: &EndpointFeatures,
+) -> Result<()> {
+    let store = weft_node::runtime::MemoryStore(std::sync::Arc::new(std::sync::Mutex::new(None)));
+    let now = std::time::Instant::now();
+    let mut node = Node::new(make_factory(settings)?, config("lo"), store, None, now)
+        .map_err(|e| anyhow!("Matter node: {e}"))?;
+    let aggregator = Endpoint {
+        device_types: vec![AGGREGATOR],
+        full_family: true,
+        ..Default::default()
+    };
+    let parent = node
+        .expose(AGGREGATOR_KEY, aggregator, now)
+        .map_err(|e| anyhow!("aggregator: {e:?}"))?;
+    let mut refused = Vec::new();
+    for (&ep, &kind) in kinds {
+        let r = endpoint(&node, parent, ep, kind, features, settings.instance_id)
+            .and_then(|e| node.expose(&key(ep), e, now).map_err(|e| anyhow!("{e:?}")));
+        if let Err(e) = r {
+            refused.push(format!("endpoint {ep} ({kind:?}): {e:#}"));
+        }
+    }
+    anyhow::ensure!(
+        refused.is_empty(),
+        "endpoints the Matter side cannot serve:\n  {}",
+        refused.join("\n  ")
+    );
+    Ok(())
 }
 
 fn write_private(p: &Path, b: &[u8]) -> Result<()> {
@@ -172,9 +220,13 @@ fn identify(ep: u16, features: &EndpointFeatures) -> idf::Config {
             Some(Presentation::Actuator) => IdentifyType::Actuator,
         }
     };
+    // TriggerEffect is mandatory on lights and plug-in units. The device
+    // runs it, or identifies for its length (the bridge emulates it); with
+    // no physical presentation there is nothing to show.
+    let physical = identify_type != IdentifyType::None;
     idf::Config {
         identify_type,
-        trigger_effect: features.identification_effects.contains(&ep),
+        trigger_effect: features.identification_effects.contains(&ep) || !physical,
     }
 }
 
@@ -264,7 +316,103 @@ fn soil(a: Accuracy) -> Result<soil::Config> {
 
 /// What endpoint `ep` of `kind` is on Matter: its application device type
 /// and the device behind it.
-fn device(ep: u16, kind: Kind, features: &EndpointFeatures) -> Result<((u32, u16), Device)> {
+/// A measurement accuracy from the instrument's calibration: one range,
+/// within a fixed amount of the true value.
+fn accuracy(measurement_type: u16, a: Accuracy) -> acc::Accuracy {
+    acc::Accuracy {
+        measurement_type,
+        measured: true,
+        min: a.minimum,
+        max: a.maximum,
+        ranges: vec![acc::AccuracyRange::fixed(a.minimum, a.maximum, a.fixed_max)],
+    }
+}
+
+/// The MeasurementType of an Electrical Power Measurement attribute.
+fn power_measurement(attribute: u32) -> Option<u16> {
+    Some(match attribute {
+        4 => mt::VOLTAGE,
+        5 => mt::ACTIVE_CURRENT,
+        8 => mt::ACTIVE_POWER,
+        9 => mt::REACTIVE_POWER,
+        10 => mt::APPARENT_POWER,
+        11 => mt::RMS_VOLTAGE,
+        12 => mt::RMS_CURRENT,
+        14 => mt::FREQUENCY,
+        17 => mt::POWER_FACTOR,
+        _ => return None,
+    })
+}
+
+/// The Electrical Power and Electrical Energy Measurement clusters of a
+/// metered endpoint, from its calibrations: power, voltage and current in
+/// the supply's mode, cumulative energy imported or exported.
+fn electrical(ep: u16, f: &EndpointFeatures) -> Result<(Option<epm::Config>, Option<eem::Config>)> {
+    let Some(meters) = f.meters.get(&ep) else {
+        anyhow::ensure!(!f.voltages.contains_key(&ep), "voltage without a power meter");
+        return Ok((None, None));
+    };
+    let mut power: Vec<acc::Accuracy> = Vec::new();
+    for (&(cluster, attribute), &a) in meters.iter().filter(|m| m.0.0 == 0x90) {
+        let t = power_measurement(attribute)
+            .with_context(|| format!("electrical attribute {cluster:#06x}/{attribute:#06x}"))?;
+        power.push(accuracy(t, a));
+    }
+    if let Some(&a) = f.voltages.get(&ep)
+        && !meters.contains_key(&(0x90, 4))
+    {
+        power.push(accuracy(mt::VOLTAGE, a));
+    }
+    let dc = f.power_modes.get(&ep) == Some(&PowerMode::Dc);
+    let power = (!power.is_empty()).then(|| epm::Config {
+        direct: dc,
+        alternating: !dc,
+        polyphase: false,
+        harmonics: false,
+        power_quality: false,
+        accuracy: power,
+        ranges: false,
+    });
+    let (imported, exported) = (meters.get(&(0x91, 1)), meters.get(&(0x91, 2)));
+    let energy = match imported.or(exported) {
+        None => None,
+        Some(&a) => {
+            anyhow::ensure!(
+                imported.is_none() || exported.is_none() || imported == exported,
+                "imported and exported energy share one accuracy"
+            );
+            Some(eem::Config {
+                imported: imported.is_some(),
+                exported: exported.is_some(),
+                cumulative: true,
+                periodic: false,
+                reset: false,
+                accuracy: accuracy(mt::ELECTRICAL_ENERGY, a),
+            })
+        }
+    };
+    Ok((power, energy))
+}
+
+/// An occupancy sensor of technology `t`. A radar's own hold timer is
+/// HoldTime, which a controller sets on the sensor.
+fn occupancy(t: Technology, radar: Option<matter_api::radar::Settings>) -> oc::Config {
+    let mut c = oc::Config::new(match t {
+        Technology::Radar => oc::feature::RAD,
+        Technology::Pir => oc::feature::PIR,
+        Technology::Ultrasonic => oc::feature::US,
+        Technology::PirAndUltrasonic => oc::feature::PIR | oc::feature::US,
+        Technology::PhysicalContact => oc::feature::PHY,
+    });
+    c.hold = radar.and_then(|r| r.hold_time).map(|h| oc::HoldLimits {
+        min: h.minimum,
+        max: h.maximum,
+        default: h.default,
+    });
+    c
+}
+
+fn device(ep: u16, kind: Kind, features: &EndpointFeatures) -> Result<(Vec<(u32, u16)>, Device)> {
     let sensor = || {
         Device::new().with_identify(idf::Config {
             identify_type: IdentifyType::None,
@@ -288,7 +436,7 @@ fn device(ep: u16, kind: Kind, features: &EndpointFeatures) -> Result<((u32, u16
             .following_reports()
             .powered_by_application()
     };
-    Ok(match kind {
+    let (device_type, mut device) = match kind {
         Kind::Temperature => (
             (0x0302, 3),
             measurement(Measure::Temperature, None, None),
@@ -314,13 +462,7 @@ fn device(ep: u16, kind: Kind, features: &EndpointFeatures) -> Result<((u32, u16
         ),
         Kind::Occupancy(t) => (
             (0x0107, 4),
-            sensor().with_occupancy(oc::Config::new(match t {
-                Technology::Radar => oc::feature::RAD,
-                Technology::Pir => oc::feature::PIR,
-                Technology::Ultrasonic => oc::feature::US,
-                Technology::PirAndUltrasonic => oc::feature::PIR | oc::feature::US,
-                Technology::PhysicalContact => oc::feature::PHY,
-            })),
+            sensor().with_occupancy(occupancy(t, features.radar.get(&ep).copied())),
         ),
         // Generic Switch (DEV 6.6): the momentary features the bridge
         // served on rs-matter, MS|MSR|MSL|MSM.
@@ -338,8 +480,16 @@ fn device(ep: u16, kind: Kind, features: &EndpointFeatures) -> Result<((u32, u16
                 .with_level(level(lighting))
                 .with_color(color(limits.into())),
         ),
+        // The device type whose color features the lamp has: Extended Color
+        // needs XY and ColorTemperature, Color Temperature Light needs
+        // ColorTemperature; a lamp with neither is a Dimmable Light with
+        // its color besides, as the bridge served it on rs-matter.
         Kind::ExtendedColorLight(c) => (
-            (0x010D, 5),
+            match (c.xy, c.temperature.is_some()) {
+                (true, true) => (0x010D, 5),
+                (false, true) => (0x010C, 5),
+                (_, false) => (0x0101, 4),
+            },
             switched().with_level(level(lighting)).with_color(color(c)),
         ),
         Kind::Outlet => ((0x010A, 5), switched()),
@@ -357,8 +507,48 @@ fn device(ep: u16, kind: Kind, features: &EndpointFeatures) -> Result<((u32, u16
         // Soil Sensor (DEV 7.14).
         Kind::SoilMoisture(a) => ((0x0045, 1), sensor().with_soil_measurement(soil(a)?)),
         Kind::DimmableOutlet => ((0x010B, 6), switched().with_level(level(lighting))),
+        // Electrical Sensor (DEV 2.6): its clusters come from the meters
+        // below.
+        Kind::AcActivePower(_)
+        | Kind::AcVoltage(_)
+        | Kind::ElectricalMeasurement(_)
+        | Kind::CumulativeImportedEnergy(_)
+        | Kind::CumulativeExportedEnergy(_) => (ELECTRICAL_SENSOR, Device::new()),
         k => bail!("{k:?} is not served on Weft yet"),
-    })
+    };
+    // A sensor that measures more than one quantity at one place: each
+    // further measurement with its own device type.
+    let mut types = vec![device_type];
+    // A metered thing is an Electrical Sensor besides (DEV 2.6), with the
+    // Power Topology the endpoint adds.
+    let (power, energy) = electrical(ep, features)?;
+    if power.is_some() || energy.is_some() {
+        if device_type != ELECTRICAL_SENSOR {
+            types.push(ELECTRICAL_SENSOR);
+        }
+        if let Some(c) = power {
+            device = device.with_electrical_power(c);
+        }
+        if let Some(c) = energy {
+            device = device.with_electrical_energy(c);
+        }
+    } else if device_type == ELECTRICAL_SENSOR {
+        bail!("electrical sensor without a calibrated meter");
+    }
+    let extra = features.measurements.get(&ep).into_iter().flatten();
+    for &cluster in extra.filter(|&&c| c != kind.cluster()) {
+        let (measure, device_type) = match cluster {
+            0x0400 => (Measure::Illuminance, (0x0106, 4)),
+            0x0402 => (Measure::Temperature, (0x0302, 3)),
+            0x0403 => (Measure::Pressure, (0x0305, 3)),
+            0x0404 => (Measure::Flow, (0x0306, 3)),
+            0x0405 => (Measure::RelativeHumidity, (0x0307, 3)),
+            c => bail!("measurement cluster {c:#06x} is not served on Weft"),
+        };
+        device = device.with_measurement(ms::Config::new(measure, None, None));
+        types.push(device_type);
+    }
+    Ok((types, device))
 }
 
 /// The power source of a battery-powered device (11.7; DEV 2.5.3).
@@ -379,6 +569,23 @@ fn battery_cluster(b: Battery) -> Result<weft_im::engine::model::Cluster> {
     ps::cluster(&ic).map_err(|e| anyhow!("power source: {e:?}"))
 }
 
+/// Fails for an endpoint with parts this host does not serve yet, so none
+/// is silently left out.
+fn unserved(ep: u16, f: &EndpointFeatures) -> Result<()> {
+    let parts = [
+        ("radar sensitivity (Weft gap: Boolean State Configuration)", f.radar.contains_key(&ep)),
+        ("mode select", f.modes.contains_key(&ep)),
+        ("air quality", f.concentrations.contains_key(&ep)),
+    ];
+    let missing: Vec<&str> = parts.iter().filter(|p| p.1).map(|p| p.0).collect();
+    anyhow::ensure!(missing.is_empty(), "{} not served on Weft yet", missing.join(", "));
+    Ok(())
+}
+
+fn types_metered(e: &Endpoint) -> bool {
+    e.device_types.contains(&ELECTRICAL_SENSOR)
+}
+
 /// Bridged endpoint `ep` of `kind`, below the Aggregator at `parent`.
 pub fn endpoint<St: Store>(
     node: &Node<St>,
@@ -388,16 +595,25 @@ pub fn endpoint<St: Store>(
     features: &EndpointFeatures,
     instance_id: &str,
 ) -> Result<Endpoint> {
-    let (device_type, device) = device(ep, kind, features)?;
+    unserved(ep, features)?;
+    let (device_types, device) = device(ep, kind, features)?;
     let (_, clusters) = node
         .device(device)
         .map_err(|e| anyhow!("endpoint {ep}: {e:?}"))?;
     let mut e = Endpoint {
-        device_types: vec![BRIDGED_NODE, device_type],
+        device_types: [vec![BRIDGED_NODE], device_types].concat(),
         parent,
         ..Default::default()
     };
     e.clusters.extend(clusters);
+    // Power Topology (Core 11.8) with TreeTopology: the meters measure
+    // the thing on this endpoint.
+    if types_metered(&e) {
+        e.clusters.insert(
+            pt::ID,
+            pt::cluster(pt::feature::TREE, Vec::new()).map_err(|e| anyhow!("power topology: {e:?}"))?,
+        );
+    }
     if let Some(&b) = features.batteries.get(&ep) {
         e.device_types.push(POWER_SOURCE);
         e.clusters.insert(ps::ID, battery_cluster(b)?);
@@ -434,6 +650,7 @@ pub fn endpoint<St: Store>(
 pub fn shape(ep: u16, kind: Kind, features: &EndpointFeatures) -> Result<String> {
     let mut out = String::new();
     let (device_type, _) = device(ep, kind, features)?;
+    let device_type = &device_type;
     out.push_str(&format!("{ep}:{device_type:?}:{kind:?}"));
     if kind.supports_scenes() {
         out.push_str(&format!(
@@ -576,9 +793,31 @@ mod tests {
             (3, Kind::PositionAwareCover(CoverType::TiltBlindLiftAndTilt)),
             (4, Kind::PositionAwareCover(CoverType::Shutter)),
         ];
-        // Weft refuses Type Rollershade with Lift only (asked about it:
-        // the bridge served roller shades so on rs-matter).
-        let r = refused(&kinds, &features);
-        assert!(r.len() == 1 && r[0].starts_with("2 "), "{r:?}");
+        assert_eq!(refused(&kinds, &features), Vec::<String>::new());
+    }
+
+    #[test]
+    fn meters() {
+        let a = |minimum, maximum, fixed_max| Accuracy { minimum, maximum, fixed_max };
+        let mut features = EndpointFeatures::default();
+        // The back end gives every outlet the Lighting feature.
+        features.lighting.insert(2);
+        let plug = features.meters.entry(2).or_default();
+        plug.insert((0x90, 8), a(0, 3_680_000, 1_000));
+        plug.insert((0x90, 5), a(0, 16_000, 10));
+        plug.insert((0x91, 1), a(0, 1 << 40, 1_000));
+        features.voltages.insert(2, a(0, 260_000, 1_000));
+        features.meters.entry(3).or_default().insert((0x90, 8), a(0, 100_000, 100));
+        features.power_modes.insert(3, PowerMode::Dc);
+        features.meters.entry(4).or_default().insert((0x91, 2), a(0, 1 << 40, 1_000));
+        let kinds = [
+            (2, Kind::Outlet),
+            (3, Kind::AcActivePower(a(0, 100_000, 100))),
+            (4, Kind::CumulativeExportedEnergy(a(0, 1 << 40, 1_000))),
+        ];
+        assert_eq!(refused(&kinds, &features), Vec::<String>::new());
+        // No meter, no Electrical Sensor.
+        let bare = [(5, Kind::AcActivePower(a(0, 100, 1)))];
+        assert_eq!(refused(&bare, &EndpointFeatures::default()).len(), 1);
     }
 }
