@@ -127,6 +127,7 @@ composition! {
         wired: bool,
         thermostat_ui: bool,
         door_locks: crate::DoorLock,
+        pumps: crate::Pump,
     }
     sets {
         lighting,

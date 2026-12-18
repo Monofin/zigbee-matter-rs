@@ -1120,7 +1120,11 @@ pub(crate) async fn interview(
                 .collect();
             match cluster {
                 0x0301 => optional.extend([0, 1]),
-                0x0200 => optional.extend([3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0x12]),
+                // Every attribute a Matter pump serves.
+                0x0200 => optional.extend([
+                    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15,
+                    0x16, 0x17, 0x20, 0x21,
+                ]),
                 0x0103 => optional.push(3),
                 0x0502 => optional.push(0),
                 0x0201 => optional.extend([0x21, 0x22]),
@@ -1128,6 +1132,8 @@ pub(crate) async fn interview(
                 0x0101 => optional.extend([1, 2]),
                 _ => {}
             }
+            optional.sort_unstable();
+            optional.dedup();
             for page in optional.chunks(6) {
                 t.read(link, d.profile, ep, cluster, page).await?;
             }

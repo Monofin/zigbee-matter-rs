@@ -54,6 +54,8 @@ pub struct Routes {
     pub multistate: BTreeMap<u16, ((u64, u8), crate::multistate::Multistate)>,
     /// Door locks.
     pub door_locks: BTreeMap<u16, ((u64, u8), matter_frontend::DoorLock)>,
+    /// Pumps' Pump Configuration and Control.
+    pub pumps: BTreeMap<u16, ((u64, u8), matter_frontend::Pump)>,
     pub meters: BTreeMap<(u16, u32, u32), crate::meter::Probe>,
     pub features: matter_frontend::EndpointFeatures,
     pub identify_peers: BTreeMap<u16, (u64, u8)>,
@@ -79,6 +81,7 @@ impl Routes {
         let mut inputs = BTreeMap::new();
         let mut multistate = BTreeMap::new();
         let mut door_locks = BTreeMap::new();
+        let mut pumps = BTreeMap::new();
         let mut features = matter_frontend::EndpointFeatures::default();
         let mut measurement_peers = BTreeMap::new();
         let mut electrical_peers = BTreeMap::new();
@@ -157,6 +160,7 @@ impl Routes {
                         | Kind::Occupancy(_)
                         | Kind::ModeSelect
                         | Kind::DoorLock
+                        | Kind::Pump
                 )
                 // A measurement with its interview: a standard server, or
                 // an Analog Input naming the quantity.
@@ -452,6 +456,22 @@ impl Routes {
                                 );
                             }
                         }
+                        // On/Off and its Pump Configuration and Control.
+                        Kind::Pump => {
+                            let p = crate::pump::classify(&report, &ep).ok_or_else(|| {
+                                anyhow::anyhow!("missing pump evidence")
+                            })?;
+                            features.pumps.insert(s.matter_endpoint, p);
+                            pumps.insert(s.matter_endpoint, ((ieee, s.endpoint), p));
+                            ensure!(
+                                routes
+                                    .insert((ieee, s.endpoint, crate::pump::CLUSTER), s.matter_endpoint)
+                                    .is_none(),
+                                "duplicate pump function"
+                            );
+                            wanted.insert((s.endpoint, crate::pump::CLUSTER));
+                            power.insert(s.matter_endpoint, (ieee, s.endpoint));
+                        }
                         Kind::DoorLock => {
                             let lock = crate::door_lock::classify(&report, &ep).ok_or_else(|| {
                                 anyhow::anyhow!("missing door lock evidence at network security")
@@ -727,7 +747,8 @@ impl Routes {
                         | Kind::DimmableOutlet
                         | Kind::DimmableLight
                         | Kind::Outlet
-                        | Kind::WaterValve => 6,
+                        | Kind::WaterValve
+                        | Kind::Pump => 6,
                         _ => match input_cluster {
                             Some(cluster) => cluster,
                             None => u16::try_from(s.kind.cluster())?,
@@ -880,6 +901,7 @@ impl Routes {
             inputs,
             multistate,
             door_locks,
+            pumps,
             meters,
             features,
             identify_peers,
@@ -982,6 +1004,12 @@ impl Routes {
             && let Some((_, m)) = self.multistate.get(&id)
         {
             return crate::multistate::reports(id, m, body);
+        }
+        if cl == crate::pump::CLUSTER
+            && let Some(&id) = self.routes.get(&(ieee, ep, cl))
+            && let Some(&(_, p)) = self.pumps.get(&id)
+        {
+            return crate::pump::reports(id, p, body);
         }
         if cl == crate::door_lock::CLUSTER
             && let Some(&id) = self.routes.get(&(ieee, ep, cl))
@@ -1136,6 +1164,7 @@ impl Routes {
                 | Kind::Outlet
                 | Kind::DimmableOutlet
                 | Kind::WaterValve
+                | Kind::Pump
         ) {
             return match (attr.value.data_type().id(), attr.value.as_bytes()) {
                 (0x10, [v @ 0..=1]) => Some((path, Some(i32::from(*v)))),

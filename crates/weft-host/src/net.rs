@@ -573,6 +573,8 @@ fn value(path: AttributePath, v: Option<i64>, received: Instant, now: Instant) -
             let f = f32::from_bits(v as u32);
             if f.is_nan() { Value::Null } else { Value::F32(f) }
         }
+        // Pump Capacity is signed.
+        (0x0200, 0x13) => Value::Signed(v),
         // Door Lock ActuatorEnabled.
         (0x0101, 2) => Value::Bool(v != 0),
         // Smoke CO Alarm TestInProgress and HardwareFaultAlert.

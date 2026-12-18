@@ -13,6 +13,7 @@ use weft_node::app::boolean_state as bs;
 use weft_node::app::smoke_co_alarm as sca;
 use weft_node::app::valve;
 use weft_node::app::door_lock as dl;
+use weft_node::app::pump as pu;
 use weft_node::app::boolean_state_configuration as bsc;
 use weft_node::app::mode_select as mode;
 use weft_node::app::concentration as cm;
@@ -625,6 +626,43 @@ fn device(ep: u16, kind: Kind, features: &EndpointFeatures) -> Result<(Vec<(u32,
                     .following_reports(),
             )
         }
+        // Pump (DEV 5.5): On/Off and the pump's settings go to the pump,
+        // its limits are what its interview read, its state what it
+        // reports.
+        Kind::Pump => {
+            let p = features.pumps.get(&ep).copied().ok_or_else(|| anyhow!("pump {ep} without its shape"))?;
+            let has = |f: u32| p.features & f != 0;
+            fn range<T>(on: bool, (min, max): (Option<T>, Option<T>)) -> Option<pu::Range<T>> {
+                on.then_some(pu::Range { min, max })
+            }
+            (
+                (0x0303, 4),
+                Device::new()
+                    .with_identify(identify(ep, features))
+                    .with_on_off(oo::Config { features: 0, on: false })
+                    .with_pump(pu::Config {
+                        max_pressure: p.max_pressure,
+                        max_speed: p.max_speed,
+                        max_flow: p.max_flow,
+                        const_pressure: range(has(pu::feature::PRSCONST), p.const_pressure),
+                        comp_pressure: range(has(pu::feature::PRSCOMP), p.comp_pressure),
+                        const_speed: range(has(pu::feature::SPD), p.const_speed),
+                        const_flow: range(has(pu::feature::FLW), p.const_flow),
+                        const_temp: range(has(pu::feature::TEMP), p.const_temp),
+                        pump_status: p.status,
+                        speed: p.speed,
+                        lifetime_running_hours: p.running_hours,
+                        power: p.power,
+                        lifetime_energy_consumed: p.energy,
+                        ..{
+                            let c = pu::Config::new(p.features);
+                            pu::Config { control_mode: c.control_mode.filter(|_| p.control_mode), ..c }
+                        }
+                    })
+                    .following_reports()
+                    .powered_by_application(),
+            )
+        }
         // Water Valve (DEV 5.6): open and close go to the device's On/Off,
         // its state is what the device reports. A Zigbee valve reports no
         // faults, so ValveFault is left out and none blocks a move.
@@ -1126,8 +1164,20 @@ mod tests {
             (6, Kind::CoAlarm),
             (7, Kind::WaterValve),
             (8, Kind::DoorLock),
+            (9, Kind::Pump),
         ];
         features.door_locks.insert(8, matter_api::DoorLock { lock_type: 0, door: true });
+        features.pumps.insert(
+            9,
+            matter_api::Pump {
+                features: 1 << 3,
+                max_speed: Some(3000),
+                const_speed: (Some(500), None),
+                status: true,
+                control_mode: true,
+                ..Default::default()
+            },
+        );
         assert_eq!(refused(&kinds, &features), Vec::<String>::new());
     }
 

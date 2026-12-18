@@ -554,6 +554,8 @@ pub fn written(cluster: u32, attribute: u32, value: &Value) -> Option<Operation>
     let u16v = |n: Option<u64>| n.and_then(|n| u16::try_from(n).ok());
     let u8v = |n: Option<u64>| n.and_then(|n| u8::try_from(n).ok());
     Some(match (cluster, attribute) {
+        // A pump's OperationMode and ControlMode.
+        (0x0200, 0x20 | 0x21) => Operation::PumpMode { attribute: attribute as u16, value: u8v(n)? },
         (ON_OFF, 0x4001) => Operation::Lighting(LightingCommand::OnTime(u16v(n)?)),
         (ON_OFF, 0x4002) => Operation::Lighting(LightingCommand::OffWaitTime(u16v(n)?)),
         (ON_OFF, 0x4003) => Operation::Lighting(LightingCommand::Startup(match n {

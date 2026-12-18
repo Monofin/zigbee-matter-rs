@@ -22,6 +22,7 @@ mod meter;
 mod motion;
 mod multistate;
 mod door_lock;
+mod pump;
 mod observed;
 mod operator;
 mod ota_admin;
@@ -1772,6 +1773,23 @@ async fn main() -> Result<()> {
                                     .await
                                 }
                                 None => Err(anyhow::anyhow!("unbound thermostat")),
+                            },
+                            Operation::PumpMode { attribute, value } => match routes.pumps.get(&q.endpoint) {
+                                Some(&(peer, p)) => {
+                                    pump::execute(
+                                        &mut radio,
+                                        &mut directory,
+                                        peer,
+                                        p,
+                                        (attribute, value),
+                                        &mut sequence,
+                                        q.deadline,
+                                        &mut handle,
+                                        &mut mutation,
+                                    )
+                                    .await
+                                }
+                                None => Err(anyhow::anyhow!("unbound pump")),
                             },
                             Operation::Lock(lock) => match routes.door_locks.get(&q.endpoint) {
                                 Some(&(peer, _)) => {

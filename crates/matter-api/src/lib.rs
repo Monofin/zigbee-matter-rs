@@ -287,6 +287,9 @@ pub enum Kind {
     Outlet,
     /// A ZCL Door Lock (its shape in [`EndpointFeatures::door_locks`]).
     DoorLock,
+    /// A ZCL pump: On/Off and Pump Configuration and Control (its shape in
+    /// [`EndpointFeatures::pumps`]).
+    Pump,
     /// A valve switched by On/Off, served as a Water Valve. Apple Home
     /// does not take the device type; an Outlet serves the same valve
     /// to it.
@@ -381,7 +384,8 @@ impl Kind {
             | Self::ExtendedColorLight(_)
             | Self::DimmableOutlet
             | Self::Outlet
-            | Self::WaterValve => cfg!(feature = "lighting"),
+            | Self::WaterValve
+            | Self::Pump => cfg!(feature = "lighting"),
         }
     }
     pub fn cluster(self) -> u32 {
@@ -411,7 +415,8 @@ impl Kind {
             | Self::ExtendedColorLight(_)
             | Self::DimmableOutlet
             | Self::Outlet
-            | Self::WaterValve => 6,
+            | Self::WaterValve
+            | Self::Pump => 6,
         }
     }
 }
@@ -450,6 +455,8 @@ pub struct EndpointFeatures {
     pub thermostat_ui: BTreeMap<u16, bool>,
     /// Door locks, as their interview found them.
     pub door_locks: BTreeMap<u16, DoorLock>,
+    /// Pumps, as their interview found them.
+    pub pumps: BTreeMap<u16, Pump>,
     /// Bridged UniqueID per endpoint. Without an entry it is the first 28
     /// characters of the instance ID followed by `-{endpoint:x}`.
     pub unique_ids: BTreeMap<u16, String>,
@@ -470,6 +477,34 @@ pub struct DoorLock {
     pub lock_type: u8,
     /// Whether it has the optional DoorState attribute: a door sensor.
     pub door: bool,
+}
+
+/// A Zigbee pump as its interview found it: ZCL's Pump Configuration and
+/// Control attributes are Matter's, of the same IDs, values and units.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pump {
+    /// Matter's FeatureMap: a control mode for each Min/Max pair the pump
+    /// has (PRSCONST, PRSCOMP, SPD, FLW, TEMP), else the one it runs in.
+    pub features: u32,
+    /// MaxPressure (0.1 kPa), MaxSpeed (RPM), MaxFlow (0.1 m³/h); `None`
+    /// for one the pump does not know.
+    pub max_pressure: Option<i16>,
+    pub max_speed: Option<u16>,
+    pub max_flow: Option<u16>,
+    /// The Min and Max of each constant mode, with its feature.
+    pub const_pressure: (Option<i16>, Option<i16>),
+    pub comp_pressure: (Option<i16>, Option<i16>),
+    pub const_speed: (Option<u16>, Option<u16>),
+    pub const_flow: (Option<u16>, Option<u16>),
+    pub const_temp: (Option<i16>, Option<i16>),
+    /// The optional attributes it has: PumpStatus, Speed,
+    /// LifetimeRunningHours, Power, LifetimeEnergyConsumed, ControlMode.
+    pub status: bool,
+    pub speed: bool,
+    pub running_hours: bool,
+    pub power: bool,
+    pub energy: bool,
+    pub control_mode: bool,
 }
 
 /// What a Zigbee device says of its make and versions, in Matter's terms.
@@ -522,6 +557,7 @@ pub fn check_endpoints(kinds: &BTreeMap<u16, Kind>, features: &EndpointFeatures)
         kinds.values().all(|kind| kind.available())
             && (cfg!(feature = "modes") || features.modes.is_empty())
             && (cfg!(feature = "covers") || features.door_locks.is_empty())
+            && (cfg!(feature = "lighting") || features.pumps.is_empty())
             && (cfg!(feature = "radar") || features.radar.is_empty())
             && (cfg!(feature = "lighting") || features.lighting.is_empty())
             && (cfg!(feature = "battery") || features.batteries.is_empty())
@@ -778,6 +814,13 @@ pub fn check_endpoints(kinds: &BTreeMap<u16, Kind>, features: &EndpointFeatures)
             && l.lock_type <= 10)
             && kinds.iter().all(|(id, k)| *k != Kind::DoorLock || features.door_locks.contains_key(id)),
         "invalid door lock"
+    );
+    ensure!(
+        features.pumps.iter().all(|(id, p)| kinds.get(id) == Some(&Kind::Pump)
+            && p.features & 0x1F != 0
+            && p.features & !0x7F == 0)
+            && kinds.iter().all(|(id, k)| *k != Kind::Pump || features.pumps.contains_key(id)),
+        "invalid pump"
     );
     Ok(())
 }
