@@ -148,6 +148,8 @@ impl Routes {
                         | Kind::Outlet
                         | Kind::Contact
                         | Kind::WaterLeak
+                        | Kind::SmokeAlarm
+                        | Kind::CoAlarm
                         | Kind::Occupancy(_)
                 )
                 || (s.kind == Kind::Illuminance && s.interview.is_some())
@@ -392,7 +394,11 @@ impl Routes {
                                 );
                             }
                         }
-                        Kind::Contact | Kind::WaterLeak | Kind::Occupancy(_) => {
+                        Kind::Contact
+                        | Kind::WaterLeak
+                        | Kind::SmokeAlarm
+                        | Kind::CoAlarm
+                        | Kind::Occupancy(_) => {
                             ensure!(
                                 s.phase == crate::meter::Phase::A
                                     || s.kind.meter().is_some() && s.tuya.is_none(),
@@ -683,7 +689,7 @@ impl Routes {
                             zigbee_devices::metering::METERING
                         }
                         Kind::Air(substance) => input_cluster.unwrap_or(substance.cluster() as u16),
-                        Kind::Contact | Kind::WaterLeak => {
+                        Kind::Contact | Kind::WaterLeak | Kind::SmokeAlarm | Kind::CoAlarm => {
                             input_cluster.unwrap_or(zigbee_devices::ias::CLUSTER)
                         }
                         Kind::Occupancy(_) => motion_cluster.unwrap_or(0x0406),
@@ -988,6 +994,16 @@ impl Routes {
                 .map(|frame| crate::covers::observe(kind, id, cl, frame))
                 .unwrap_or_default();
         }
+        if cl == zigbee_devices::ias::CLUSTER
+            && let Some(&id) = self.routes.get(&(ieee, ep, cl))
+            && matches!(self.kinds[&id], Kind::SmokeAlarm | Kind::CoAlarm)
+        {
+            return Frame::decode(body)
+                .ok()
+                .and_then(|f| zigbee_devices::ias::observe(f, None).status)
+                .map(|status| alarm(id, self.kinds[&id], status))
+                .unwrap_or_default();
+        }
         self.observe_one(ieee, ep, cl, body).into_iter().collect()
     }
 
@@ -1124,6 +1140,21 @@ fn colour_subset(
 
 /// The outer option rejects malformed values. The inner option represents a
 /// correctly typed Zigbee unknown, which must clear the previous measurement.
+/// A smoke or CO alarm's IAS ZoneStatus (ZCL 8.2.2.2.1.3) as Smoke CO Alarm
+/// state (App 2.11.6): Alarm1 is the detector's alarm, Critical while
+/// active; Battery is a low battery, a Warning; Trouble a hardware fault;
+/// Test the self-test in progress.
+fn alarm(id: u16, kind: Kind, status: u16) -> Vec<(matter_frontend::AttributePath, Option<i32>)> {
+    let bit = |b: u16| i32::from(status & (1 << b) != 0);
+    let state = if kind == Kind::SmokeAlarm { 1 } else { 2 };
+    vec![
+        ((id, 0x005C, state), Some(2 * bit(0))),
+        ((id, 0x005C, 3), Some(bit(3))),
+        ((id, 0x005C, 5), Some(bit(8))),
+        ((id, 0x005C, 6), Some(bit(6))),
+    ]
+}
+
 fn measurement_value(kind: Kind, ty: u8, bytes: &[u8]) -> Option<Option<i32>> {
     let b = bytes.try_into().ok()?;
     match kind {
@@ -1154,6 +1185,23 @@ fn measurement_value(kind: Kind, ty: u8, bytes: &[u8]) -> Option<Option<i32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ias_alarms_become_smoke_co_state() {
+        // Alarm1, Battery and Test.
+        let smoke = alarm(5, Kind::SmokeAlarm, 0b1_0000_1001);
+        assert_eq!(
+            smoke,
+            vec![
+                ((5, 0x5C, 1), Some(2)),
+                ((5, 0x5C, 3), Some(1)),
+                ((5, 0x5C, 5), Some(1)),
+                ((5, 0x5C, 6), Some(0))
+            ]
+        );
+        assert_eq!(alarm(5, Kind::CoAlarm, 1 << 6)[0], ((5, 0x5C, 2), Some(0)));
+        assert_eq!(alarm(5, Kind::CoAlarm, 1 << 6)[3], ((5, 0x5C, 6), Some(1)));
+    }
 
     #[test]
     fn selected_colour_modes_are_a_real_subset_without_invented_startup() {

@@ -268,6 +268,10 @@ pub enum Kind {
     PositionAwareCover(CoverType),
     Contact,
     WaterLeak,
+    /// An IAS fire sensor: smoke.
+    SmokeAlarm,
+    /// An IAS carbon monoxide sensor.
+    CoAlarm,
     Occupancy(Technology),
     Temperature,
     Humidity,
@@ -341,7 +345,11 @@ impl Kind {
     /// Whether this build carries the handlers this kind needs.
     pub fn available(self) -> bool {
         match self {
-            Self::Contact | Self::WaterLeak | Self::Occupancy(_) => true,
+            Self::Contact
+            | Self::WaterLeak
+            | Self::SmokeAlarm
+            | Self::CoAlarm
+            | Self::Occupancy(_) => true,
             Self::ModeSelect => cfg!(feature = "modes"),
             Self::DeviceConfiguration(_) => cfg!(feature = "configuration"),
             Self::SoilMoisture(_)
@@ -381,6 +389,7 @@ impl Kind {
             Self::Air(substance) => substance.cluster(),
             Self::PositionAwareCover(_) => 0x0102,
             Self::Contact | Self::WaterLeak => 0x0045,
+            Self::SmokeAlarm | Self::CoAlarm => 0x005C,
             Self::Occupancy(_) => 0x0406,
             Self::Illuminance => 0x0400,
             Self::Temperature => 0x0402,

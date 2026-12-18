@@ -10,6 +10,7 @@ use weft_im::engine::model::Endpoint;
 use weft_im::model::cluster::InstanceConfig;
 use weft_node::app::air_quality as aq;
 use weft_node::app::boolean_state as bs;
+use weft_node::app::smoke_co_alarm as sca;
 use weft_node::app::boolean_state_configuration as bsc;
 use weft_node::app::mode_select as mode;
 use weft_node::app::concentration as cm;
@@ -542,6 +543,14 @@ fn device(ep: u16, kind: Kind, features: &EndpointFeatures) -> Result<(Vec<(u32,
                 ..Default::default()
             }),
         ),
+        // Smoke CO Alarm (DEV 7.9): the IAS zone's alarm, battery, trouble
+        // and test bits, as the sensor reports them.
+        Kind::SmokeAlarm | Kind::CoAlarm => (
+            (0x0076, 2),
+            sensor()
+                .with_smoke_co_alarm(sca::Config::new(kind == Kind::SmokeAlarm, kind == Kind::CoAlarm))
+                .following_reports(),
+        ),
         // A radar's sensitivity is a Boolean State Configuration on the
         // same endpoint (DEV 7.3); the sensor reports the level it uses,
         // and a written level goes to it.
@@ -1069,6 +1078,10 @@ mod tests {
         features.wired.insert(4, true);
         features.lighting.insert(4);
         let kinds = [(2, Kind::Contact), (3, Kind::Temperature), (4, Kind::OnOffLight)];
+        assert_eq!(refused(&kinds, &features), Vec::<String>::new());
+        // Smoke and CO alarms, on a node with a power source (DEV 7.9.4).
+        features.batteries.insert(5, Battery::reported_percentage());
+        let kinds = [(4, Kind::OnOffLight), (5, Kind::SmokeAlarm), (6, Kind::CoAlarm)];
         assert_eq!(refused(&kinds, &features), Vec::<String>::new());
     }
 

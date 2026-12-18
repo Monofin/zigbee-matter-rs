@@ -554,6 +554,8 @@ fn value(path: AttributePath, v: Option<i64>, received: Instant, now: Instant) -
             let f = f32::from_bits(v as u32);
             if f.is_nan() { Value::Null } else { Value::F32(f) }
         }
+        // Smoke CO Alarm TestInProgress and HardwareFaultAlert.
+        (0x005C, 5 | 6) => Value::Bool(v != 0),
         // Electrical Power Measurement readings are signed.
         (0x0090, _) => Value::Signed(v),
         // Cumulative energy, as read at the moment the device answered.

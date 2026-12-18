@@ -45,6 +45,8 @@ pub fn classify(report: &InterviewReport, ep: &Endpoint<'_>, cluster: u16) -> Re
         ias::CLUSTER => match proof.and_then(ias::Kind::from_type) {
             Some(ias::Kind::Contact) => Some(Kind::Contact),
             Some(ias::Kind::Water) => Some(Kind::WaterLeak),
+            Some(ias::Kind::Fire) => Some(Kind::SmokeAlarm),
+            Some(ias::Kind::CarbonMonoxide) => Some(Kind::CoAlarm),
             _ => None,
         },
         0x0406 => proof.and_then(|v| {
@@ -99,7 +101,7 @@ mod tests {
             vec![],
             vec![(2, 0x31, vec![0x15, 0])],
             vec![(1, 0x21, vec![0x15, 0])],
-            vec![(1, 0x31, vec![0x28, 0])],
+            vec![(1, 0x31, vec![0x2d, 0])],
         ] {
             assert_eq!(
                 classify(&report(ias::CLUSTER, &values), &ep, ias::CLUSTER)?,
@@ -108,6 +110,10 @@ mod tests {
         }
         let proof = report(ias::CLUSTER, &[(1, 0x31, vec![0x15, 0])]);
         assert_eq!(classify(&proof, &ep, ias::CLUSTER)?, Some(Kind::Contact));
+        for (zone, kind) in [(0x28, Kind::SmokeAlarm), (0x2b, Kind::CoAlarm)] {
+            let proof = report(ias::CLUSTER, &[(1, 0x31, vec![zone, 0])]);
+            assert_eq!(classify(&proof, &ep, ias::CLUSTER)?, Some(kind));
+        }
         assert_eq!(
             classify(
                 &proof,
