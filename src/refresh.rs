@@ -38,6 +38,7 @@ pub fn startup(routes: &Routes) -> Vec<(u16, Function)> {
     work.extend(routes.door_locks.keys().map(|ep| (*ep, Function::DoorLock)));
     work.extend(routes.pumps.keys().map(|ep| (*ep, Function::Pump)));
     work.extend(routes.barriers.keys().map(|ep| (*ep, Function::Barrier)));
+    work.extend(routes.binary_outputs.keys().map(|ep| (*ep, Function::Power)));
     for &ep in routes.power.keys() {
         work.push((
             ep,
@@ -124,6 +125,10 @@ pub async fn read(
         Function::Fan => {
             let (peer, sequence) = routes.fans[&ep];
             crate::fan::read(radio, directory, peer, sequence, seq, until, other).await
+        }
+        Function::Power if routes.binary_outputs.contains_key(&ep) => {
+            crate::binary_output::read(radio, directory, routes.binary_outputs[&ep], seq, until, other)
+                .await
         }
         Function::Power => {
             let on = controls::read(radio, directory, routes.power[&ep], seq, until, other).await?;

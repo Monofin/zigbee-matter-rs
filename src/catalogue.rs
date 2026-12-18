@@ -265,6 +265,12 @@ pub fn describe(database: &Path, light_index: &Path, interview: &Path) -> Result
                 "evidence":"interviewed_lock_at_network_security",
                 "lock_type":lock.lock_type,"door_sensor":lock.door}));
         }
+        if !ep.servers.contains(&6)
+            && crate::binary_output::classify(&report, &ep) == Some(crate::binary_output::OUTPUT)
+        {
+            functions.push(json!({"source_endpoint":ep.id,"function":matter_frontend::Kind::Outlet,
+                "evidence":"settable_binary_output_present_value"}));
+        }
         if let Some(m) = crate::multistate::classify(&report, &ep) {
             functions.push(json!({"source_endpoint":ep.id,"function":matter_frontend::Kind::ModeSelect,
                 "evidence":"settable_multistate_present_value","modes":m.definition.labels}));

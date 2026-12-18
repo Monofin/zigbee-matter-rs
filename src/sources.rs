@@ -56,6 +56,8 @@ pub struct Routes {
     pub door_locks: BTreeMap<u16, ((u64, u8), matter_frontend::DoorLock)>,
     /// Barriers.
     pub barriers: BTreeMap<u16, (u64, u8)>,
+    /// Outlets that are a settable Binary Output or Value, and its cluster.
+    pub binary_outputs: BTreeMap<u16, ((u64, u8), u16)>,
     /// Pumps' Pump Configuration and Control.
     pub pumps: BTreeMap<u16, ((u64, u8), matter_frontend::Pump)>,
     pub meters: BTreeMap<(u16, u32, u32), crate::meter::Probe>,
@@ -85,6 +87,7 @@ impl Routes {
         let mut door_locks = BTreeMap::new();
         let mut pumps = BTreeMap::new();
         let mut barriers = BTreeMap::new();
+        let mut binary_outputs = BTreeMap::new();
         let mut features = matter_frontend::EndpointFeatures::default();
         let mut measurement_peers = BTreeMap::new();
         let mut electrical_peers = BTreeMap::new();
@@ -133,6 +136,7 @@ impl Routes {
             let mut lux_cluster = None;
             let mut input_cluster = None;
             let mut button_cluster = None;
+            let mut binary_cluster = None;
             let mut profile = 0x0104;
             let cluster = if s.tuya.is_some()
                 || s.battery.is_some()
@@ -648,6 +652,16 @@ impl Routes {
                             );
                             power.insert(s.matter_endpoint, (ieee, s.endpoint));
                         }
+                        // An outlet without On/Off: a settable Binary Output
+                        // or Value is its OnOff, without Lighting.
+                        Kind::Outlet
+                            if !servers.contains(&6)
+                                && let Some(cluster) =
+                                    crate::binary_output::classify(&report, &ep) =>
+                        {
+                            binary_cluster = Some(cluster);
+                            binary_outputs.insert(s.matter_endpoint, ((ieee, s.endpoint), cluster));
+                        }
                         Kind::Outlet | Kind::DimmableOutlet => {
                             ensure!(
                                 zigbee_devices::outlet::Outlets::builtin()?
@@ -752,6 +766,7 @@ impl Routes {
                         Kind::Illuminance => lux_cluster.unwrap_or(0x0400),
                         Kind::PositionAwareCover(_) => 0x0102,
                         Kind::Button => button_cluster.expect("validated button"),
+                        Kind::Outlet if binary_cluster.is_some() => binary_cluster.expect("checked"),
                         Kind::OnOffLight
                         | Kind::ColorTemperatureLight(_)
                         | Kind::ExtendedColorLight(_)
@@ -914,6 +929,7 @@ impl Routes {
             door_locks,
             pumps,
             barriers,
+            binary_outputs,
             meters,
             features,
             identify_peers,
@@ -1016,6 +1032,12 @@ impl Routes {
             && let Some((_, m)) = self.multistate.get(&id)
         {
             return crate::multistate::reports(id, m, body);
+        }
+        if matches!(cl, crate::binary_output::OUTPUT | crate::binary_output::VALUE)
+            && let Some(&id) = self.routes.get(&(ieee, ep, cl))
+            && self.binary_outputs.get(&id).is_some_and(|&(_, c)| c == cl)
+        {
+            return crate::binary_output::reports(id, body);
         }
         if cl == crate::barrier::CLUSTER
             && let Some(&id) = self.routes.get(&(ieee, ep, cl))
@@ -1346,6 +1368,43 @@ mod tests {
             identify: None,
             battery: None,
         }
+    }
+
+    #[test]
+    fn a_settable_binary_output_is_an_outlet() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let rows = |access: u8| {
+            [
+                serde_json::json!({"unix_ms":0,"event":"target","ieee":"1122334455660010","short":9,"identity_source":"announcement"}),
+                serde_json::json!({"unix_ms":0,"event":"active_endpoints","sequence":1,"endpoints":[1]}),
+                serde_json::json!({"unix_ms":0,"event":"simple_descriptor","sequence":2,"endpoint":1,
+                    "descriptor":{"profile":260,"device":0x0002,"version":1,"servers":[0,0x10],"clients":[]}}),
+                serde_json::json!({"unix_ms":0,"event":"attribute","sequence":3,"endpoint":1,"cluster":0x10,"attribute":0x55,
+                    "result":"value","data_type":0x10,"bytes":[0]}),
+                serde_json::json!({"unix_ms":0,"event":"attribute","sequence":3,"endpoint":1,"cluster":0x10,"attribute":0x51,
+                    "result":"value","data_type":0x10,"bytes":[0]}),
+                serde_json::json!({"unix_ms":0,"event":"attribute_access","endpoint":1,"cluster":0x10,"attribute":0x55,
+                    "data_type":0x10,"access":access}),
+                serde_json::json!({"unix_ms":0,"event":"finished"}),
+            ]
+            .iter()
+            .map(|r| format!("{r}\n"))
+            .collect::<String>()
+        };
+        std::fs::write(dir.join("output.jsonl"), rows(7))?;
+        std::fs::write(dir.join("readonly.jsonl"), rows(5))?;
+        let outlet = |interview: &str| Source {
+            interview: Some(interview.into()),
+            ..source(Kind::Outlet, "1122334455660010")
+        };
+        let routes = Routes::new(&[outlet("output.jsonl")], dir)?;
+        assert_eq!(routes.binary_outputs[&2], ((0x1122334455660010, 1), 0x10));
+        assert!(routes.power.is_empty() && routes.interested(1, 0x10));
+        let on = [0x18, 1, 0x0a, 0x55, 0x00, 0x10, 1];
+        assert_eq!(routes.observe(0x1122334455660010, 1, 0x10, &on), vec![((2, 6, 0), Some(1))]);
+        assert!(Routes::new(&[outlet("readonly.jsonl")], dir).is_err());
+        Ok(())
     }
 
     #[test]

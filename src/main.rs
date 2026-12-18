@@ -22,6 +22,7 @@ mod meter;
 mod motion;
 mod multistate;
 mod door_lock;
+mod binary_output;
 mod pump;
 mod barrier;
 mod observed;
@@ -1875,6 +1876,19 @@ async fn main() -> Result<()> {
                                         &mut mutation,
                                     )
                                     .await
+                            }
+                            Operation::Power(op) if routes.binary_outputs.contains_key(&q.endpoint) => {
+                                binary_output::execute(
+                                    &mut radio,
+                                    &mut directory,
+                                    routes.binary_outputs[&q.endpoint],
+                                    op,
+                                    &mut sequence,
+                                    q.deadline,
+                                    &mut handle,
+                                    &mut mutation,
+                                )
+                                .await
                             }
                             Operation::Power(op) => match routes.power.get(&q.endpoint) {
                                 Some(&peer) => controls::execute(
