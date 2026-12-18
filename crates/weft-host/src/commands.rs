@@ -16,7 +16,6 @@ use weft_tlv::{Tag, Value};
 
 const ON_OFF: u32 = 0x0006;
 const LEVEL: u32 = 0x0008;
-const SCENES: u32 = 0x0062;
 const COLOR: u32 = 0x0300;
 
 /// A command's fields, by context tag.
@@ -353,11 +352,20 @@ fn tenths(ms: u32) -> u16 {
     u16::try_from(ms.div_ceil(100)).unwrap_or(u16::MAX - 1)
 }
 
-/// The operations that carry out a recalled scene's effects, in order.
-/// A scene's values apply even while the lamp is off (ExecuteIfOff in the
-/// mask and override), so its level and color are in place before it is
-/// turned on.
-pub fn scene(kind: Kind, effects: &[Effect]) -> Result<Vec<Operation>, Status> {
+/// How a device identifies: whether it does so itself, and whether it
+/// shows Identify effects.
+#[derive(Clone, Copy, Debug)]
+pub struct Identifies {
+    pub physically: bool,
+    pub effects: bool,
+}
+
+/// The operations that carry out the effects of a command of another
+/// cluster (a scene recalled, Identify), in order. A scene's values apply
+/// even while the lamp is off (ExecuteIfOff in the mask and override), so
+/// its level and color are in place before it is turned on. Identify on a
+/// device that does not identify itself is the node's alone.
+pub fn effects(kind: Kind, effects: &[Effect], identifies: Identifies) -> Result<Vec<Operation>, Status> {
     const IF_OFF: (u8, u8) = (1, 1);
     let features = kind.color();
     let mut ops = Vec::new();
@@ -380,6 +388,10 @@ pub fn scene(kind: Kind, effects: &[Effect]) -> Result<Vec<Operation>, Status> {
                 mask: IF_OFF.0,
                 overrides: IF_OFF.1,
             }),
+            Effect::Identify { time } if identifies.physically => Operation::Identify(time),
+            Effect::TriggerEffect { effect, .. } if identifies.physically && identifies.effects => {
+                Operation::IdentifyEffect(effect)
+            }
             Effect::Color(ref c) => {
                 let features = features.ok_or(Status::UNSUPPORTED_CLUSTER)?;
                 Operation::Color(scene_color(features, c, IF_OFF).ok_or(Status::FAILURE)?)
@@ -485,9 +497,10 @@ pub fn written(cluster: u32, attribute: u32, value: &Value) -> Option<Operation>
     })
 }
 
-/// Whether `cluster` is one whose commands come as device commands.
-pub fn is_scene_recall(cluster: u32) -> bool {
-    cluster == SCENES
+/// Whether a command of `cluster` comes with its fields to carry out, not
+/// as effects.
+pub fn by_fields(cluster: u32) -> bool {
+    matches!(cluster, ON_OFF | LEVEL | COLOR)
 }
 
 #[cfg(test)]
@@ -550,12 +563,13 @@ mod tests {
 
     #[test]
     fn scene_sets_level_before_on() {
-        let ops = scene(
+        let ops = effects(
             Kind::DimmableLight,
             &[
                 Effect::Level { level: 40, transition_ms: 1050 },
                 Effect::OnOff { on: true, transition_ms: 0 },
             ],
+            Identifies { physically: true, effects: true },
         )
         .unwrap();
         assert!(matches!(
@@ -579,5 +593,19 @@ mod tests {
             Some(Operation::Lighting(LightingCommand::Startup(None)))
         ));
         assert!(written(ON_OFF, 0x0000, &Value::Bool(true)).is_none());
+    }
+}
+
+#[cfg(test)]
+mod identify_tests {
+    use super::*;
+
+    #[test]
+    fn identify_goes_to_a_device_that_identifies() {
+        let e = [Effect::Identify { time: 3 }];
+        let on = Identifies { physically: true, effects: false };
+        let off = Identifies { physically: false, effects: false };
+        assert!(matches!(effects(Kind::OnOffLight, &e, on).unwrap()[..], [Operation::Identify(3)]));
+        assert!(effects(Kind::OnOffLight, &e, off).unwrap().is_empty());
     }
 }

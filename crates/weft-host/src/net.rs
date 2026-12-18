@@ -88,6 +88,15 @@ async fn next_reply(jobs: &mut [Job]) -> (usize, Result<Receipt, CommandError>) 
     .await
 }
 
+/// How endpoint `ep`'s device identifies.
+fn identifies(ep: u16, f: &EndpointFeatures) -> commands::Identifies {
+    let physically = f.identification.contains_key(&ep) && !f.local_identify.contains(&ep);
+    commands::Identifies {
+        physically,
+        effects: physically && f.identification_effects.contains(&ep),
+    }
+}
+
 fn status(e: CommandError) -> Status {
     match e {
         CommandError::Busy => Status::BUSY,
@@ -310,17 +319,17 @@ impl Bridge {
                 eprintln!("Matter: command {ticket}: {e}");
             }
         };
-        let Some((ep, kind)) = self
+        let Some((ep, s)) = self
             .numbers
             .get(&number)
-            .and_then(|ep| self.served.get(ep).map(|s| (*ep, s.kind)))
+            .and_then(|ep| self.served.get(ep).map(|s| (*ep, s)))
         else {
             return fail(node, Status::FAILURE);
         };
-        let ops = if commands::is_scene_recall(c.cluster) {
-            commands::scene(kind, &c.effects)
+        let ops = if commands::by_fields(c.cluster) {
+            commands::command(s.kind, c.cluster, c.command, &c.fields).map(|op| vec![op])
         } else {
-            commands::command(kind, c.cluster, c.command, &c.fields).map(|op| vec![op])
+            commands::effects(s.kind, &c.effects, identifies(ep, &s.features))
         };
         let ops = match ops {
             Ok(ops) => VecDeque::from(ops),
@@ -355,13 +364,12 @@ impl Bridge {
         let Some(s) = self.served.get(&ep) else {
             return;
         };
-        let f = &s.features;
-        let physical = f.identification.contains_key(&ep) && !f.local_identify.contains(&ep);
+        let i = identifies(ep, &s.features);
         let (purpose, op) = match e {
-            Effect::Identify { time } if physical => (Purpose::Identify, Operation::Identify(time)),
-            Effect::TriggerEffect { effect, .. }
-                if physical && f.identification_effects.contains(&ep) =>
-            {
+            Effect::Identify { time } if i.physically => {
+                (Purpose::Identify, Operation::Identify(time))
+            }
+            Effect::TriggerEffect { effect, .. } if i.physically && i.effects => {
                 (Purpose::Identify, Operation::IdentifyEffect(effect))
             }
             Effect::Written { cluster, attribute, ref value } => {
@@ -426,6 +434,8 @@ fn value(path: AttributePath, v: Option<i64>) -> Option<Value> {
         return Some(Value::Null);
     };
     Some(match (path.1, path.2) {
+        // IdentifyTime counts down on the node.
+        (0x0003, _) => return None,
         // Temperature and Pressure MeasuredValue are int16.
         (0x0402 | 0x0403, 0..=3) => Value::Signed(v),
         // Boolean State StateValue; OnOff and GlobalSceneControl.
