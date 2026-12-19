@@ -81,7 +81,10 @@ pub async fn serve_with_updates(
     requests: tokio::sync::mpsc::Sender<Request>,
     updates: Option<Updates>,
 ) -> Result<()> {
-    check_endpoints(kinds, features)?;
+    // Every device may be hidden (the bridge's visibility.rs).
+    if !kinds.is_empty() {
+        check_endpoints(kinds, features)?;
+    }
     let dir = fabric_dir.join("weft");
     std::fs::create_dir_all(&dir).with_context(|| format!("{}", dir.display()))?;
     let factory = endpoints::factory(&settings, &dir)?;
