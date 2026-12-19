@@ -61,6 +61,9 @@ pub struct Directory {
     progress: watch::Sender<u64>,
     discoveries: RefCell<Vec<Discovery>>,
     mesh: RefCell<crate::mesh::Mesh>,
+    /// When a frame of any kind (ZCL, ZDO) last came from each configured
+    /// peer whose address was verified or current when it arrived.
+    heard: RefCell<BTreeMap<u64, Instant>>,
 }
 
 /// A network-address request on the air. Its answer is matched as frames
@@ -100,6 +103,7 @@ impl Default for Directory {
             progress: watch::channel(0).0,
             discoveries: RefCell::default(),
             mesh: RefCell::default(),
+            heard: RefCell::default(),
         }
     }
 }
@@ -159,6 +163,16 @@ pub(crate) async fn decode(
             .mesh
             .borrow_mut()
             .frame(msg.sender, known, msg.last_hop_lqi, cb.received);
+        if let Some(ieee) = known
+            && directory.accepts(ieee)
+        {
+            directory
+                .heard
+                .borrow_mut()
+                .entry(ieee)
+                .and_modify(|at| *at = (*at).max(cb.received))
+                .or_insert(cb.received);
+        }
     }
     if msg.aps.profile == 0 {
         if msg.aps.cluster & 0x8000 != 0 && msg.aps.src == 0 && msg.aps.dst == 0 {
@@ -532,6 +546,12 @@ impl Directory {
                 *s == short && *c == cluster && body.first() == Some(&tsn) && *at >= since
             })
             .map(|(_, _, body, _)| body.clone())
+    }
+
+    /// When the peer last sent a frame of any kind from a verified or current
+    /// address: a ZDO answer proves it is there as much as a report does.
+    pub fn heard(&self, ieee: u64) -> Option<Instant> {
+        self.heard.borrow().get(&ieee).copied()
     }
 
     /// The queue that device announcements are added to; drain it with `take`.
