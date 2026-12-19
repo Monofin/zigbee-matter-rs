@@ -93,8 +93,22 @@ pub fn config(interface: &str) -> weft_node::runtime::Config {
     // A Door Lock endpoint needs the Access Control Extension (DEV
     // 8.1.4); offered always, so a lock can be added while serving.
     cfg.acl_extension = true;
+    // A thermostat can read a bridged sensor itself (docs/CONFIGURATION.md):
+    // each holds its own subscription and needs View on the bridge. Room
+    // for a house of them next to the usual controllers, as the rs-matter
+    // build had: 64 subscriptions, 8 entries of 16 subjects per fabric.
+    cfg.engine.subscriptions_per_fabric = SUBSCRIPTIONS_PER_FABRIC;
+    cfg.root.minima.subscriptions_per_fabric = SUBSCRIPTIONS_PER_FABRIC as u16;
+    cfg.acl_limits = weft_im::acl::Limits {
+        subjects_per_entry: 16,
+        targets_per_entry: 8,
+        entries_per_fabric: 8,
+    };
     cfg
 }
+
+/// Subscriptions each fabric may hold.
+const SUBSCRIPTIONS_PER_FABRIC: usize = 64;
 
 /// The node's factory data: kept in `dir/factory.tlv`, made on the first
 /// start from the instance's passcode and discriminator.
