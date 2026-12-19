@@ -99,6 +99,9 @@ pub fn config(interface: &str) -> weft_node::runtime::Config {
     // build had: 64 subscriptions, 8 entries of 16 subjects per fabric.
     cfg.engine.subscriptions_per_fabric = SUBSCRIPTIONS_PER_FABRIC;
     cfg.root.minima.subscriptions_per_fabric = SUBSCRIPTIONS_PER_FABRIC as u16;
+    // About 35 in the house today (Apple Home's hubs and phones, Home
+    // Assistant, two sidecars, 15 thermostats); 64 as the rs-matter build.
+    cfg.max_secure_sessions = 64;
     cfg.acl_limits = weft_im::acl::Limits {
         subjects_per_entry: 16,
         targets_per_entry: 8,
