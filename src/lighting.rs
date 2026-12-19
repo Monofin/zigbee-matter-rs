@@ -1,7 +1,7 @@
 //! Physical OnOff Lighting ownership: the lamp owns its timers, global scene,
 //! and nonvolatile startup setting. Bridge shutdown cannot strand a host Off task.
 use crate::{
-    controls::{Mutation, command_ack, read_attr, write_attr},
+    controls::{Mutation, command_ack, read_attr, read_attr_via, write_attr},
     observed::Observation,
 };
 use anyhow::{Result, ensure};
@@ -249,19 +249,24 @@ async fn collect(
     until: Instant,
     other: &mut impl FnMut(&Report) -> Result<()>,
 ) -> Result<Vec<Observation>> {
+    let mut link = crate::controls::Inline {
+        radio,
+        directory,
+        seq,
+        other,
+    };
+    collect_via(&mut link, member, peer, attributes, until).await
+}
+async fn collect_via(
+    link: &mut impl crate::controls::Link,
+    member: &Member,
+    peer: (u64, u8),
+    attributes: &[(u16, u8)],
+    until: Instant,
+) -> Result<Vec<Observation>> {
     let mut observations = Vec::new();
     for &(attr, ty) in attributes {
-        let reply = read_attr(
-            radio,
-            directory,
-            member,
-            peer,
-            (6, attr, ty),
-            seq,
-            until,
-            other,
-        )
-        .await?;
+        let reply = read_attr_via(link, member, peer, (6, attr, ty), until).await?;
         let value = decode(attr, ty, &reply.value)
             .ok_or_else(|| anyhow::anyhow!("invalid physical lighting attribute {attr:#x}"))?;
         observations.push(Observation::known(
@@ -272,6 +277,16 @@ async fn collect(
         ));
     }
     Ok(observations)
+}
+/// [`refresh`] over any [`crate::controls::Link`], such as the pipeline.
+pub(crate) async fn refresh_via(
+    link: &mut impl crate::controls::Link,
+    peer: (u64, u8),
+    emulated: crate::emulation::Parts,
+    until: Instant,
+) -> Result<Vec<Observation>> {
+    let member = link.resolve(peer.0, until).await?;
+    collect_via(link, &member, peer, &physical_attributes(emulated), until).await
 }
 pub async fn refresh(
     radio: &mut Ezsp<'_>,

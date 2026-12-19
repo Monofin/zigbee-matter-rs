@@ -558,6 +558,12 @@ async fn read_member(
     }
 }
 
+/// [`read`] over any [`Link`], such as the pipeline.
+pub(crate) async fn read_via(link: &mut impl Link, peer: (u64, u8), until: Instant) -> Result<Reply<bool>> {
+    let member = link.resolve(peer.0, until).await?;
+    read_member(link, &member, peer, until).await
+}
+
 pub async fn read(
     radio: &mut Ezsp<'_>,
     directory: &Directory,

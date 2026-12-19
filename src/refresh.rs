@@ -381,6 +381,8 @@ pub async fn next_work(
     deadlines: &mut std::collections::BTreeMap<Key, Instant>,
     pending: &mut std::collections::BTreeSet<Key>,
     startup: &mut std::iter::Peekable<impl Iterator<Item = Key>>,
+    // Whether a read may start now. A controller's request is taken either way.
+    room: bool,
 ) -> Work {
     let next = deadlines
         .iter()
@@ -396,10 +398,10 @@ pub async fn next_work(
     };
     tokio::select! {
         biased;
-        _=std::future::ready(()), if !pending.is_empty()=>Work::Reconcile(pending.pop_first().expect("pending reconciliation")),
+        _=std::future::ready(()), if room && !pending.is_empty()=>Work::Reconcile(pending.pop_first().expect("pending reconciliation")),
         request=requests.recv()=>Work::Request(request),
-        key=due=>{deadlines.remove(&key);Work::Refresh(key)},
-        _=std::future::ready(()), if startup.peek().is_some()=>Work::Refresh(startup.next().expect("peeked startup item")),
+        key=due, if room=>{deadlines.remove(&key);Work::Refresh(key)},
+        _=std::future::ready(()), if room && startup.peek().is_some()=>Work::Refresh(startup.next().expect("peeked startup item")),
     }
 }
 
@@ -447,6 +449,40 @@ mod tests {
     use matter_frontend::{ColorCommand, Operation};
 
     #[tokio::test]
+    async fn reads_wait_for_room_but_requests_do_not() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let mut startup = [(3, Function::Power)].into_iter().peekable();
+        let mut deadlines = std::collections::BTreeMap::from([((5, Function::Level), Instant::now())]);
+        let mut pending = std::collections::BTreeSet::from([(6, Function::Color)]);
+        let full = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            next_work(&mut rx, &mut deadlines, &mut pending, &mut startup, false),
+        )
+        .await;
+        assert!(full.is_err(), "no read starts without room");
+        let (reply, _) = tokio::sync::oneshot::channel();
+        assert!(
+            tx.try_send(matter_frontend::Request {
+                permit: None,
+                endpoint: 4,
+                submitted: Instant::now(),
+                deadline: Instant::now(),
+                operation: Operation::Power(matter_frontend::PowerCommand::On),
+                reply
+            })
+            .is_ok()
+        );
+        assert!(matches!(
+            next_work(&mut rx, &mut deadlines, &mut pending, &mut startup, false).await,
+            Work::Request(Some(q)) if q.endpoint == 4
+        ));
+        assert!(matches!(
+            next_work(&mut rx, &mut deadlines, &mut pending, &mut startup, true).await,
+            Work::Reconcile((6, Function::Color))
+        ));
+    }
+
+    #[tokio::test]
     async fn queued_controller_work_precedes_startup_reads() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         let (reply, _) = tokio::sync::oneshot::channel();
@@ -467,15 +503,15 @@ mod tests {
         let mut deadlines = std::collections::BTreeMap::new();
         let mut pending = Default::default();
         assert!(
-            matches!(next_work(&mut rx,&mut deadlines,&mut pending,&mut startup).await,Work::Request(Some(q)) if q.endpoint==4)
+            matches!(next_work(&mut rx,&mut deadlines,&mut pending,&mut startup, true).await,Work::Request(Some(q)) if q.endpoint==4)
         );
         assert!(matches!(
-            next_work(&mut rx, &mut deadlines, &mut pending, &mut startup).await,
+            next_work(&mut rx, &mut deadlines, &mut pending, &mut startup, true).await,
             Work::Refresh((2, Function::TuyaQuery))
         ));
         drop(tx);
         assert!(matches!(
-            next_work(&mut rx, &mut deadlines, &mut pending, &mut startup).await,
+            next_work(&mut rx, &mut deadlines, &mut pending, &mut startup, true).await,
             Work::Request(None)
         ));
     }
