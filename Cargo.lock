@@ -373,7 +373,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -892,7 +892,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1096,7 +1096,7 @@ dependencies = [
  "getrandom",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1197,7 +1197,7 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 [[package]]
 name = "weft-cert"
 version = "0.1.0"
-source = "git+https://github.com/Monofin/weft?rev=af12df9edc7952a8d19d9c2970b85a73143b9fd3#af12df9edc7952a8d19d9c2970b85a73143b9fd3"
+source = "git+https://github.com/Monofin/weft?rev=e0ee8a3fb4132b7b9f832d860c47ee65b200a58c#e0ee8a3fb4132b7b9f832d860c47ee65b200a58c"
 dependencies = [
  "sha1",
  "weft-crypto",
@@ -1207,7 +1207,7 @@ dependencies = [
 [[package]]
 name = "weft-crypto"
 version = "0.1.0"
-source = "git+https://github.com/Monofin/weft?rev=af12df9edc7952a8d19d9c2970b85a73143b9fd3#af12df9edc7952a8d19d9c2970b85a73143b9fd3"
+source = "git+https://github.com/Monofin/weft?rev=e0ee8a3fb4132b7b9f832d860c47ee65b200a58c#e0ee8a3fb4132b7b9f832d860c47ee65b200a58c"
 dependencies = [
  "aes",
  "ccm",
@@ -1226,7 +1226,7 @@ dependencies = [
 [[package]]
 name = "weft-dnssd"
 version = "0.1.0"
-source = "git+https://github.com/Monofin/weft?rev=af12df9edc7952a8d19d9c2970b85a73143b9fd3#af12df9edc7952a8d19d9c2970b85a73143b9fd3"
+source = "git+https://github.com/Monofin/weft?rev=e0ee8a3fb4132b7b9f832d860c47ee65b200a58c#e0ee8a3fb4132b7b9f832d860c47ee65b200a58c"
 dependencies = [
  "socket2",
  "weft-crypto",
@@ -1253,7 +1253,7 @@ dependencies = [
 [[package]]
 name = "weft-im"
 version = "0.1.0"
-source = "git+https://github.com/Monofin/weft?rev=af12df9edc7952a8d19d9c2970b85a73143b9fd3#af12df9edc7952a8d19d9c2970b85a73143b9fd3"
+source = "git+https://github.com/Monofin/weft?rev=e0ee8a3fb4132b7b9f832d860c47ee65b200a58c#e0ee8a3fb4132b7b9f832d860c47ee65b200a58c"
 dependencies = [
  "weft-message",
  "weft-tlv",
@@ -1262,7 +1262,7 @@ dependencies = [
 [[package]]
 name = "weft-message"
 version = "0.1.0"
-source = "git+https://github.com/Monofin/weft?rev=af12df9edc7952a8d19d9c2970b85a73143b9fd3#af12df9edc7952a8d19d9c2970b85a73143b9fd3"
+source = "git+https://github.com/Monofin/weft?rev=e0ee8a3fb4132b7b9f832d860c47ee65b200a58c#e0ee8a3fb4132b7b9f832d860c47ee65b200a58c"
 dependencies = [
  "weft-crypto",
 ]
@@ -1270,8 +1270,9 @@ dependencies = [
 [[package]]
 name = "weft-node"
 version = "0.1.0"
-source = "git+https://github.com/Monofin/weft?rev=af12df9edc7952a8d19d9c2970b85a73143b9fd3#af12df9edc7952a8d19d9c2970b85a73143b9fd3"
+source = "git+https://github.com/Monofin/weft?rev=e0ee8a3fb4132b7b9f832d860c47ee65b200a58c#e0ee8a3fb4132b7b9f832d860c47ee65b200a58c"
 dependencies = [
+ "log",
  "nix 0.32.0",
  "rustix",
  "signal-hook",
@@ -1290,7 +1291,7 @@ dependencies = [
 [[package]]
 name = "weft-onboarding"
 version = "0.1.0"
-source = "git+https://github.com/Monofin/weft?rev=af12df9edc7952a8d19d9c2970b85a73143b9fd3#af12df9edc7952a8d19d9c2970b85a73143b9fd3"
+source = "git+https://github.com/Monofin/weft?rev=e0ee8a3fb4132b7b9f832d860c47ee65b200a58c#e0ee8a3fb4132b7b9f832d860c47ee65b200a58c"
 dependencies = [
  "qrcode",
  "weft-crypto",
@@ -1300,7 +1301,7 @@ dependencies = [
 [[package]]
 name = "weft-session"
 version = "0.1.0"
-source = "git+https://github.com/Monofin/weft?rev=af12df9edc7952a8d19d9c2970b85a73143b9fd3#af12df9edc7952a8d19d9c2970b85a73143b9fd3"
+source = "git+https://github.com/Monofin/weft?rev=e0ee8a3fb4132b7b9f832d860c47ee65b200a58c#e0ee8a3fb4132b7b9f832d860c47ee65b200a58c"
 dependencies = [
  "weft-cert",
  "weft-crypto",
@@ -1312,7 +1313,7 @@ dependencies = [
 [[package]]
 name = "weft-tlv"
 version = "0.1.0"
-source = "git+https://github.com/Monofin/weft?rev=af12df9edc7952a8d19d9c2970b85a73143b9fd3#af12df9edc7952a8d19d9c2970b85a73143b9fd3"
+source = "git+https://github.com/Monofin/weft?rev=e0ee8a3fb4132b7b9f832d860c47ee65b200a58c#e0ee8a3fb4132b7b9f832d860c47ee65b200a58c"
 
 [[package]]
 name = "windows-link"

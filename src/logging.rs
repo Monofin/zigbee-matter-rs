@@ -9,8 +9,10 @@ use std::{
 
 /// What the bridge logs unless RUST_LOG says otherwise: errors, the
 /// per-frame and per-command timings (without them a slow scene can't be
-/// told apart from a slow mesh), and the hourly statistics digest.
-pub const DEFAULT: &str = "error,latency=info,stats=info";
+/// told apart from a slow mesh), the hourly statistics digest, and Matter
+/// warnings such as a refused NOC (without them a failed commissioning
+/// leaves no trace).
+pub const DEFAULT: &str = "error,weft_node=warn,latency=info,stats=info";
 
 struct Switchable {
     logger: RwLock<env_logger::Logger>,
