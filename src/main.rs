@@ -366,7 +366,7 @@ Usage: zigbee-matter STATE_DIR
        zigbee-matter --mesh [--crawl] STATE_DIR
        zigbee-matter --matter-stats [--history [HOURS]] STATE_DIR
        zigbee-matter --log MODULE=LEVEL|MODULE=default STATE_DIR
-       zigbee-matter --devices list|hide EP[,EP..]|show EP[,EP..] STATE_DIR
+       zigbee-matter --devices list|hide EPS|show EPS STATE_DIR   (EPS: 41,106 or 2-164)
        zigbee-matter --adopt CANDIDATES STATE_DIR
        zigbee-matter --check-config STATE_DIR
        zigbee-matter --check-restore BACKUP_DIR

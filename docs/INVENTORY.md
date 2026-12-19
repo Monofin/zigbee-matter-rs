@@ -166,10 +166,11 @@ you rename it there, goes on showing that name.
 
 ## Hiding a device without retiring it
 
-`zigbee-matter --devices hide EP[,EP..] STATE_DIR` takes bridged devices off
-the Matter side while the bridge runs, and `--devices show EP[,EP..]
-STATE_DIR` brings them back; `--devices list STATE_DIR` names the hidden
-ones. Nothing changes in bench.json or the endpoint ledger: a hidden device
+`zigbee-matter --devices hide EPS STATE_DIR` takes bridged devices off
+the Matter side while the bridge runs, and `--devices show EPS STATE_DIR`
+brings them back; `--devices list STATE_DIR` names the hidden ones. EPS
+lists endpoint IDs and inclusive ranges, such as `41,106` or `2-164`. A
+request line longer than 4 KiB is refused whole, never applied in part. Nothing changes in bench.json or the endpoint ledger: a hidden device
 keeps its endpoint ID, serial and name, and the Zigbee side keeps serving it.
 
 Controllers see a hidden device leave, as for a retirement, and see it come
@@ -177,6 +178,10 @@ back as a new arrival under the same endpoint ID. Apple Home deletes an
 accessory that leaves, with its room and scene memberships, and deletes a
 scene or automation that is left with nothing in it: protect those before
 hiding everything they use.
+
+Hiding is node-wide: every controller loses the device, not just one.
+Home Assistant may need its Matter server to re-interview the bridge
+before shown devices reappear; their entity IDs come back unchanged.
 
 The hidden set is kept in `hidden.json` in the state directory and holds
 across restarts. An inventory change applies to the shown devices and leaves

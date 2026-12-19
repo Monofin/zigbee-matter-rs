@@ -28,6 +28,9 @@ const LOG: &str = "log";
 const DEVICES: &str = "devices";
 /// The largest inventory plan the socket takes.
 const MAX_PLAN: u64 = 1 << 20;
+/// The longest request line read, newline included. A line that does not
+/// end within it is refused whole, never acted on in part.
+const MAX_REQUEST: u64 = 4096;
 /// The final line of a successful session starts with this.
 const SUCCESS: &str = "PAIRED ";
 
@@ -94,7 +97,11 @@ pub fn listen(dir: &Path) -> Result<mpsc::Receiver<Request>> {
                 let (read, mut write) = stream.into_split();
                 let mut line = String::new();
                 let mut read = tokio::io::BufReader::new(read);
-                if (&mut read).take(256).read_line(&mut line).await.is_err() {
+                if (&mut read).take(MAX_REQUEST).read_line(&mut line).await.is_err() {
+                    return;
+                }
+                if !line.ends_with('\n') {
+                    let _ = write.write_all(b"FAILED the request line is too long or unfinished\n").await;
                     return;
                 }
                 // Reading the stored digests is file work: off the bridge's thread.
@@ -169,7 +176,7 @@ fn answer_directly(line: &str) -> Option<Vec<String>> {
 }
 
 /// `--matter-stats [--history [HOURS]] STATE_DIR`, `--log SPEC STATE_DIR` and
-/// `--devices list|hide EP[,EP..]|show EP[,EP..] STATE_DIR`:
+/// `--devices list|hide EPS|show EPS STATE_DIR`, EPS such as `41,106` or `2-164`:
 /// ask the running bridge. Returns false for any other arguments.
 pub fn stats_cli(args: &[std::ffi::OsString]) -> Result<bool> {
     let args: Vec<&str> = args.iter().map(|a| a.to_str().unwrap_or("")).collect();
