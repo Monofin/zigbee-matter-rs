@@ -149,7 +149,24 @@ pub(crate) struct Outcome {
     pub ieee: Option<u64>,
 }
 
-type Command = Pin<Box<dyn Future<Output = Outcome>>>;
+/// A state read run in the pipeline: the radio loop takes commands while
+/// the device answers.
+pub(crate) struct ReadOutcome {
+    pub key: crate::refresh::Key,
+    /// A reconciliation after a command, rather than a scheduled refresh.
+    pub reconcile: bool,
+    pub started: Instant,
+    pub ieee: u64,
+    pub result: Result<Vec<Observation>>,
+}
+
+/// What finished in the pipeline.
+pub(crate) enum Finished {
+    Command(Outcome),
+    Read(ReadOutcome),
+}
+
+type Command = Pin<Box<dyn Future<Output = Finished>>>;
 
 type Discovering = (
     oneshot::Receiver<Result<Member>>,
@@ -164,7 +181,9 @@ struct Hub {
     /// Address discoveries on the air, each with the command waiting for it.
     discovering: Vec<Discovering>,
     in_flight: Vec<Command>,
-    done: VecDeque<Outcome>,
+    done: VecDeque<Finished>,
+    /// State reads started and not yet taken back by the radio loop.
+    reads: usize,
     waker: Option<Waker>,
 }
 
@@ -189,8 +208,28 @@ pub(crate) fn configure(limits: Limits) {
 
 /// Start a command. It runs while the radio loop or an inline transaction waits.
 pub(crate) fn start(command: impl Future<Output = Outcome> + 'static) {
-    with(|hub| hub.in_flight.push(Box::pin(command)));
+    with(|hub| hub.in_flight.push(Box::pin(async move { Finished::Command(command.await) })));
     wake();
+}
+
+/// Start a state read. It runs as a command does, so a controller's command
+/// is not held up while the device answers.
+pub(crate) fn start_read(read: impl Future<Output = ReadOutcome> + 'static) {
+    with(|hub| {
+        hub.reads += 1;
+        hub.in_flight.push(Box::pin(async move { Finished::Read(read.await) }));
+    });
+    wake();
+}
+
+/// Whether another state read may start. Reads take at most half the sends
+/// the adapter allows pipelined work, so a command's frame waits behind few.
+pub(crate) fn read_room() -> bool {
+    with(|hub| hub.reads < read_limit(hub.limits))
+}
+
+fn read_limit(limits: Limits) -> usize {
+    (limits.sends / 2).max(1)
 }
 
 fn push(op: Op) {
@@ -276,8 +315,14 @@ pub(crate) async fn ready(scope: Scope) {
 }
 
 /// Take the next finished command.
-pub(crate) fn finished() -> Option<Outcome> {
-    with(|hub| hub.done.pop_front())
+pub(crate) fn finished() -> Option<Finished> {
+    with(|hub| {
+        let f = hub.done.pop_front()?;
+        if matches!(f, Finished::Read(_)) {
+            hub.reads -= 1;
+        }
+        Some(f)
+    })
 }
 
 /// Hand `r` to the command waiting for it. Returns whether one was.
@@ -685,6 +730,58 @@ pub(crate) fn job(routes: &crate::sources::Routes, q: &matter_frontend::Request)
     }
 }
 
+/// A state read the pipeline can run: a lamp's or outlet's own state.
+pub(crate) enum Read {
+    Power { peer: (u64, u8) },
+    Lighting { peer: (u64, u8), emulated: crate::emulation::Parts },
+    Level { peer: (u64, u8), startup: bool },
+    Color { peer: (u64, u8), features: matter_frontend::ColorFeatures },
+}
+
+/// The pipelined form of the read `key`, if it has one. Every other read runs
+/// inline. The arms match [`crate::refresh::read`].
+pub(crate) fn read(routes: &crate::sources::Routes, (ep, function): crate::refresh::Key) -> Option<Read> {
+    use crate::refresh::Function;
+    let emulated = routes.emulated.get(&ep).copied().unwrap_or_default();
+    match function {
+        Function::Power if routes.binary_outputs.contains_key(&ep) => None,
+        Function::Power => routes.power.get(&ep).map(|&peer| Read::Power { peer }),
+        Function::Lighting => routes.lighting.get(&ep).map(|&peer| Read::Lighting { peer, emulated }),
+        Function::Level => routes.power.get(&ep).map(|&peer| Read::Level {
+            peer,
+            startup: routes.lighting.contains_key(&ep) && !emulated.startup_level,
+        }),
+        Function::Color => {
+            let mut features = routes.kinds.get(&ep)?.color()?;
+            // A bridge-owned startup setting is not read from the lamp.
+            if emulated.startup_temperature {
+                features.startup_temperature = false;
+            }
+            Some(Read::Color { peer: *routes.power.get(&ep)?, features })
+        }
+        _ => None,
+    }
+}
+
+impl Read {
+    pub(crate) async fn run(self, until: Instant) -> Result<Vec<Observation>> {
+        match self {
+            Read::Power { peer } => crate::controls::read_via(&mut Pipelined, peer, until)
+                .await
+                .map(|on| vec![Observation::known(6, 0, i32::from(on.value), on.received)]),
+            Read::Lighting { peer, emulated } => {
+                crate::lighting::refresh_via(&mut Pipelined, peer, emulated, until).await
+            }
+            Read::Level { peer, startup } => {
+                crate::dimming::refresh_via(&mut Pipelined, peer, startup, until).await
+            }
+            Read::Color { peer, features } => {
+                crate::color::refresh_via(&mut Pipelined, peer, features, until).await
+            }
+        }
+    }
+}
+
 impl Job {
     pub(crate) async fn run(
         self,
@@ -711,6 +808,20 @@ impl Job {
 mod tests {
     use super::*;
     use ember_coordinator::coordinator::Capacity;
+
+    #[test]
+    fn state_reads_take_at_most_half_the_pipelined_sends() {
+        assert_eq!(read_limit(Limits { sends: 8, discoveries: 3 }), 4);
+        assert_eq!(read_limit(Limits { sends: 1, discoveries: 1 }), 1);
+        with(|hub| hub.limits = Limits { sends: 2, discoveries: 1 });
+        assert!(read_room());
+        start_read(std::future::pending());
+        assert!(!read_room());
+        with(|hub| {
+            hub.in_flight.clear();
+            hub.reads = 0;
+        });
+    }
 
     #[test]
     fn limits_leave_room_for_inline_work() {

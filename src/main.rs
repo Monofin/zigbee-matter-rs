@@ -1022,6 +1022,9 @@ async fn main() -> Result<()> {
             let mut busy = std::collections::BTreeSet::<u64>::new();
             // A request answered when it was queued carries the sender that reports its read-back.
             let mut deferred = std::collections::VecDeque::<(matter_frontend::Request, Option<tokio::sync::oneshot::Sender<u64>>)>::new();
+            // Pipelined state reads due for a busy device: (key, reconciliation). Each
+            // is queued again once its device's work in flight has finished.
+            let mut held_reads = Vec::<(refresh::Key, bool)>::new();
             // One live pairing session at a time, and who asked for it.
             let mut pairing: Option<(interview::live::LivePairing, pairing::Request)> = None;
             let mut pair_asked: Option<pairing::Request> = None;
@@ -1316,6 +1319,7 @@ async fn main() -> Result<()> {
                     &mut transitions,
                     &mut pending_reads,
                     &mut startup,
+                    pipeline::read_room(),
                 );
                 let unblocked = deferred.iter().position(|(q, _)| {
                     endpoint_peers.get(&q.endpoint).is_none_or(|ieee| !busy.contains(ieee))
@@ -2022,16 +2026,56 @@ async fn main() -> Result<()> {
                     device_reports::Activity::Wake(Some(refresh::Work::Pipeline)) => {
                         pipeline::serve(&mut radio, &directory, &mut sequence).await;
                         pipeline::sweep(&radio, &directory);
-                        while let Some(o) = pipeline::finished() {
-                            if let Some(ieee) = o.ieee {
+                        while let Some(finished) = pipeline::finished() {
+                            let freed = match &finished {
+                                pipeline::Finished::Command(o) => o.ieee,
+                                pipeline::Finished::Read(r) => Some(r.ieee),
+                            };
+                            if let Some(ieee) = freed {
                                 busy.remove(&ieee);
+                                // Reads held for this device are due again now.
+                                held_reads.retain(|&(key, reconcile)| {
+                                    if endpoint_peers.get(&key.0) != Some(&ieee) {
+                                        return true;
+                                    }
+                                    if reconcile {
+                                        pending_reads.insert(key);
+                                    } else {
+                                        transitions.insert(key, Instant::now());
+                                    }
+                                    false
+                                });
                             }
-                            let settled = o.settled;
-                            complete!(o.request, o.reply, o.mutation, o.result, o.dequeued);
-                            // The read-back is in the samples: a scene stored once the model
-                            // has projected this revision captures it.
-                            if let Some(settled) = settled {
-                                let _ = settled.send(tx.borrow().revision());
+                            match finished {
+                                pipeline::Finished::Command(o) => {
+                                    let settled = o.settled;
+                                    complete!(o.request, o.reply, o.mutation, o.result, o.dequeued);
+                                    // The read-back is in the samples: a scene stored once the model
+                                    // has projected this revision captures it.
+                                    if let Some(settled) = settled {
+                                        let _ = settled.send(tx.borrow().revision());
+                                    }
+                                }
+                                pipeline::Finished::Read(r) => {
+                                    retire();
+                                    if retired_refresh.borrow().contains(&r.key.0) { continue; }
+                                    let Ok(updates) = r.result else { continue; };
+                                    if retired.borrow().get(&r.ieee).is_some_and(|&at| at >= r.started) {
+                                        continue;
+                                    }
+                                    let received = Instant::now();
+                                    if (r.reconcile || r.key.1 == refresh::Function::Lighting)
+                                        && let Some(delay) = refresh::remaining(r.key.1, &updates)
+                                    {
+                                        transitions.insert(r.key, received + delay);
+                                    }
+                                    tx.send_modify(|state| {
+                                        let mut latest = latest.borrow_mut();
+                                        for observation in updates {
+                                            latest.merge(state, r.key.0, observation);
+                                        }
+                                    });
+                                }
                             }
                         }
                     }
@@ -2136,6 +2180,26 @@ async fn main() -> Result<()> {
                         if retired_refresh.borrow().contains(&key.0) { continue; }
                         let started = Instant::now();
                         let until = started + Duration::from_secs(2);
+                        // A lamp's or outlet's state is read in the pipeline, so a
+                        // controller's command does not wait for the device's answer.
+                        // A device's reads and commands still go one at a time.
+                        if let Some(read) = pipeline::read(&routes, key)
+                            && let Some(&ieee) = endpoint_peers.get(&key.0)
+                        {
+                            let reconcile = matches!(work, refresh::Work::Reconcile(_));
+                            if busy.contains(&ieee) {
+                                if !held_reads.contains(&(key, reconcile)) {
+                                    held_reads.push((key, reconcile));
+                                }
+                            } else {
+                                busy.insert(ieee);
+                                pipeline::start_read(async move {
+                                    let result = read.run(until).await;
+                                    pipeline::ReadOutcome { key, reconcile, started, ieee, result }
+                                });
+                            }
+                            continue;
+                        }
                         // A meter report queues every quantity of its device. Read the
                         // ones already due together so they share transactions.
                         let keys = if matches!(key.1, refresh::Function::Meter(..)) {
