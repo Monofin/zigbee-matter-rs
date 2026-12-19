@@ -173,7 +173,7 @@ pub fn check_served(
     kinds: &std::collections::BTreeMap<u16, Kind>,
     features: &EndpointFeatures,
 ) -> Result<()> {
-    let store = weft_node::runtime::MemoryStore(std::sync::Arc::new(std::sync::Mutex::new(None)));
+    let store = weft_node::runtime::MemoryStore::default();
     let now = std::time::Instant::now();
     let mut node = Node::new(make_factory(settings)?, config("lo"), store, None, now)
         .map_err(|e| anyhow!("Matter node: {e}"))?;
@@ -719,6 +719,8 @@ fn device(ep: u16, kind: Kind, features: &EndpointFeatures) -> Result<(Vec<(u32,
                 Some(&visibility) => d.with_ui_configuration(ui::Config {
                     display_mode: 0,
                     keypad_lockout: 0,
+                    // KeypadLockout is mandatory in the ZCL cluster too.
+                    without_keypad_lockout: false,
                     schedule_visibility: visibility.then_some(0),
                 }),
                 None => d,
@@ -1008,7 +1010,8 @@ pub fn verify_restored_state(root: &Path, kinds: &std::collections::BTreeMap<u16
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e).context("weft/state.tlv"),
     };
-    let store = weft_node::runtime::MemoryStore(std::sync::Arc::new(std::sync::Mutex::new(state)));
+    let store = weft_node::runtime::MemoryStore::default();
+    *store.0.lock().expect("store lock") = state;
     let node = Node::new(
         factory,
         config("lo"),
@@ -1043,7 +1046,7 @@ mod tests {
         };
         let factory = factory(&settings, &dir).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
-        let store = weft_node::runtime::MemoryStore(std::sync::Arc::new(std::sync::Mutex::new(None)));
+        let store = weft_node::runtime::MemoryStore::default();
         let mut node = Node::new(
             factory,
             config("lo"),
