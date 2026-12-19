@@ -64,7 +64,8 @@ pub struct Alive {
     /// A describe was not delivered: ask again after the next frame.
     awaiting_frame: BTreeSet<u64>,
     pinging: BTreeMap<u64, Sent>,
-    down: BTreeSet<u64>,
+    /// Peers that missed a ping, with when that ping was sent.
+    down: BTreeMap<u64, Instant>,
     acknowledged: BTreeSet<u64>,
 }
 
@@ -86,7 +87,7 @@ impl Alive {
         self.unanswered.retain(kept);
         self.awaiting_frame.retain(kept);
         self.pinging.retain(|ieee, _| kept(ieee));
-        self.down.retain(kept);
+        self.down.retain(|ieee, _| kept(ieee));
         self.acknowledged.retain(kept);
         self.endpoints = endpoints;
     }
@@ -104,7 +105,7 @@ impl Alive {
             .and_modify(|old| *old = (*old).max(at))
             .or_insert(at);
         self.awaiting_frame.remove(&ieee);
-        self.down.remove(&ieee)
+        self.down.remove(&ieee).is_some()
     }
     /// What to do for a peer now, and when to look at it again.
     pub fn next(&self, ieee: u64, now: Instant) -> Step {
@@ -123,9 +124,26 @@ impl Alive {
             },
         }
     }
+    /// Lost peers that sent a frame of any kind after the ping they missed:
+    /// a ZDO answer (to a table or descriptor request) proves the peer is
+    /// back as much as a report does, so it need not wait for the next ping.
+    fn heard_again(&mut self, last_frame: impl Fn(u64) -> Option<Instant>) -> Vec<Outcome> {
+        let back: Vec<_> = self
+            .down
+            .iter()
+            .filter_map(|(&ieee, &lost)| last_frame(ieee).filter(|&at| at > lost).map(|at| (ieee, at)))
+            .collect();
+        back.into_iter()
+            .map(|(ieee, at)| {
+                self.heard(ieee, at);
+                eprintln!("Peer {ieee:016x} was heard again; reachable again");
+                Outcome::Alive(ieee, at)
+            })
+            .collect()
+    }
     /// Record outcomes the network has reported since the last call.
     pub fn settle(&mut self, directory: &Directory) -> Vec<Outcome> {
-        let mut outcomes = Vec::new();
+        let mut outcomes = self.heard_again(|ieee| directory.heard(ieee));
         let described: Vec<_> = self.describing.iter().map(|(&i, &s)| (i, s)).collect();
         for (ieee, sent) in described {
             if let Some(body) = directory.zdo_reply(sent.short, NODE_DESC_RSP, sent.tag, sent.at) {
@@ -165,14 +183,14 @@ impl Alive {
             if let Some(delivered) = directory.delivery(sent.short, sent.tag, sent.at) {
                 self.pinging.remove(&ieee);
                 if delivered {
-                    if self.down.remove(&ieee) {
+                    if self.down.remove(&ieee).is_some() {
                         eprintln!("Peer {ieee:016x} acknowledged a ping; reachable again");
                     } else if self.acknowledged.insert(ieee) {
                         eprintln!("Peer {ieee:016x} acknowledged its first ping");
                     }
                     outcomes.push(Outcome::Alive(ieee, sent.at));
                 } else if self.heard.get(&ieee).is_none_or(|&seen| seen <= sent.at) {
-                    self.down.insert(ieee);
+                    self.down.insert(ieee, sent.at);
                     outcomes.push(Outcome::Lost(ieee, sent.at));
                 }
             }
@@ -215,7 +233,7 @@ impl Alive {
     }
     /// The peer did not acknowledge its last ping and has not been heard since.
     pub fn is_down(&self, ieee: u64) -> bool {
-        self.down.contains(&ieee)
+        self.down.contains_key(&ieee)
     }
     pub fn endpoint(&self, ieee: u64) -> Option<u8> {
         self.endpoints.get(&ieee).copied()
@@ -358,9 +376,26 @@ mod tests {
     fn a_lost_peer_comes_back_on_its_next_frame() {
         let now = Instant::now();
         let mut alive = Alive::new([(1, 1)].into());
-        alive.down.insert(1);
+        alive.down.insert(1, now);
         assert!(alive.heard(1, now));
         assert!(!alive.heard(1, now));
         assert!(!alive.heard(9, now), "unknown peers are ignored");
+    }
+
+    #[test]
+    fn any_frame_after_the_missed_ping_brings_a_lost_peer_back() {
+        let before = Instant::now();
+        let lost = before + Duration::from_secs(1);
+        let mut alive = Alive::new([(1, 1), (2, 1), (3, 1)].into());
+        alive.down.insert(1, lost);
+        alive.down.insert(2, lost);
+        let later = lost + Duration::from_secs(5);
+        let frames = [(1, later), (2, before)];
+        let last = |ieee| frames.iter().find(|(i, _)| *i == ieee).map(|&(_, at)| at);
+        let back = alive.heard_again(last);
+        assert!(matches!(back[..], [Outcome::Alive(1, at)] if at == later));
+        assert!(!alive.is_down(1));
+        assert!(alive.is_down(2), "a frame before the missed ping proves nothing");
+        assert!(alive.heard_again(last).is_empty(), "reported once");
     }
 }
