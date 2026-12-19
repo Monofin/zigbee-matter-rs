@@ -17,6 +17,7 @@ use weft_im::engine::model::Endpoint;
 use weft_node::app::switch as sw;
 use weft_node::app::{DeviceCommand, Effect};
 use weft_node::factory::FactoryData;
+use weft_node::lifecycle::{LifecycleEvent, Peer};
 use weft_node::io::{
     LinuxPlatform, bind_matter, bind_mdns, interfaces_changed, recv_matter, send_all, sync_multicast,
     watch_interfaces,
@@ -25,6 +26,34 @@ use weft_node::runtime::{ExposeError, FileStore, MdnsHost, Node, PeerDelivery};
 use weft_tlv::Value;
 
 type N = Node<FileStore>;
+
+/// One log line for a session or subscription starting, moving or ending,
+/// naming the controller as the delivery statistics do (fab N node X).
+fn lifecycle(e: &LifecycleEvent) -> String {
+    let who = |p: &Peer| format!("fab {} node {:x} session {}", p.fabric_index, p.node_id, p.session_id);
+    match e {
+        LifecycleEvent::SessionEstablished { peer, kind } => {
+            format!("Matter session established: {} ({kind:?})", who(peer))
+        }
+        LifecycleEvent::SessionClosed { peer, reason } => {
+            format!("Matter session closed: {} ({reason:?})", who(peer))
+        }
+        LifecycleEvent::SubscriptionCreated { subscription_id, peer, max_interval } => format!(
+            "Matter subscription {subscription_id:#010x} created: {}, max interval {max_interval} s",
+            who(peer)
+        ),
+        LifecycleEvent::SubscriptionMoved { subscription_id, peer, from_session_id } => format!(
+            "Matter subscription {subscription_id:#010x} moved from session {from_session_id}: {}",
+            who(peer)
+        ),
+        LifecycleEvent::SubscriptionEnded { subscription_id, peer, reason, was_active } => format!(
+            "Matter subscription {subscription_id:#010x} ended: {} ({reason:?}{})",
+            who(peer),
+            if *was_active { "" } else { ", before priming" }
+        ),
+        other => format!("Matter lifecycle: {other:?}"),
+    }
+}
 
 fn ex(e: ExposeError) -> anyhow::Error {
     anyhow!("{e:?}")
@@ -674,6 +703,7 @@ pub async fn serve(
         .map_err(|e| anyhow!("Matter node: {e}"))?;
     node.set_platform(Box::new(LinuxPlatform::new(&ifname)), Instant::now())?;
     node.set_wall_clock(Some((std::time::SystemTime::now(), 0)), Instant::now())?;
+    node.set_lifecycle_observer(Some(Box::new(|e| eprintln!("{}", lifecycle(e)))));
 
     let aggregator_endpoint = {
         let e = Endpoint {
@@ -835,6 +865,37 @@ pub async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lifecycle_lines_name_the_controller_and_session() {
+        use weft_node::lifecycle::{SessionCloseReason, SessionKind, SubscriptionEndReason};
+        let peer = Peer { fabric_index: 8, node_id: 0x9, session_id: 22273 };
+        assert_eq!(
+            lifecycle(&LifecycleEvent::SessionEstablished { peer, kind: SessionKind::CaseResumed }),
+            "Matter session established: fab 8 node 9 session 22273 (CaseResumed)"
+        );
+        assert_eq!(
+            lifecycle(&LifecycleEvent::SessionClosed { peer, reason: SessionCloseReason::Evicted }),
+            "Matter session closed: fab 8 node 9 session 22273 (Evicted)"
+        );
+        assert_eq!(
+            lifecycle(&LifecycleEvent::SubscriptionCreated { subscription_id: 0x1234, peer, max_interval: 60 }),
+            "Matter subscription 0x00001234 created: fab 8 node 9 session 22273, max interval 60 s"
+        );
+        assert_eq!(
+            lifecycle(&LifecycleEvent::SubscriptionMoved { subscription_id: 0x1234, peer, from_session_id: 22272 }),
+            "Matter subscription 0x00001234 moved from session 22272: fab 8 node 9 session 22273"
+        );
+        assert_eq!(
+            lifecycle(&LifecycleEvent::SubscriptionEnded {
+                subscription_id: 0x1234,
+                peer,
+                reason: SubscriptionEndReason::Replaced,
+                was_active: false,
+            }),
+            "Matter subscription 0x00001234 ended: fab 8 node 9 session 22273 (Replaced, before priming)"
+        );
+    }
 
     #[test]
     fn values_the_node_takes() {
