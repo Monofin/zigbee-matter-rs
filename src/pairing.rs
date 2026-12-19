@@ -25,6 +25,7 @@ const INVENTORY_APPLY: &str = "inventory-apply";
 const STATS: &str = "stats";
 const HISTORY: &str = "history";
 const LOG: &str = "log";
+const DEVICES: &str = "devices";
 /// The largest inventory plan the socket takes.
 const MAX_PLAN: u64 = 1 << 20;
 /// The final line of a successful session starts with this.
@@ -155,6 +156,10 @@ fn answer_directly(line: &str) -> Option<Vec<String>> {
             Ok(hours) => crate::stats::history(hours).unwrap_or_else(|e| vec![format!("FAILED {e:#}")]),
             Err(_) => vec!["FAILED expected a number of hours".to_owned()],
         },
+        DEVICES => match crate::visibility::Ask::parse(rest).and_then(|ask| crate::visibility::ask(&ask)) {
+            Ok(lines) => lines,
+            Err(e) => vec![format!("FAILED {e:#}")],
+        },
         LOG => match crate::logging::set(rest) {
             Ok(filters) => vec![format!("Logging now: {filters}")],
             Err(e) => vec![format!("FAILED {e:#}")],
@@ -163,7 +168,8 @@ fn answer_directly(line: &str) -> Option<Vec<String>> {
     })
 }
 
-/// `--matter-stats [--history [HOURS]] STATE_DIR` and `--log SPEC STATE_DIR`:
+/// `--matter-stats [--history [HOURS]] STATE_DIR`, `--log SPEC STATE_DIR` and
+/// `--devices list|hide EP[,EP..]|show EP[,EP..] STATE_DIR`:
 /// ask the running bridge. Returns false for any other arguments.
 pub fn stats_cli(args: &[std::ffi::OsString]) -> Result<bool> {
     let args: Vec<&str> = args.iter().map(|a| a.to_str().unwrap_or("")).collect();
@@ -175,6 +181,8 @@ pub fn stats_cli(args: &[std::ffi::OsString]) -> Result<bool> {
             (format!("{HISTORY} {hours}"), dir)
         }
         ["--log", spec, dir] => (format!("{LOG} {spec}"), dir),
+        ["--devices", "list", dir] => (format!("{DEVICES} list"), dir),
+        ["--devices", word, eps, dir] => (format!("{DEVICES} {word} {eps}"), dir),
         _ => return Ok(false),
     };
     let path = Path::new(dir).join(SOCKET);

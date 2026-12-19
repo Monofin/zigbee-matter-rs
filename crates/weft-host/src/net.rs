@@ -514,7 +514,11 @@ impl Bridge {
     }
 
     fn apply(&mut self, node: &mut N, update: &Update) -> Result<Applied> {
-        matter_api::check_endpoints(&update.kinds, &update.features)?;
+        // No endpoints at all hides every device (crate visibility in the
+        // bridge); any other composition is checked as at startup.
+        if !update.kinds.is_empty() {
+            matter_api::check_endpoints(&update.kinds, &update.features)?;
+        }
         let mut applied = Applied::default();
         let current: BTreeSet<u16> = self.served.keys().copied().collect();
         for (&ep, &kind) in &update.kinds {
@@ -842,6 +846,68 @@ mod tests {
         assert!(matches!(v((1, 0x0201, 0x0010), -5), Some(Value::Signed(-5))));
         assert!(v((1, 0x0201, 0x0007), 40).is_none());
         assert!(matches!(v((1, 0x0204, 1), 3), Some(Value::Unsigned(3))));
+    }
+
+    /// A device hidden and shown again, live or across a restart, comes
+    /// back under the endpoint address it had; hiding every device is
+    /// allowed.
+    #[test]
+    fn a_hidden_endpoint_returns_under_its_address() {
+        let dir = std::env::temp_dir().join(format!("weft-host-hide-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = Instance {
+            instance_id: "0123456789abcdef0123456789abcdef",
+            passcode: 20202021,
+            discriminator: 3840,
+            matter_port: 5540,
+            freshness: Duration::from_secs(3600),
+            bridge_name: "Test bridge",
+        };
+        let factory = endpoints::factory(&settings, &dir).unwrap();
+        let full: BTreeMap<u16, Kind> = [(2, Kind::Outlet), (3, Kind::Outlet), (4, Kind::Outlet)].into();
+        let mut features = EndpointFeatures::default();
+        features.lighting.extend([2, 3, 4]);
+        let update = |kinds: &BTreeMap<u16, Kind>| matter_api::Update {
+            kinds: kinds.clone(),
+            features: features.retained(|ep| kinds.contains_key(&ep)),
+            same_id_reshape: false,
+        };
+        let start = |kinds: &BTreeMap<u16, Kind>| {
+            let mut node = Node::new(factory.clone(), endpoints::config("lo"), FileStore::new(dir.join("state.tlv")), None, Instant::now()).unwrap();
+            let aggregator = Endpoint { device_types: vec![AGGREGATOR], full_family: true, ..Default::default() };
+            let aggregator = node.expose(AGGREGATOR_KEY, aggregator, Instant::now()).unwrap();
+            let (requests, _) = mpsc::channel(1);
+            let mut bridge = Bridge {
+                aggregator,
+                served: BTreeMap::new(),
+                given: BTreeMap::new(),
+                refused: BTreeSet::new(),
+                numbers: BTreeMap::new(),
+                commands: Commands::new(requests),
+                jobs: Vec::new(),
+                startup: BTreeSet::new(),
+                instance_id: settings.instance_id.to_string(),
+            };
+            bridge.apply(&mut node, &update(kinds)).unwrap();
+            (node, bridge)
+        };
+        let numbers = |b: &Bridge| b.served.iter().map(|(&ep, s)| (ep, s.number)).collect::<BTreeMap<_, _>>();
+        let (mut node, mut bridge) = start(&full);
+        let before = numbers(&bridge);
+        let partial: BTreeMap<u16, Kind> = full.iter().filter(|(ep, _)| **ep != 3).map(|(&e, &k)| (e, k)).collect();
+        assert_eq!(bridge.apply(&mut node, &update(&partial)).unwrap().retired, vec![3]);
+        assert_eq!(bridge.apply(&mut node, &update(&BTreeMap::new())).unwrap().retired, vec![2, 4]);
+        assert_eq!(bridge.apply(&mut node, &update(&full)).unwrap().added, vec![2, 3, 4]);
+        assert_eq!(numbers(&bridge), before);
+        // Hidden across a restart: the node's store keeps the address.
+        bridge.apply(&mut node, &update(&partial)).unwrap();
+        node.shut_down(Instant::now()).unwrap();
+        drop(node);
+        let (mut node, mut bridge) = start(&partial);
+        bridge.apply(&mut node, &update(&full)).unwrap();
+        assert_eq!(numbers(&bridge), before);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

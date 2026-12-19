@@ -164,6 +164,25 @@ A `rename` replaces a name a controller wrote to the endpoint's NodeLabel. A
 controller that keeps its own name for an accessory, as Apple Home does once
 you rename it there, goes on showing that name.
 
+## Hiding a device without retiring it
+
+`zigbee-matter --devices hide EP[,EP..] STATE_DIR` takes bridged devices off
+the Matter side while the bridge runs, and `--devices show EP[,EP..]
+STATE_DIR` brings them back; `--devices list STATE_DIR` names the hidden
+ones. Nothing changes in bench.json or the endpoint ledger: a hidden device
+keeps its endpoint ID, serial and name, and the Zigbee side keeps serving it.
+
+Controllers see a hidden device leave, as for a retirement, and see it come
+back as a new arrival under the same endpoint ID. Apple Home deletes an
+accessory that leaves, with its room and scene memberships, and deletes a
+scene or automation that is left with nothing in it: protect those before
+hiding everything they use.
+
+The hidden set is kept in `hidden.json` in the state directory and holds
+across restarts. An inventory change applies to the shown devices and leaves
+hidden ones hidden; retiring a hidden device drops it from the set. Hiding
+every device is allowed.
+
 ## What needs a restart
 
 Only `sources` and `endpoint_labels` change live. Everything else in

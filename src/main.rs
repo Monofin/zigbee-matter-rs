@@ -41,6 +41,7 @@ mod tuya_cover;
 mod tuya_radar;
 mod tuya_sensors;
 mod tuya_startup;
+mod visibility;
 use anyhow::{Result, ensure};
 use ember_coordinator::interview;
 use ember_coordinator::mesh;
@@ -313,6 +314,9 @@ async fn apply_live(
         // A new device type gets a new endpoint ID: see docs/INVENTORY.md.
         same_id_reshape: false,
     };
+    // Hidden endpoints stay hidden (see visibility.rs).
+    let full = update.clone();
+    let update = visibility::for_inventory(&full);
     updates
         .send((update, reply))
         .await
@@ -323,6 +327,9 @@ async fn apply_live(
         .map_err(|_| anyhow::anyhow!("the Matter server has stopped"))
         .and_then(|result| result)
         .map_err(refused)?;
+    if let Err(e) = visibility::inventory_applied(full) {
+        asker.say(format!("hidden.json could not be updated: {e:#}"));
+    }
     for line in serde_json::to_string_pretty(&summary)?.lines() {
         asker.say(line);
     }
@@ -359,6 +366,7 @@ Usage: zigbee-matter STATE_DIR
        zigbee-matter --mesh [--crawl] STATE_DIR
        zigbee-matter --matter-stats [--history [HOURS]] STATE_DIR
        zigbee-matter --log MODULE=LEVEL|MODULE=default STATE_DIR
+       zigbee-matter --devices list|hide EP[,EP..]|show EP[,EP..] STATE_DIR
        zigbee-matter --adopt CANDIDATES STATE_DIR
        zigbee-matter --check-config STATE_DIR
        zigbee-matter --check-restore BACKUP_DIR
@@ -644,7 +652,20 @@ async fn main() -> Result<()> {
         let reacquire = std::cell::RefCell::new(std::collections::BTreeSet::<u64>::new());
         let reacquired = std::cell::RefCell::new(std::collections::BTreeSet::<u64>::new());
         let fabric_dir = dir.join("fabrics");
-        let initial = (routes.kinds.clone(), routes.features.clone());
+        // Hidden endpoints stay out of the node until shown (see visibility.rs).
+        let hidden = visibility::load(&dir)?;
+        if !hidden.is_empty() {
+            eprintln!("Matter: hidden from controllers: {hidden:?}");
+        }
+        let full = matter_frontend::Update { kinds: routes.kinds.clone(), features: routes.features.clone(), same_id_reshape: false };
+        let first = visibility::shown(&full, &hidden);
+        let initial = (first.kinds, first.features);
+        visibility::serve(
+            &dir,
+            update_tx.clone(),
+            full,
+            hidden,
+        );
         let server = matter_frontend::serve_with_updates(
             Instance {
                 instance_id: &config.instance_id,

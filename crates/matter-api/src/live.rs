@@ -102,6 +102,14 @@ macro_rules! composition {
                 })*
                 only
             }
+            /// What these features say about the endpoints `keep` accepts,
+            /// and nothing else.
+            pub fn retained(&self, keep: impl Fn(u16) -> bool) -> EndpointFeatures {
+                let mut out = EndpointFeatures::default();
+                $(out.$table = self.$table.iter().filter(|(ep, _)| keep(**ep)).map(|(&ep, v)| (ep, v.clone())).collect();)*
+                $(out.$set = self.$set.iter().copied().filter(|ep| keep(*ep)).collect();)*
+                out
+            }
         }
     };
 }
