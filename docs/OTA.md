@@ -56,6 +56,29 @@ valid. A successful download does not establish that the device installed the
 image. Verify the new running version after it restarts. A client abort or
 invalid-image report during the transfer cancels the approval.
 
+### After the device restarts
+
+Matter controllers see a bridged device's versions in its Bridged Device Basic
+Information (SoftwareVersion, SoftwareVersionString, HardwareVersion). These
+come from the device's interview record. A record is never edited once it is
+finished, so a new firmware shows only after a new interview:
+
+1. Stop the instance. Write the device to a candidates file such as
+   `[{"ieee":"14b457fffef69b75","short":62375,"awake":true}]`. Leave out
+   `"awake"` for a battery device; it is interviewed the next time it wakes.
+2. Run `zigbee-matter --adopt candidates.json /state`. Joining stays closed. The
+   device is identified again on the existing network and gets a new
+   `interview-v1-*.jsonl` record, which includes the Basic cluster's new
+   ApplicationVersion and SWBuildID.
+3. Point the device's `interview` fields in the manifest at the new record,
+   check it with `--check-config` and start the instance.
+
+The endpoints keep their IDs. The bridge publishes the new versions, and
+controllers read them when the bridge's configuration version changes. A
+running bridge given the new record through an inventory `change` entry also
+re-exposes the endpoint when only its versions differ. If the new firmware
+changes what the device offers, review the new record as you would at pairing.
+
 The optional page-request service returns Unsupported Cluster Command so the
 client can fall back to individual blocks. The catalogue accepts manufacturer
 firmware images. It does not offer other file classes or broadcast firmware.

@@ -782,6 +782,10 @@ impl Target<'_> {
                 link.query_tuya_version(ep).await?;
             }
         }
+        // ApplicationVersion, HWVersion and DateCode, for the bridged
+        // device's Basic Information; after any Tuya setup, which keeps its
+        // own order.
+        self.read(link, d.profile, ep, 0, &[1, 3, 6]).await?;
         Ok(())
     }
 
@@ -964,6 +968,12 @@ pub(crate) async fn interview(
         {
             use zigbee_devices::basic_io::{PRESENT, probe};
             t.read(link, d.profile, ep, cluster, probe(cluster)).await?;
+            // Every Basic I/O cluster's ApplicationType (ZCL 3.14.11.19)
+            // says what it is for; the shared probe reads it for analog
+            // clusters only.
+            if !probe(cluster).contains(&0x0100) {
+                t.read(link, d.profile, ep, cluster, &[0x0100]).await?;
+            }
             let query = zigbee_zcl::discovery::Discover {
                 start: PRESENT,
                 maximum: 1,
@@ -1110,12 +1120,21 @@ pub(crate) async fn interview(
                 .collect();
             match cluster {
                 0x0301 => optional.extend([0, 1]),
-                0x0200 => optional.extend([3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0x12]),
-                0x0103 => optional.push(3),
+                // Every attribute a Matter pump serves.
+                0x0200 => optional.extend([
+                    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15,
+                    0x16, 0x17, 0x20, 0x21,
+                ]),
+                // MovingState, Capabilities and BarrierPosition.
+                0x0103 => optional.extend([1, 3, 0x0A]),
                 0x0502 => optional.push(0),
                 0x0201 => optional.extend([0x21, 0x22]),
+                // LockType and ActuatorEnabled, which a Matter Door Lock serves.
+                0x0101 => optional.extend([1, 2]),
                 _ => {}
             }
+            optional.sort_unstable();
+            optional.dedup();
             for page in optional.chunks(6) {
                 t.read(link, d.profile, ep, cluster, page).await?;
             }

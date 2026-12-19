@@ -1,6 +1,6 @@
 # Bridge-emulated Lighting services
 
-Matter requires every dimmable light to have the OnOff Lighting feature
+Matter requires every light and every plug-in unit to have the OnOff Lighting feature
 (GlobalSceneControl, OnTime, OffWaitTime, StartUpOnOff, OffWithEffect,
 OnWithRecallGlobalScene, OnWithTimedOff), the Level Control StartUpCurrentLevel
 attribute and the Identify TriggerEffect command. Many Zigbee lamps lack some or
@@ -8,14 +8,11 @@ all of these. Tuya lamps (TS0501B, TS0504B, TS0505B) answer none of the Lighting
 attributes. IKEA TRÅDFRI white lamps have the attributes but do not list the
 Lighting commands. Some GLEDOPTO lamps list no commands at all.
 
-Without evidence for these services, `--check-config` and startup refuse the
-light. A source with `"emulate_lighting": true` lets the bridge provide only the
-services the interview did not establish:
-
-```json
-{"ieee":"a4c138dd5eb3ce21","endpoint":1,"matter_endpoint":109,"kind":"dimmable_light",
- "interview":"interview-v1-gH17f8.jsonl","identify":"light_output","emulate_lighting":true}
-```
+The bridge provides the services the interview did not establish, on every
+light and outlet, so each one meets its Matter device type. Nothing needs to be
+configured; the `"emulate_lighting"` setting older configurations carry is
+accepted and has no effect. Only a device with no typed OnOff value at all is
+refused, because the bridge could not follow its state.
 
 The services are judged in three groups, so the lamp keeps any group it has:
 
@@ -26,8 +23,8 @@ The services are judged in three groups, so the lamp keeps any group it has:
 | Power-on level (dimmable only) | typed StartUpCurrentLevel with write access and Level commands 0–7 |
 | Power-on colour temperature (colour temperature lights) | a StartUpColorTemperatureMireds value within the lamp's range (null or in range) |
 
-Identify TriggerEffect is emulated when the lamp does not list command 0x40 and
-its presentation is `light_output`. The bridge logs the emulated groups for each
+Identify TriggerEffect is emulated, on any endpoint with an Identify server
+that does not list command 0x40, by identifying for the effect's length. The bridge logs the emulated groups for each
 endpoint at startup.
 
 ## What the bridge does, and what it never claims

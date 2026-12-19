@@ -14,11 +14,17 @@ mod emulation;
 mod fan;
 mod identification;
 mod identity;
+mod inputs;
 mod inventory;
 mod lighting;
 mod logging;
 mod meter;
 mod motion;
+mod multistate;
+mod door_lock;
+mod binary_output;
+mod pump;
+mod barrier;
 mod observed;
 mod operator;
 mod ota_admin;
@@ -29,6 +35,7 @@ mod sources;
 mod stats;
 mod supersede;
 mod thermostat;
+mod thermostat_ui;
 mod tuya;
 mod tuya_cover;
 mod tuya_radar;
@@ -469,6 +476,19 @@ async fn main() -> Result<()> {
     )?;
     if check_only {
         identity::reconcile(&dir, &config.instance_id, &sources, false, false)?;
+        // Every endpoint must also be one the Matter node takes.
+        matter_frontend::check_served(
+            &Instance {
+                instance_id: &config.instance_id,
+                passcode: config.passcode,
+                discriminator: config.discriminator,
+                matter_port: config.matter_port,
+                freshness: Duration::from_secs(config.freshness_seconds.into()),
+                bridge_name: config.bridge_name.as_deref().unwrap_or("Zigbee Matter Bridge"),
+            },
+            &routes.kinds,
+            &routes.features,
+        )?;
         println!("Instance configuration valid");
         return Ok(());
     }
@@ -1574,6 +1594,11 @@ async fn main() -> Result<()> {
                             continue;
                         }
                         let result = match q.operation {
+                            Operation::SelectMode(value) if routes.multistate.contains_key(&q.endpoint) => {
+                                let (peer, m) = &routes.multistate[&q.endpoint];
+                                multistate::execute(&mut radio, &mut directory, *peer, m, value,
+                                    &mut sequence, q.deadline, &mut handle, &mut mutation).await
+                            }
                             Operation::SelectMode(value) => {
                                 match routes.tuya.setting(q.endpoint).filter(|p| p.kind == Kind::ModeSelect) {
                                     Some(p) => p.configure(&mut radio, &mut directory,
@@ -1751,6 +1776,74 @@ async fn main() -> Result<()> {
                                 }
                                 None => Err(anyhow::anyhow!("unbound thermostat")),
                             },
+                            Operation::Barrier(percent) => match routes.barriers.get(&q.endpoint) {
+                                Some(&peer) => {
+                                    barrier::execute(
+                                        &mut radio,
+                                        &mut directory,
+                                        peer,
+                                        percent,
+                                        &mut sequence,
+                                        q.deadline,
+                                        &mut handle,
+                                        &mut mutation,
+                                    )
+                                    .await
+                                }
+                                None => Err(anyhow::anyhow!("unbound barrier")),
+                            },
+                            Operation::PumpMode { attribute, value } => match routes.pumps.get(&q.endpoint) {
+                                Some(&(peer, p)) => {
+                                    pump::execute(
+                                        &mut radio,
+                                        &mut directory,
+                                        peer,
+                                        p,
+                                        (attribute, value),
+                                        &mut sequence,
+                                        q.deadline,
+                                        &mut handle,
+                                        &mut mutation,
+                                    )
+                                    .await
+                                }
+                                None => Err(anyhow::anyhow!("unbound pump")),
+                            },
+                            Operation::Lock(lock) => match routes.door_locks.get(&q.endpoint) {
+                                Some(&(peer, _)) => {
+                                    door_lock::execute(
+                                        &mut radio,
+                                        &mut directory,
+                                        peer,
+                                        lock,
+                                        &mut sequence,
+                                        q.deadline,
+                                        &mut handle,
+                                        &mut mutation,
+                                    )
+                                    .await
+                                }
+                                None => Err(anyhow::anyhow!("unbound door lock")),
+                            },
+                            Operation::ThermostatUi { attribute, value } => {
+                                match routes.thermostat_ui.get(&q.endpoint) {
+                                    Some(&(peer, visibility)) => {
+                                        thermostat_ui::execute(
+                                            &mut radio,
+                                            &mut directory,
+                                            peer,
+                                            visibility,
+                                            (attribute, value),
+                                            &mut sequence,
+                                            q.deadline,
+                                            &mut handle,
+                                            &mut mutation,
+                                        )
+                                        .await
+                                    }
+                                    None => Err(anyhow::anyhow!("unbound thermostat display")),
+                                }
+                            }
                             Operation::Fan(mode) => match routes.fans.get(&q.endpoint) {
                                 Some(&(peer, fan_sequence)) => {
                                     fan::execute(
@@ -1783,6 +1876,19 @@ async fn main() -> Result<()> {
                                         &mut mutation,
                                     )
                                     .await
+                            }
+                            Operation::Power(op) if routes.binary_outputs.contains_key(&q.endpoint) => {
+                                binary_output::execute(
+                                    &mut radio,
+                                    &mut directory,
+                                    routes.binary_outputs[&q.endpoint],
+                                    op,
+                                    &mut sequence,
+                                    q.deadline,
+                                    &mut handle,
+                                    &mut mutation,
+                                )
+                                .await
                             }
                             Operation::Power(op) => match routes.power.get(&q.endpoint) {
                                 Some(&peer) => controls::execute(

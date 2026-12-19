@@ -11,6 +11,11 @@ pub enum Function {
     Lighting,
     Heat,
     Fan,
+    ThermostatUi,
+    Multistate,
+    DoorLock,
+    Pump,
+    Barrier,
     Power,
     Level,
     Cover,
@@ -28,6 +33,12 @@ pub fn startup(routes: &Routes) -> Vec<(u16, Function)> {
     let mut work = Vec::new();
     work.extend(routes.thermostats.keys().map(|ep| (*ep, Function::Heat)));
     work.extend(routes.fans.keys().map(|ep| (*ep, Function::Fan)));
+    work.extend(routes.thermostat_ui.keys().map(|ep| (*ep, Function::ThermostatUi)));
+    work.extend(routes.multistate.keys().map(|ep| (*ep, Function::Multistate)));
+    work.extend(routes.door_locks.keys().map(|ep| (*ep, Function::DoorLock)));
+    work.extend(routes.pumps.keys().map(|ep| (*ep, Function::Pump)));
+    work.extend(routes.barriers.keys().map(|ep| (*ep, Function::Barrier)));
+    work.extend(routes.binary_outputs.keys().map(|ep| (*ep, Function::Power)));
     for &ep in routes.power.keys() {
         work.push((
             ep,
@@ -92,9 +103,32 @@ pub async fn read(
             let (peer, limits) = routes.thermostats[&ep];
             crate::thermostat::read(radio, directory, peer, limits, seq, until, other).await
         }
+        Function::Multistate => {
+            let (peer, m) = &routes.multistate[&ep];
+            crate::multistate::read(radio, directory, *peer, m, seq, until, other).await
+        }
+        Function::Barrier => {
+            crate::barrier::read(radio, directory, routes.barriers[&ep], seq, until, other).await
+        }
+        Function::Pump => {
+            let (peer, p) = routes.pumps[&ep];
+            crate::pump::read(radio, directory, peer, p, seq, until, other).await
+        }
+        Function::DoorLock => {
+            let (peer, lock) = routes.door_locks[&ep];
+            crate::door_lock::read(radio, directory, peer, lock, seq, until, other).await
+        }
+        Function::ThermostatUi => {
+            let (peer, visibility) = routes.thermostat_ui[&ep];
+            crate::thermostat_ui::read(radio, directory, peer, visibility, seq, until, other).await
+        }
         Function::Fan => {
             let (peer, sequence) = routes.fans[&ep];
             crate::fan::read(radio, directory, peer, sequence, seq, until, other).await
+        }
+        Function::Power if routes.binary_outputs.contains_key(&ep) => {
+            crate::binary_output::read(radio, directory, routes.binary_outputs[&ep], seq, until, other)
+                .await
         }
         Function::Power => {
             let on = controls::read(radio, directory, routes.power[&ep], seq, until, other).await?;
@@ -301,6 +335,10 @@ pub fn reconcile(
                 Operation::Lighting(_) => Function::Lighting,
                 Operation::Heat(_) => Function::Heat,
                 Operation::Fan(_) => Function::Fan,
+                Operation::ThermostatUi { .. } => Function::ThermostatUi,
+                Operation::Lock(_) => Function::DoorLock,
+                Operation::PumpMode { .. } => Function::Pump,
+                Operation::Barrier(_) => Function::Barrier,
                 Operation::Power(_) => Function::Power,
                 Operation::Level(_) => Function::Level,
                 Operation::Color(_) => Function::Color,
@@ -531,7 +569,14 @@ pub fn affected(
             }
         }
         Operation::Fan(_) => add(0x202, &[0]),
+        Operation::SelectMode(_) if routes.multistate.contains_key(&endpoint) => add(0x50, &[3]),
+        Operation::ThermostatUi { attribute, .. } => {
+            add(u32::from(crate::thermostat_ui::CLUSTER), &[u32::from(attribute)])
+        }
         Operation::Power(_) => add(6, &[0]),
+        Operation::Lock(_) => add(0x0101, &[0]),
+        Operation::PumpMode { attribute, .. } => add(0x0200, &[u32::from(attribute)]),
+        Operation::Barrier(_) => add(0x0104, &[1, 3, 4]),
         Operation::Level(LevelCommand::Action { with_on_off, .. }) => {
             add(8, &[0, 1]);
             if with_on_off {

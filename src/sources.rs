@@ -29,9 +29,10 @@ pub struct Source {
     /// The physical key of a reviewed multi-key remote, such as "on" or "left".
     #[serde(default)]
     pub button: Option<String>,
-    /// Let the bridge own the Matter Lighting services (timers, global scene,
-    /// power-on settings, Identify effects) that this lamp's interview did not
-    /// establish. See CONFIGURATION.md.
+    /// Kept so existing configurations still load. The bridge now always owns
+    /// the Matter Lighting services (timers, global scene, power-on settings,
+    /// Identify effects) a light's or outlet's interview did not establish,
+    /// because Matter requires them on both.
     #[serde(default)]
     pub emulate_lighting: bool,
 }
@@ -45,6 +46,20 @@ pub struct Routes {
     pub emulated_effects: BTreeSet<u16>,
     pub thermostats: BTreeMap<u16, ((u64, u8), matter_frontend::ThermostatCapabilities)>,
     pub fans: BTreeMap<u16, ((u64, u8), matter_frontend::FanSequence)>,
+    /// Thermostats' display settings, and whether ScheduleProgrammingVisibility is there.
+    pub thermostat_ui: BTreeMap<u16, ((u64, u8), bool)>,
+    /// Measurements an Analog Input gives, by Matter endpoint.
+    inputs: BTreeMap<u16, Kind>,
+    /// Settable multistate servers, as Mode Select.
+    pub multistate: BTreeMap<u16, ((u64, u8), crate::multistate::Multistate)>,
+    /// Door locks.
+    pub door_locks: BTreeMap<u16, ((u64, u8), matter_frontend::DoorLock)>,
+    /// Barriers.
+    pub barriers: BTreeMap<u16, (u64, u8)>,
+    /// Outlets that are a settable Binary Output or Value, and its cluster.
+    pub binary_outputs: BTreeMap<u16, ((u64, u8), u16)>,
+    /// Pumps' Pump Configuration and Control.
+    pub pumps: BTreeMap<u16, ((u64, u8), matter_frontend::Pump)>,
     pub meters: BTreeMap<(u16, u32, u32), crate::meter::Probe>,
     pub features: matter_frontend::EndpointFeatures,
     pub identify_peers: BTreeMap<u16, (u64, u8)>,
@@ -66,6 +81,13 @@ impl Routes {
         let mut emulated_effects = BTreeSet::new();
         let mut thermostats = BTreeMap::new();
         let mut fans = BTreeMap::new();
+        let mut thermostat_ui = BTreeMap::new();
+        let mut inputs = BTreeMap::new();
+        let mut multistate = BTreeMap::new();
+        let mut door_locks = BTreeMap::new();
+        let mut pumps = BTreeMap::new();
+        let mut barriers = BTreeMap::new();
+        let mut binary_outputs = BTreeMap::new();
         let mut features = matter_frontend::EndpointFeatures::default();
         let mut measurement_peers = BTreeMap::new();
         let mut electrical_peers = BTreeMap::new();
@@ -98,10 +120,7 @@ impl Routes {
             ensure!(
                 !matches!(
                     s.kind,
-                    Kind::SoilMoisture(_)
-                        | Kind::DeviceConfiguration(_)
-                        | Kind::ModeSelect
-                        | Kind::AcVoltage(_)
+                    Kind::SoilMoisture(_) | Kind::DeviceConfiguration(_) | Kind::AcVoltage(_)
                 ) || s.tuya.is_some(),
                 "function requires reviewed Tuya evidence"
             );
@@ -115,7 +134,9 @@ impl Routes {
             );
             let mut motion_cluster = None;
             let mut lux_cluster = None;
+            let mut input_cluster = None;
             let mut button_cluster = None;
+            let mut binary_cluster = None;
             let mut profile = 0x0104;
             let cluster = if s.tuya.is_some()
                 || s.battery.is_some()
@@ -138,11 +159,20 @@ impl Routes {
                         | Kind::DimmableLight
                         | Kind::OnOffLight
                         | Kind::Outlet
+                        | Kind::WaterValve
                         | Kind::Contact
                         | Kind::WaterLeak
+                        | Kind::SmokeAlarm
+                        | Kind::CoAlarm
                         | Kind::Occupancy(_)
+                        | Kind::ModeSelect
+                        | Kind::DoorLock
+                        | Kind::Pump
+                        | Kind::Barrier
                 )
-                || (s.kind == Kind::Illuminance && s.interview.is_some())
+                // A measurement with its interview: a standard server, or
+                // an Analog Input naming the quantity.
+                || (Kind::measurement(s.kind.cluster()) == Some(s.kind) && s.interview.is_some())
             {
                 let name = s
                     .interview
@@ -217,9 +247,10 @@ impl Routes {
                     }) || crate::lighting::silent_discovery(&report, s.endpoint)
                     {
                         features.identification_effects.insert(s.matter_endpoint);
-                    } else if s.emulate_lighting
-                        && method == matter_frontend::Presentation::LightOutput
-                    {
+                    } else {
+                        // TriggerEffect is mandatory on lights and plug-in
+                        // units: a device without effects identifies for
+                        // the effect's length instead.
                         features.identification_effects.insert(s.matter_endpoint);
                         emulated_effects.insert(s.matter_endpoint);
                     }
@@ -231,6 +262,13 @@ impl Routes {
                     .names
                     .entry(s.matter_endpoint)
                     .or_insert_with(|| (bounded_name(vendor_display(maker)), bounded_name(model)));
+                features
+                    .versions
+                    .entry(s.matter_endpoint)
+                    .or_insert_with(|| versions(&report, s.endpoint, maker, descriptor.manufacturer_id));
+                if let Some(ac) = wired(&report, s.endpoint) {
+                    features.wired.insert(s.matter_endpoint, ac);
+                }
                 let device_type = observed
                     .device
                     .ok_or_else(|| anyhow::anyhow!("missing endpoint device type"))?;
@@ -292,8 +330,28 @@ impl Routes {
                                 crate::thermostat::classify_extended(&report, &ep) == Some(cap),
                                 "missing thermostat capability evidence"
                             );
+                            if let Some(band) = crate::thermostat::deadband(&report, &ep) {
+                                features.deadbands.insert(s.matter_endpoint, band);
+                            }
                             thermostats.insert(s.matter_endpoint, ((ieee, s.endpoint), cap));
                         }
+                        _ => (),
+                    }
+                    // Either thermostat kind may have its display settings.
+                    if matches!(s.kind, Kind::HeatThermostat(_) | Kind::Thermostat(_))
+                        && let Some(visibility) = crate::thermostat_ui::classify(&report, &ep)
+                    {
+                        features.thermostat_ui.insert(s.matter_endpoint, visibility);
+                        thermostat_ui.insert(s.matter_endpoint, ((ieee, s.endpoint), visibility));
+                        ensure!(
+                            routes
+                                .insert((ieee, s.endpoint, crate::thermostat_ui::CLUSTER), s.matter_endpoint)
+                                .is_none(),
+                            "duplicate thermostat display function"
+                        );
+                        wanted.insert((s.endpoint, crate::thermostat_ui::CLUSTER));
+                    }
+                    match s.kind {
                         Kind::Fan(sequence) => {
                             ensure!(
                                 s.identify.is_some(),
@@ -343,11 +401,24 @@ impl Routes {
                                 );
                             }
                         }
-                        Kind::Air(substance) => ensure!(
-                            crate::air::supported(substance, &ep, maker, model),
-                            "interview did not establish the air measurement or its wire unit"
-                        ),
-                        Kind::Contact | Kind::WaterLeak | Kind::Occupancy(_) => {
+                        Kind::Air(substance) => {
+                            if let Some(cluster) = crate::inputs::source(&report, &ep, s.kind)
+                                .filter(|_| !crate::air::supported(substance, &ep, maker, model))
+                            {
+                                input_cluster = Some(cluster);
+                                inputs.insert(s.matter_endpoint, s.kind);
+                            } else {
+                                ensure!(
+                                    crate::air::supported(substance, &ep, maker, model),
+                                    "interview did not establish the air measurement or its wire unit"
+                                );
+                            }
+                        }
+                        Kind::Contact
+                        | Kind::WaterLeak
+                        | Kind::SmokeAlarm
+                        | Kind::CoAlarm
+                        | Kind::Occupancy(_) => {
                             ensure!(
                                 s.phase == crate::meter::Phase::A
                                     || s.kind.meter().is_some() && s.tuya.is_none(),
@@ -375,6 +446,11 @@ impl Routes {
                                         s.motion_hold_seconds,
                                     )?,
                                 )?;
+                            } else if let Some(cluster) = crate::inputs::source(&report, &ep, s.kind)
+                                .filter(|_| !servers.contains(&zigbee_devices::ias::CLUSTER))
+                            {
+                                input_cluster = Some(cluster);
+                                inputs.insert(s.matter_endpoint, s.kind);
                             } else {
                                 let cluster = if matches!(s.kind, Kind::Occupancy(_)) {
                                     0x0406
@@ -387,6 +463,45 @@ impl Routes {
                                     "interview did not establish the selected detector type"
                                 );
                             }
+                        }
+                        // On/Off and its Pump Configuration and Control.
+                        Kind::Pump => {
+                            let p = crate::pump::classify(&report, &ep).ok_or_else(|| {
+                                anyhow::anyhow!("missing pump evidence")
+                            })?;
+                            features.pumps.insert(s.matter_endpoint, p);
+                            pumps.insert(s.matter_endpoint, ((ieee, s.endpoint), p));
+                            ensure!(
+                                routes
+                                    .insert((ieee, s.endpoint, crate::pump::CLUSTER), s.matter_endpoint)
+                                    .is_none(),
+                                "duplicate pump function"
+                            );
+                            wanted.insert((s.endpoint, crate::pump::CLUSTER));
+                            power.insert(s.matter_endpoint, (ieee, s.endpoint));
+                        }
+                        Kind::Barrier => {
+                            ensure!(
+                                crate::barrier::classify(&report, &ep),
+                                "missing barrier evidence"
+                            );
+                            barriers.insert(s.matter_endpoint, (ieee, s.endpoint));
+                        }
+                        Kind::DoorLock => {
+                            let lock = crate::door_lock::classify(&report, &ep).ok_or_else(|| {
+                                anyhow::anyhow!("missing door lock evidence at network security")
+                            })?;
+                            features.door_locks.insert(s.matter_endpoint, lock);
+                            door_locks.insert(s.matter_endpoint, ((ieee, s.endpoint), lock));
+                        }
+                        // A settable Multistate Output or Value.
+                        Kind::ModeSelect => {
+                            let m = crate::multistate::classify(&report, &ep).ok_or_else(|| {
+                                anyhow::anyhow!("missing settable multistate evidence")
+                            })?;
+                            input_cluster = Some(m.cluster);
+                            features.modes.insert(s.matter_endpoint, m.definition.clone());
+                            multistate.insert(s.matter_endpoint, ((ieee, s.endpoint), m));
                         }
                         Kind::PositionAwareCover(kind) => {
                             ensure!(
@@ -453,7 +568,6 @@ impl Routes {
                                 // the bridge's when the source asks for it.
                                 let own = physical.is_some_and(|p| colour_subset(limits, p));
                                 let emulated_startup = !own
-                                    && s.emulate_lighting
                                     && physical.is_some_and(|p| {
                                         colour_subset(
                                             limits,
@@ -508,7 +622,10 @@ impl Routes {
                             if physical.all() {
                                 lighting.insert(s.matter_endpoint, (ieee, s.endpoint));
                                 features.lighting.insert(s.matter_endpoint);
-                            } else if s.emulate_lighting {
+                            } else {
+                                // Matter requires the Lighting feature on every
+                                // light (DEV 4.1-4.4): the bridge owns what the
+                                // lamp lacks.
                                 ensure!(
                                     physical.base,
                                     "emulated Lighting needs an interviewed typed OnOff value"
@@ -524,6 +641,26 @@ impl Routes {
                                 };
                             }
                             power.insert(s.matter_endpoint, (ieee, s.endpoint));
+                        }
+                        // A reviewed valve, opened and closed with On/Off.
+                        Kind::WaterValve => {
+                            ensure!(
+                                zigbee_devices::outlet::Outlets::builtin()?
+                                    .resolve(maker, model, &ep, device_type)
+                                    .is_some_and(|o| o.kind() == zigbee_devices::outlet::Kind::Valve),
+                                "not an interviewed valve"
+                            );
+                            power.insert(s.matter_endpoint, (ieee, s.endpoint));
+                        }
+                        // An outlet without On/Off: a settable Binary Output
+                        // or Value is its OnOff, without Lighting.
+                        Kind::Outlet
+                            if !servers.contains(&6)
+                                && let Some(cluster) =
+                                    crate::binary_output::classify(&report, &ep) =>
+                        {
+                            binary_cluster = Some(cluster);
+                            binary_outputs.insert(s.matter_endpoint, ((ieee, s.endpoint), cluster));
                         }
                         Kind::Outlet | Kind::DimmableOutlet => {
                             ensure!(
@@ -557,12 +694,20 @@ impl Routes {
                                 );
                                 wanted.insert((s.endpoint, 8));
                             }
-                            // Matter plug-in units use the same Lighting feature
-                            // as lights. The physical endpoint owns the timers,
-                            // global scene and power-on settings in either case.
-                            if crate::lighting::classify(&report, &ep) {
+                            // Matter plug-in units require the same Lighting
+                            // feature as lights (DEV 5.1, 5.2). The outlet owns
+                            // the parts it has; the bridge emulates the rest.
+                            let physical = crate::lighting::physical(&report, &ep);
+                            if physical.all() {
                                 lighting.insert(s.matter_endpoint, (ieee, s.endpoint));
                                 features.lighting.insert(s.matter_endpoint);
+                            } else if physical.base {
+                                lighting.insert(s.matter_endpoint, (ieee, s.endpoint));
+                                features.lighting.insert(s.matter_endpoint);
+                                emulated.insert(
+                                    s.matter_endpoint,
+                                    physical.missing(s.kind.dimmable()),
+                                );
                             }
                             power.insert(s.matter_endpoint, (ieee, s.endpoint));
                         }
@@ -589,6 +734,14 @@ impl Routes {
                                 crate::motion::Lux::new(s.matter_endpoint, input, cluster),
                             )?;
                         }
+                        // Without the standard server, an Analog Input whose
+                        // ApplicationType names this quantity.
+                        kind if !servers.contains(&u16::try_from(kind.cluster())?)
+                            && crate::inputs::measurement(&report, &ep) == Some(kind) =>
+                        {
+                            input_cluster = Some(crate::inputs::ANALOG);
+                            inputs.insert(s.matter_endpoint, kind);
+                        }
                         _ => ensure!(
                             servers.contains(&u16::try_from(s.kind.cluster())?),
                             "missing interviewed measurement server"
@@ -605,19 +758,27 @@ impl Routes {
                         Kind::CumulativeImportedEnergy(_) | Kind::CumulativeExportedEnergy(_) => {
                             zigbee_devices::metering::METERING
                         }
-                        Kind::Air(substance) => substance.cluster() as u16,
-                        Kind::Contact | Kind::WaterLeak => zigbee_devices::ias::CLUSTER,
+                        Kind::Air(substance) => input_cluster.unwrap_or(substance.cluster() as u16),
+                        Kind::Contact | Kind::WaterLeak | Kind::SmokeAlarm | Kind::CoAlarm => {
+                            input_cluster.unwrap_or(zigbee_devices::ias::CLUSTER)
+                        }
                         Kind::Occupancy(_) => motion_cluster.unwrap_or(0x0406),
                         Kind::Illuminance => lux_cluster.unwrap_or(0x0400),
                         Kind::PositionAwareCover(_) => 0x0102,
                         Kind::Button => button_cluster.expect("validated button"),
+                        Kind::Outlet if binary_cluster.is_some() => binary_cluster.expect("checked"),
                         Kind::OnOffLight
                         | Kind::ColorTemperatureLight(_)
                         | Kind::ExtendedColorLight(_)
                         | Kind::DimmableOutlet
                         | Kind::DimmableLight
-                        | Kind::Outlet => 6,
-                        _ => u16::try_from(s.kind.cluster())?,
+                        | Kind::Outlet
+                        | Kind::WaterValve
+                        | Kind::Pump => 6,
+                        _ => match input_cluster {
+                            Some(cluster) => cluster,
+                            None => u16::try_from(s.kind.cluster())?,
+                        },
                     }
                 }
             } else {
@@ -762,6 +923,13 @@ impl Routes {
             emulated_effects,
             thermostats,
             fans,
+            thermostat_ui,
+            inputs,
+            multistate,
+            door_locks,
+            pumps,
+            barriers,
+            binary_outputs,
             meters,
             features,
             identify_peers,
@@ -859,6 +1027,42 @@ impl Routes {
         {
             return crate::thermostat::reports(id, limits, body);
         }
+        if matches!(cl, crate::multistate::OUTPUT | crate::multistate::VALUE)
+            && let Some(&id) = self.routes.get(&(ieee, ep, cl))
+            && let Some((_, m)) = self.multistate.get(&id)
+        {
+            return crate::multistate::reports(id, m, body);
+        }
+        if matches!(cl, crate::binary_output::OUTPUT | crate::binary_output::VALUE)
+            && let Some(&id) = self.routes.get(&(ieee, ep, cl))
+            && self.binary_outputs.get(&id).is_some_and(|&(_, c)| c == cl)
+        {
+            return crate::binary_output::reports(id, body);
+        }
+        if cl == crate::barrier::CLUSTER
+            && let Some(&id) = self.routes.get(&(ieee, ep, cl))
+            && self.barriers.contains_key(&id)
+        {
+            return crate::barrier::reports(id, body);
+        }
+        if cl == crate::pump::CLUSTER
+            && let Some(&id) = self.routes.get(&(ieee, ep, cl))
+            && let Some(&(_, p)) = self.pumps.get(&id)
+        {
+            return crate::pump::reports(id, p, body);
+        }
+        if cl == crate::door_lock::CLUSTER
+            && let Some(&id) = self.routes.get(&(ieee, ep, cl))
+            && let Some(&(_, lock)) = self.door_locks.get(&id)
+        {
+            return crate::door_lock::reports(id, lock, body);
+        }
+        if cl == crate::thermostat_ui::CLUSTER
+            && let Some(&id) = self.routes.get(&(ieee, ep, cl))
+            && let Some(&(_, visibility)) = self.thermostat_ui.get(&id)
+        {
+            return crate::thermostat_ui::reports(id, visibility, body);
+        }
         if cl == 0x202
             && let Some(&id) = self.routes.get(&(ieee, ep, cl))
             && let Kind::Fan(sequence) = self.kinds[&id]
@@ -889,6 +1093,16 @@ impl Routes {
         {
             return Frame::decode(body)
                 .map(|frame| crate::covers::observe(kind, id, cl, frame))
+                .unwrap_or_default();
+        }
+        if cl == zigbee_devices::ias::CLUSTER
+            && let Some(&id) = self.routes.get(&(ieee, ep, cl))
+            && matches!(self.kinds[&id], Kind::SmokeAlarm | Kind::CoAlarm)
+        {
+            return Frame::decode(body)
+                .ok()
+                .and_then(|f| zigbee_devices::ias::observe(f, None).status)
+                .map(|status| alarm(id, self.kinds[&id], status))
                 .unwrap_or_default();
         }
         self.observe_one(ieee, ep, cl, body).into_iter().collect()
@@ -927,6 +1141,20 @@ impl Routes {
             .any(|((ep, _, _), p)| *ep == id && p.cluster == cl)
         {
             return None;
+        }
+        if matches!(cl, crate::inputs::ANALOG | crate::inputs::BINARY) {
+            let kind = *self.inputs.get(&id)?;
+            let Payload::ReportAttributes(attrs) = Payload::decode(f).ok()? else {
+                return None;
+            };
+            let a = attrs.iter().find(|a| a.id == crate::inputs::PRESENT_VALUE)?;
+            let (ty, bytes) = (a.value.data_type().id(), a.value.as_bytes());
+            let value = if cl == crate::inputs::ANALOG {
+                crate::inputs::value(kind, ty, bytes)?
+            } else {
+                crate::inputs::state(kind, ty, bytes)?
+            };
+            return Some(((id, kind.cluster(), 0), value));
         }
         let kind = match self.kinds[&id] {
             Kind::Air(_) => Kind::Air(
@@ -975,6 +1203,8 @@ impl Routes {
                 | Kind::DimmableLight
                 | Kind::Outlet
                 | Kind::DimmableOutlet
+                | Kind::WaterValve
+                | Kind::Pump
         ) {
             return match (attr.value.data_type().id(), attr.value.as_bytes()) {
                 (0x10, [v @ 0..=1]) => Some((path, Some(i32::from(*v)))),
@@ -1013,6 +1243,21 @@ fn colour_subset(
 
 /// The outer option rejects malformed values. The inner option represents a
 /// correctly typed Zigbee unknown, which must clear the previous measurement.
+/// A smoke or CO alarm's IAS ZoneStatus (ZCL 8.2.2.2.1.3) as Smoke CO Alarm
+/// state (App 2.11.6): Alarm1 is the detector's alarm, Critical while
+/// active; Battery is a low battery, a Warning; Trouble a hardware fault;
+/// Test the self-test in progress.
+fn alarm(id: u16, kind: Kind, status: u16) -> Vec<(matter_frontend::AttributePath, Option<i32>)> {
+    let bit = |b: u16| i32::from(status & (1 << b) != 0);
+    let state = if kind == Kind::SmokeAlarm { 1 } else { 2 };
+    vec![
+        ((id, 0x005C, state), Some(2 * bit(0))),
+        ((id, 0x005C, 3), Some(bit(3))),
+        ((id, 0x005C, 5), Some(bit(8))),
+        ((id, 0x005C, 6), Some(bit(6))),
+    ]
+}
+
 fn measurement_value(kind: Kind, ty: u8, bytes: &[u8]) -> Option<Option<i32>> {
     let b = bytes.try_into().ok()?;
     match kind {
@@ -1043,6 +1288,23 @@ fn measurement_value(kind: Kind, ty: u8, bytes: &[u8]) -> Option<Option<i32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ias_alarms_become_smoke_co_state() {
+        // Alarm1, Battery and Test.
+        let smoke = alarm(5, Kind::SmokeAlarm, 0b1_0000_1001);
+        assert_eq!(
+            smoke,
+            vec![
+                ((5, 0x5C, 1), Some(2)),
+                ((5, 0x5C, 3), Some(1)),
+                ((5, 0x5C, 5), Some(1)),
+                ((5, 0x5C, 6), Some(0))
+            ]
+        );
+        assert_eq!(alarm(5, Kind::CoAlarm, 1 << 6)[0], ((5, 0x5C, 2), Some(0)));
+        assert_eq!(alarm(5, Kind::CoAlarm, 1 << 6)[3], ((5, 0x5C, 6), Some(1)));
+    }
 
     #[test]
     fn selected_colour_modes_are_a_real_subset_without_invented_startup() {
@@ -1106,6 +1368,43 @@ mod tests {
             identify: None,
             battery: None,
         }
+    }
+
+    #[test]
+    fn a_settable_binary_output_is_an_outlet() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let rows = |access: u8| {
+            [
+                serde_json::json!({"unix_ms":0,"event":"target","ieee":"1122334455660010","short":9,"identity_source":"announcement"}),
+                serde_json::json!({"unix_ms":0,"event":"active_endpoints","sequence":1,"endpoints":[1]}),
+                serde_json::json!({"unix_ms":0,"event":"simple_descriptor","sequence":2,"endpoint":1,
+                    "descriptor":{"profile":260,"device":0x0002,"version":1,"servers":[0,0x10],"clients":[]}}),
+                serde_json::json!({"unix_ms":0,"event":"attribute","sequence":3,"endpoint":1,"cluster":0x10,"attribute":0x55,
+                    "result":"value","data_type":0x10,"bytes":[0]}),
+                serde_json::json!({"unix_ms":0,"event":"attribute","sequence":3,"endpoint":1,"cluster":0x10,"attribute":0x51,
+                    "result":"value","data_type":0x10,"bytes":[0]}),
+                serde_json::json!({"unix_ms":0,"event":"attribute_access","endpoint":1,"cluster":0x10,"attribute":0x55,
+                    "data_type":0x10,"access":access}),
+                serde_json::json!({"unix_ms":0,"event":"finished"}),
+            ]
+            .iter()
+            .map(|r| format!("{r}\n"))
+            .collect::<String>()
+        };
+        std::fs::write(dir.join("output.jsonl"), rows(7))?;
+        std::fs::write(dir.join("readonly.jsonl"), rows(5))?;
+        let outlet = |interview: &str| Source {
+            interview: Some(interview.into()),
+            ..source(Kind::Outlet, "1122334455660010")
+        };
+        let routes = Routes::new(&[outlet("output.jsonl")], dir)?;
+        assert_eq!(routes.binary_outputs[&2], ((0x1122334455660010, 1), 0x10));
+        assert!(routes.power.is_empty() && routes.interested(1, 0x10));
+        let on = [0x18, 1, 0x0a, 0x55, 0x00, 0x10, 1];
+        assert_eq!(routes.observe(0x1122334455660010, 1, 0x10, &on), vec![((2, 6, 0), Some(1))]);
+        assert!(Routes::new(&[outlet("readonly.jsonl")], dir).is_err());
+        Ok(())
     }
 
     #[test]
@@ -1280,6 +1579,105 @@ mod tests {
 }
 
 /// Tuya white-label modules report an opaque `_TZ…`/`_TY…` manufacturer code.
+/// Codes Zigbee stacks ship by default, which name the chip's maker rather
+/// than the device's: Silicon Labs (Ember) and Telink; and the unset values.
+const STACK_MANUFACTURER_CODES: [u16; 4] = [0x0000, 0x1002, 0x1141, 0xFFFF];
+
+/// The device's make and versions, from its node descriptor and the Basic
+/// attributes the interview read: from the function's own endpoint, or else
+/// any endpoint with Basic.
+fn versions(
+    report: &ember_coordinator::interview_log::InterviewReport,
+    endpoint: u8,
+    maker: &str,
+    manufacturer_id: Option<u16>,
+) -> matter_frontend::Versions {
+    use ember_coordinator::interview_log::{AttributeResult, Observation};
+    let mut found: BTreeMap<u16, (bool, u8, &[u8])> = BTreeMap::new();
+    for entry in &report.entries {
+        if let Observation::Attribute {
+            endpoint: ep,
+            cluster: 0,
+            attribute,
+            result: AttributeResult::Value { data_type, bytes },
+            ..
+        } = &entry.observation
+        {
+            let own = *ep == endpoint;
+            if found.get(attribute).is_none_or(|(was_own, ..)| own && !was_own) {
+                found.insert(*attribute, (own, *data_type, bytes.as_slice()));
+            }
+        }
+    }
+    let uint8 = |a: u16| match found.get(&a) {
+        Some((_, 0x20, [v])) => Some(*v),
+        _ => None,
+    };
+    let text = |a: u16| match found.get(&a) {
+        Some((_, 0x42, bytes)) => {
+            let (&len, text) = bytes.split_first()?;
+            (len != 0xff && usize::from(len) == text.len())
+                .then(|| std::str::from_utf8(text).ok())
+                .flatten()
+                .map(|t| t.trim_matches(|c: char| c.is_whitespace() || c == '\0'))
+                .filter(|t| !t.is_empty())
+                .map(|t| bounded_text(t, 64))
+        }
+        _ => None,
+    };
+    // ManufacturingDate begins with a date as YYYYMMDD (Core 11.1.5.12).
+    let date = text(6).filter(|d| {
+        let b = d.as_bytes();
+        b.len() >= 8
+            && b[..8].iter().all(u8::is_ascii_digit)
+            && (1..=12).contains(&(u32::from(b[4] - b'0') * 10 + u32::from(b[5] - b'0')))
+            && (1..=31).contains(&(u32::from(b[6] - b'0') * 10 + u32::from(b[7] - b'0')))
+    });
+    matter_frontend::Versions {
+        vendor_id: manufacturer_id
+            .filter(|c| !STACK_MANUFACTURER_CODES.contains(c) && vendor_display(maker) != "Tuya"),
+        software: uint8(1).map(u32::from),
+        software_string: text(0x4000),
+        hardware: uint8(3).map(u16::from),
+        manufacturing_date: date.map(|d| bounded_text(&d, 16)),
+    }
+}
+
+/// Whether the device runs from a wire, by Basic PowerSource (ZCL 3.2.2.2.8):
+/// Some(true) for mains, Some(false) for a DC source, None for a battery or
+/// an unknown source. A battery backup (bit 7) does not change the primary.
+fn wired(report: &ember_coordinator::interview_log::InterviewReport, endpoint: u8) -> Option<bool> {
+    use ember_coordinator::interview_log::{AttributeResult, Observation};
+    let mut source = None;
+    for entry in &report.entries {
+        if let Observation::Attribute {
+            endpoint: ep,
+            cluster: 0,
+            attribute: 7,
+            result: AttributeResult::Value { data_type: 0x30, bytes },
+            ..
+        } = &entry.observation
+            && let [v] = bytes.as_slice()
+            && (source.is_none() || *ep == endpoint)
+        {
+            source = Some(*v & 0x7f);
+        }
+    }
+    match source? {
+        1 | 2 | 5 | 6 => Some(true),
+        4 => Some(false),
+        _ => None,
+    }
+}
+
+fn bounded_text(value: &str, n: usize) -> String {
+    let mut end = value.len().min(n);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_owned()
+}
+
 fn vendor_display(maker: &str) -> &str {
     if maker.starts_with("_TZ") || maker.starts_with("_TY") {
         "Tuya"
@@ -1309,5 +1707,56 @@ mod name_tests {
         assert_eq!(super::bounded_name(""), "");
         assert_eq!(super::vendor_display("_TZ3000_qgwcxxws"), "Tuya");
         assert_eq!(super::vendor_display("innr"), "innr");
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use ember_coordinator::interview_log::{AttributeResult, Entry, InterviewReport, Observation};
+
+    fn report(attrs: &[(u8, u16, u8, &[u8])]) -> InterviewReport {
+        InterviewReport {
+            finished: true,
+            entries: attrs
+                .iter()
+                .map(|&(endpoint, attribute, data_type, bytes)| Entry {
+                    unix_ms: 0,
+                    observation: Observation::Attribute {
+                        sequence: 1,
+                        endpoint,
+                        cluster: 0,
+                        attribute,
+                        result: AttributeResult::Value { data_type, bytes: bytes.to_vec() },
+                    },
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn versions_come_from_basic_and_prefer_the_functions_own_endpoint() {
+        let r = report(&[
+            (1, 1, 0x20, &[7]),
+            (2, 1, 0x20, &[9]),
+            (1, 3, 0x20, &[2]),
+            (1, 6, 0x42, b"\x0a20230914AB"),
+            (1, 0x4000, 0x42, b"\x052.0.1"),
+        ]);
+        let v = super::versions(&r, 2, "IKEA of Sweden", Some(0x117C));
+        assert_eq!(v.software, Some(9));
+        assert_eq!(v.hardware, Some(2));
+        assert_eq!(v.software_string.as_deref(), Some("2.0.1"));
+        assert_eq!(v.manufacturing_date.as_deref(), Some("20230914AB"));
+        assert_eq!(v.vendor_id, Some(0x117C));
+    }
+
+    #[test]
+    fn a_stack_or_tuya_manufacturer_code_is_no_vendor_id() {
+        let r = report(&[(1, 6, 0x42, b"\x04NULL")]);
+        assert_eq!(super::versions(&r, 1, "IKEA", Some(0x1002)).vendor_id, None);
+        assert_eq!(super::versions(&r, 1, "_TZ3000_abc", Some(0x1141)).vendor_id, None);
+        assert_eq!(super::versions(&r, 1, "_TZ3000_abc", Some(0x1234)).vendor_id, None);
+        // A DateCode that is no date is left out.
+        assert_eq!(super::versions(&r, 1, "IKEA", None).manufacturing_date, None);
     }
 }

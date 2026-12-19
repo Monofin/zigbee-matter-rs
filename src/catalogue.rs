@@ -150,6 +150,11 @@ pub fn describe(database: &Path, light_index: &Path, interview: &Path) -> Result
             let (maker, model) = identity.unwrap_or_default();
             let reviewed = outlets.resolve(maker, model, &ep, device);
             // A valve is not an outlet, even though it switches with On/Off.
+            if reviewed.is_some_and(|o| o.kind() == zigbee_devices::outlet::Kind::Valve) {
+                functions.push(json!({"source_endpoint":ep.id,"function":"water_valve",
+                    "evidence":"reviewed_valve_fingerprint",
+                    "note":"Apple Home does not take a Matter Water Valve; serve it as an outlet there."}));
+            }
             if let Some(outlet) = reviewed
                 .or_else(|| zigbee_devices::outlet::Outlet::standard(&ep, device))
                 .filter(|o| o.kind() != zigbee_devices::outlet::Kind::Valve)
@@ -241,6 +246,39 @@ pub fn describe(database: &Path, light_index: &Path, interview: &Path) -> Result
             if ep.servers.contains(&cluster) {
                 functions.push(json!({"source_endpoint":ep.id,"function":kind,"evidence":"interviewed_server"}));
             }
+        }
+        if let Some(kind) = crate::inputs::measurement(&report, &ep)
+            && !ep.servers.contains(&(kind.cluster() as u16))
+        {
+            functions.push(json!({"source_endpoint":ep.id,"function":kind,"evidence":"analog_input_application_type"}));
+        }
+        if crate::barrier::classify(&report, &ep) {
+            functions.push(json!({"source_endpoint":ep.id,"function":"barrier",
+                "evidence":"interviewed_barrier_moving_state"}));
+        }
+        if let Some(p) = crate::pump::classify(&report, &ep) {
+            functions.push(json!({"source_endpoint":ep.id,"function":"pump",
+                "evidence":"interviewed_pump_limits","pump_features":p.features}));
+        }
+        if let Some(lock) = crate::door_lock::classify(&report, &ep) {
+            functions.push(json!({"source_endpoint":ep.id,"function":"door_lock",
+                "evidence":"interviewed_lock_at_network_security",
+                "lock_type":lock.lock_type,"door_sensor":lock.door}));
+        }
+        if !ep.servers.contains(&6)
+            && crate::binary_output::classify(&report, &ep) == Some(crate::binary_output::OUTPUT)
+        {
+            functions.push(json!({"source_endpoint":ep.id,"function":matter_frontend::Kind::Outlet,
+                "evidence":"settable_binary_output_present_value"}));
+        }
+        if let Some(m) = crate::multistate::classify(&report, &ep) {
+            functions.push(json!({"source_endpoint":ep.id,"function":matter_frontend::Kind::ModeSelect,
+                "evidence":"settable_multistate_present_value","modes":m.definition.labels}));
+        }
+        if let Some(kind) = crate::inputs::detector(&report, &ep)
+            && !ep.servers.contains(&zigbee_devices::ias::CLUSTER)
+        {
+            functions.push(json!({"source_endpoint":ep.id,"function":kind,"evidence":"binary_input_application_type"}));
         }
     }
     Ok(

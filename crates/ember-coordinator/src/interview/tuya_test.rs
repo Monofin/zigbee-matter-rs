@@ -94,10 +94,12 @@ async fn setup_reads_follow_only_a_matching_fresh_identity() -> Result<()> {
         };
         target.basic(&mut io, 1, &descriptor, admitted).await?;
         assert_eq!(io.reads[0], [4, 5, 7, 0x4000]);
-        assert_eq!(io.reads.len(), if setup { 2 } else { 1 });
+        assert_eq!(io.reads.len(), if setup { 3 } else { 2 });
         if setup {
             assert_eq!(io.reads[1], [4, 0, 1, 5, 7, 0xfffe]);
         }
+        // The version attributes come last, after the Tuya setup.
+        assert_eq!(io.reads.last().unwrap(), &[1, 3, 6]);
     }
     Ok(())
 }

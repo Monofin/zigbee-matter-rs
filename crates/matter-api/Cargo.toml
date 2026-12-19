@@ -1,0 +1,30 @@
+[package]
+name = "matter-api"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["sync", "time"] }
+
+# Cluster families the Matter side serves. A kind or feature whose family
+# is off is refused by check_endpoints, so a configuration the Matter side
+# cannot serve fails before the radio is handed over.
+[features]
+lighting = []
+covers = []
+climate = []
+energy = []
+air = []
+measurements = []
+buttons = []
+radar = []
+battery = []
+modes = []
+configuration = []
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
