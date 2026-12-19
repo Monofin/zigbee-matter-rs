@@ -921,8 +921,11 @@ pub fn endpoint<St: Store>(
     let (_, clusters) = node
         .device(device)
         .map_err(|e| anyhow!("endpoint {ep}: {e:?}"))?;
+    // The device's own type leads the list and Bridged Node follows, as
+    // the rs-matter bridge served them: Apple Home showed every bridged
+    // device as a generic accessory when Bridged Node came first.
     let mut e = Endpoint {
-        device_types: [vec![BRIDGED_NODE], device_types].concat(),
+        device_types: [device_types, vec![BRIDGED_NODE]].concat(),
         parent,
         ..Default::default()
     };
@@ -1045,6 +1048,48 @@ pub fn verify_restored_state(root: &Path, kinds: &std::collections::BTreeMap<u16
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    /// The device's own type leads its DeviceTypeList, then Bridged Node,
+    /// then Power Source: Apple Home took a list led by Bridged Node for a
+    /// generic accessory.
+    #[test]
+    fn the_device_type_leads_the_list() {
+        let mut features = EndpointFeatures::default();
+        features.batteries.insert(3, Battery::reported_percentage());
+        let ((node, parent), id) = (test_node(), "0123456789abcdef0123456789abcdef");
+        let light = endpoint(&node, parent, 2, Kind::OnOffLight, &features, id).unwrap();
+        assert_eq!(light.device_types.last(), Some(&BRIDGED_NODE));
+        assert_ne!(light.device_types[0], BRIDGED_NODE);
+        let sensor = endpoint(&node, parent, 3, Kind::Temperature, &features, id).unwrap();
+        assert_eq!(sensor.device_types[0].0, 0x0302);
+        assert_eq!(&sensor.device_types[1..], &[BRIDGED_NODE, POWER_SOURCE]);
+    }
+
+    fn test_node() -> (Node<weft_node::runtime::MemoryStore>, u16) {
+        let dir = std::env::temp_dir().join(format!("weft-host-order-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = Instance {
+            instance_id: "0123456789abcdef0123456789abcdef",
+            passcode: 20202021,
+            discriminator: 3840,
+            matter_port: 5540,
+            freshness: std::time::Duration::from_secs(3600),
+            bridge_name: "Test bridge",
+        };
+        let factory = factory(&settings, &dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut node = Node::new(
+            factory,
+            config("lo"),
+            weft_node::runtime::MemoryStore::default(),
+            None,
+            std::time::Instant::now(),
+        )
+        .unwrap();
+        let aggregator = Endpoint { device_types: vec![AGGREGATOR], full_family: true, ..Default::default() };
+        let parent = node.expose(AGGREGATOR_KEY, aggregator, std::time::Instant::now()).unwrap();
+        (node, parent)
+    }
 
     /// Exposes each kind on a node, as the bridge would, and returns the
     /// ones the node refused.

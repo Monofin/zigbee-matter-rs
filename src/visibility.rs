@@ -135,23 +135,33 @@ pub enum Ask {
 }
 
 impl Ask {
-    /// `list`, `hide EP[,EP..]` or `show EP[,EP..]`.
+    /// `list`, `hide EPS` or `show EPS`, where EPS lists endpoint IDs and
+    /// inclusive ranges, such as `41,106` or `2-164`.
     pub fn parse(text: &str) -> Result<Self> {
         let (word, rest) = text.trim().split_once(' ').unwrap_or((text.trim(), ""));
         let eps = || -> Result<BTreeSet<u16>> {
-            let set = rest
-                .split([',', ' '])
-                .filter(|s| !s.is_empty())
-                .map(|s| s.parse::<u16>().with_context(|| format!("not an endpoint ID: {s:?}")))
-                .collect::<Result<BTreeSet<_>>>()?;
-            ensure!(!set.is_empty(), "name the endpoints, such as 41,106");
+            let id = |s: &str| s.parse::<u16>().with_context(|| format!("not an endpoint ID: {s:?}"));
+            let mut set = BTreeSet::new();
+            for item in rest.split([',', ' ']).filter(|s| !s.is_empty()) {
+                match item.split_once('-') {
+                    Some((from, to)) => {
+                        let (from, to) = (id(from)?, id(to)?);
+                        ensure!(from <= to, "not a range: {item:?}");
+                        set.extend(from..=to);
+                    }
+                    None => {
+                        set.insert(id(item)?);
+                    }
+                }
+            }
+            ensure!(!set.is_empty(), "name the endpoints, such as 41,106 or 2-164");
             Ok(set)
         };
         match word {
             "list" if rest.trim().is_empty() => Ok(Self::List),
             "hide" => Ok(Self::Hide(eps()?)),
             "show" => Ok(Self::Show(eps()?)),
-            _ => Err(anyhow!("expected list, hide EP[,EP..] or show EP[,EP..]")),
+            _ => Err(anyhow!("expected list, hide EPS or show EPS, EPS such as 41,106 or 2-164")),
         }
     }
 }
@@ -220,6 +230,10 @@ mod tests {
         assert!(Ask::parse("hide x").is_err());
         assert!(Ask::parse("hide 70000").is_err());
         assert!(Ask::parse("forget 41").is_err());
+        assert_eq!(Ask::parse("hide 2-4,9").unwrap(), Ask::Hide([2, 3, 4, 9].into()));
+        assert_eq!(Ask::parse("show 2-164").unwrap(), Ask::Show((2..=164).collect()));
+        assert!(Ask::parse("hide 9-2").is_err());
+        assert!(Ask::parse("hide 2-").is_err());
     }
 
     #[test]
