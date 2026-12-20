@@ -13,6 +13,7 @@
 mod commands;
 mod endpoints;
 mod net;
+mod views;
 
 use anyhow::{Context as _, Result};
 pub use matter_api::*;
@@ -21,6 +22,7 @@ use std::path::Path;
 use tokio::sync::watch;
 
 pub use endpoints::{check_served, verify_restored_state};
+pub use views::{FabricInfo, Views, fabrics, set_views};
 
 /// How reliable messages to one controller fared since the last
 /// [`Delivery`] for it.
@@ -68,7 +70,8 @@ pub fn same_shape(
 }
 
 /// Serves `kinds` until stopped or failed, applying each [`Update`] from
-/// `updates` while it serves. The node's factory data and state live in
+/// `updates` while it serves, with `views` hiding endpoints from some
+/// fabrics until [`set_views`] replaces them. The node's factory data and state live in
 /// `fabric_dir/weft`.
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_with_updates(
@@ -80,7 +83,9 @@ pub async fn serve_with_updates(
     gestures: tokio::sync::mpsc::Receiver<(u16, Gesture)>,
     requests: tokio::sync::mpsc::Sender<Request>,
     updates: Option<Updates>,
+    views: Views,
 ) -> Result<()> {
+    views::initial(views);
     // Every device may be hidden (the bridge's visibility.rs).
     if !kinds.is_empty() {
         check_endpoints(kinds, features)?;

@@ -744,6 +744,9 @@ pub async fn serve(
         numbers.iter().map(|(a, b)| format!("{a}->{b}")).collect::<Vec<_>>().join(" ")
     );
 
+    crate::views::apply(&mut node);
+    let mut fabric_table = crate::views::table(&node);
+
     let freshness = settings.freshness;
     bridge.sync(&mut node, &rx.borrow_and_update(), freshness);
 
@@ -840,10 +843,14 @@ pub async fn serve(
             } => {
                 let r = bridge.apply(&mut node, &update);
                 if r.is_ok() {
+                    // An endpoint new to the node may be one a fabric is not
+                    // to see.
+                    crate::views::apply(&mut node);
                     bridge.sync(&mut node, &rx.borrow(), freshness);
                 }
                 let _ = reply.send(r);
             }
+            () = crate::views::CHANGED.notified() => crate::views::apply(&mut node),
             () = stop.notified() => {
                 node.shut_down(Instant::now())?;
                 send_all(&mut node, matter.get_ref(), Some((mdns.get_ref(), index)));
@@ -851,6 +858,12 @@ pub async fn serve(
             }
         }
         node.handle_timeout(Instant::now())?;
+        // A fabric added or removed gets its view (see views.rs).
+        let table = crate::views::table(&node);
+        if table != fabric_table {
+            fabric_table = table;
+            crate::views::apply(&mut node);
+        }
         for (n, c) in node.take_commands() {
             bridge.command(&mut node, n, c);
         }
