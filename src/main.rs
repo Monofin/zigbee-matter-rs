@@ -368,6 +368,7 @@ Usage: zigbee-matter STATE_DIR
        zigbee-matter --matter-stats [--history [HOURS]] STATE_DIR
        zigbee-matter --log MODULE=LEVEL|MODULE=default STATE_DIR
        zigbee-matter --devices list|hide EPS|show EPS STATE_DIR   (EPS: 41,106 or 2-164)
+       zigbee-matter --devices hide-from|show-to FABRIC EPS STATE_DIR   (FABRIC: compressed fabric ID or index)
        zigbee-matter --config list STATE_DIR
        zigbee-matter --config get|read DEVICE [NAME] STATE_DIR   (DEVICE: Matter endpoint or IEEE)
        zigbee-matter --config set DEVICE NAME VALUE STATE_DIR
@@ -658,11 +659,15 @@ async fn main() -> Result<()> {
         let fabric_dir = dir.join("fabrics");
         // Hidden endpoints stay out of the node until shown (see visibility.rs).
         let hidden = visibility::load(&dir)?;
-        if !hidden.is_empty() {
-            eprintln!("Matter: hidden from controllers: {hidden:?}");
+        if !hidden.all.is_empty() {
+            eprintln!("Matter: hidden from controllers: {:?}", hidden.all);
         }
+        for (fabric, eps) in &hidden.from {
+            eprintln!("Matter: hidden from fabric {fabric:016X}: {eps:?}");
+        }
+        let views = hidden.from.clone();
         let full = matter_frontend::Update { kinds: routes.kinds.clone(), features: routes.features.clone(), same_id_reshape: false };
-        let first = visibility::shown(&full, &hidden);
+        let first = visibility::shown(&full, &hidden.all);
         let initial = (first.kinds, first.features);
         visibility::serve(
             &dir,
@@ -686,6 +691,7 @@ async fn main() -> Result<()> {
             gesture_rx,
             request_tx,
             Some(update_rx),
+            views,
         );
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         tokio::pin!(server);

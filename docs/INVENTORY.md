@@ -179,7 +179,8 @@ accessory that leaves, with its room and scene memberships, and deletes a
 scene or automation that is left with nothing in it: protect those before
 hiding everything they use.
 
-Hiding is node-wide: every controller loses the device, not just one.
+Hiding is node-wide: every controller loses the device, not just one. To
+hide a device from one controller only, see the next section.
 Home Assistant may need its Matter server to re-interview the bridge
 before shown devices reappear; their entity IDs come back unchanged.
 
@@ -187,6 +188,38 @@ The hidden set is kept in `hidden.json` in the state directory and holds
 across restarts. An inventory change applies to the shown devices and leaves
 hidden ones hidden; retiring a hidden device drops it from the set. Hiding
 every device is allowed.
+
+## Hiding a device from one controller
+
+`zigbee-matter --devices hide-from FABRIC EPS STATE_DIR` hides bridged
+devices from one controller's fabric while every other fabric goes on seeing
+them; `--devices show-to FABRIC EPS STATE_DIR` gives them back to it. Use it
+for a device one ecosystem cannot show properly, such as an endpoint Apple Home
+draws as a blank tile, while Home Assistant and the bridge-bridges that read
+it over their own fabrics keep it.
+
+FABRIC is the fabric's Compressed Fabric Identifier, 16 hex digits, or its
+Fabric Index on this bridge. `--devices list STATE_DIR` lists every fabric
+with both, its vendor ID, its label and the bridge's node ID on it, and what
+is hidden from it:
+
+```
+Fabric 6 89383E7117C95365: vendor 0x1349, bridge node E1F5F09A, nothing hidden
+Fabric 8 1C3B…: vendor 0x134b, bridge node 39, nothing hidden
+```
+
+To that fabric the devices are gone, exactly as with `hide` (Apple Home
+deletes them, with their room and scene memberships), and the bridge's
+ConfigurationVersion moves on once for the whole request. Other fabrics see
+only the ConfigurationVersion change. Apple Home has been seen to follow a hide
+only after a bridge restart, and to stall for a while after shows; hide in one
+request, and show again only when you must.
+
+The sets are kept in `hidden.json` under `hidden_from`, by Compressed Fabric
+Identifier, so they hold across restarts and across a controller's fabric
+getting a new index, and apply to a fabric commissioned later. Removing the
+fabric from the bridge drops the node's copy; the entry in `hidden.json` stays
+until you show the devices again or edit the file with the bridge stopped.
 
 ## What needs a restart
 

@@ -188,7 +188,8 @@ fn answer_directly(line: &str) -> Option<Vec<String>> {
 }
 
 /// `--matter-stats [--history [HOURS]] STATE_DIR`, `--log SPEC STATE_DIR` and
-/// `--devices list|hide EPS|show EPS STATE_DIR`, EPS such as `41,106` or `2-164`:
+/// `--devices list|hide EPS|show EPS STATE_DIR` and `--devices
+/// hide-from|show-to FABRIC EPS STATE_DIR`, EPS such as `41,106` or `2-164`:
 /// ask the running bridge. Returns false for any other arguments.
 pub fn stats_cli(args: &[std::ffi::OsString]) -> Result<bool> {
     let args: Vec<&str> = args.iter().map(|a| a.to_str().unwrap_or("")).collect();
@@ -202,6 +203,7 @@ pub fn stats_cli(args: &[std::ffi::OsString]) -> Result<bool> {
         ["--log", spec, dir] => (format!("{LOG} {spec}"), dir),
         ["--devices", "list", dir] => (format!("{DEVICES} list"), dir),
         ["--devices", word, eps, dir] => (format!("{DEVICES} {word} {eps}"), dir),
+        ["--devices", word, fabric, eps, dir] => (format!("{DEVICES} {word} {fabric} {eps}"), dir),
         _ => return Ok(false),
     };
     let path = Path::new(dir).join(SOCKET);

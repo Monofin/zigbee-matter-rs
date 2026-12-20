@@ -17,8 +17,19 @@
 //! is kept in `hidden.json` in the state directory, so it survives restarts.
 //! An inventory change applies to the shown endpoints and leaves hidden ones
 //! hidden; retiring a hidden endpoint drops it from the set.
+//!
+//! Per fabric: `--devices hide-from FABRIC EP[,EP..] STATE_DIR` hides
+//! endpoints from one controller's fabric only, while every other fabric
+//! still sees them (Weft keeps a view per fabric; see weft-host views.rs).
+//! FABRIC is the fabric's Compressed Fabric Identifier in hex, as `--devices
+//! list` shows it, or its Fabric Index on this bridge, kept as the
+//! identifier. To that fabric the endpoints are gone, as above, and the
+//! ConfigurationVersion moves on once; the others notice nothing but that.
+//! `--devices show-to FABRIC EP[,EP..]` gives them back. These sets are kept
+//! in `hidden.json` too, under `hidden_from`, by identifier, so they hold
+//! through restarts and apply to a fabric commissioned later.
 use anyhow::{Context, Result, anyhow, ensure};
-use matter_frontend::{Applied, Kind, Reply, Update};
+use matter_frontend::{Applied, FabricInfo, Kind, Reply, Update, Views};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -32,24 +43,48 @@ pub const FILE: &str = "hidden.json";
 #[derive(Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Stored {
+    #[serde(default)]
     hidden: BTreeSet<u16>,
+    /// By Compressed Fabric Identifier, 16 hex digits.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    hidden_from: BTreeMap<String, BTreeSet<u16>>,
 }
 
-/// The endpoints hidden in `dir`, as `hidden.json` lists them.
-pub fn load(dir: &Path) -> Result<BTreeSet<u16>> {
+/// What `hidden.json` says: endpoints hidden from every controller, and
+/// endpoints hidden from particular fabrics.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Hidden {
+    pub all: BTreeSet<u16>,
+    pub from: Views,
+}
+
+fn cfid(text: &str) -> Result<u64> {
+    ensure!(text.len() == 16, "a Compressed Fabric Identifier has 16 hex digits: {text:?}");
+    u64::from_str_radix(text, 16).with_context(|| format!("not a Compressed Fabric Identifier: {text:?}"))
+}
+
+/// What is hidden in `dir`, as `hidden.json` lists it.
+pub fn load(dir: &Path) -> Result<Hidden> {
     let path = dir.join(FILE);
-    match std::fs::read(&path) {
-        Ok(bytes) => Ok(serde_json::from_slice::<Stored>(&bytes)
-            .with_context(|| format!("{} is not a valid hidden set", path.display()))?
-            .hidden),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
-        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    let stored = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice::<Stored>(&bytes)
+            .with_context(|| format!("{} is not a valid hidden set", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Stored::default(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let mut from = Views::new();
+    for (k, eps) in stored.hidden_from {
+        let id = cfid(&k).with_context(|| format!("{}", path.display()))?;
+        if !eps.is_empty() {
+            from.insert(id, eps);
+        }
     }
+    Ok(Hidden { all: stored.hidden, from })
 }
 
-fn store(dir: &Path, hidden: &BTreeSet<u16>) -> Result<()> {
+fn store(dir: &Path, hidden: &Hidden) -> Result<()> {
     let path = dir.join(FILE);
-    if hidden.is_empty() {
+    if hidden.all.is_empty() && hidden.from.values().all(BTreeSet::is_empty) {
         return match std::fs::remove_file(&path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).with_context(|| format!("removing {}", path.display())),
             _ => Ok(()),
@@ -64,7 +99,16 @@ fn store(dir: &Path, hidden: &BTreeSet<u16>) -> Result<()> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(&staged)
         .with_context(|| format!("writing {}", staged.display()))?;
-    file.write_all(&serde_json::to_vec_pretty(&Stored { hidden: hidden.clone() })?)?;
+    let stored = Stored {
+        hidden: hidden.all.clone(),
+        hidden_from: hidden
+            .from
+            .iter()
+            .filter(|(_, eps)| !eps.is_empty())
+            .map(|(id, eps)| (format!("{id:016X}"), eps.clone()))
+            .collect(),
+    };
+    file.write_all(&serde_json::to_vec_pretty(&stored)?)?;
     file.sync_all()?;
     std::fs::rename(&staged, &path)?;
     std::fs::File::open(dir)?.sync_all()?;
@@ -90,14 +134,14 @@ struct State {
     updates: Sender<(Update, Reply)>,
     /// The composition the inventory gives, hidden endpoints included.
     full: Update,
-    hidden: BTreeSet<u16>,
+    hidden: Hidden,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
-/// The Matter server serves `full` less `hidden`, and takes updates on
-/// `updates`.
-pub fn serve(dir: &Path, updates: Sender<(Update, Reply)>, full: Update, hidden: BTreeSet<u16>) {
+/// The Matter server serves `full` less `hidden.all`, with `hidden.from`
+/// per fabric, and takes updates on `updates`.
+pub fn serve(dir: &Path, updates: Sender<(Update, Reply)>, full: Update, hidden: Hidden) {
     *STATE.lock().unwrap() = Some(State { dir: dir.to_owned(), updates, full, hidden });
 }
 
@@ -105,7 +149,7 @@ pub fn serve(dir: &Path, updates: Sender<(Update, Reply)>, full: Update, hidden:
 /// endpoints.
 pub fn for_inventory(full: &Update) -> Update {
     match STATE.lock().unwrap().as_ref() {
-        Some(s) => shown(full, &s.hidden),
+        Some(s) => shown(full, &s.hidden.all),
         None => full.clone(),
     }
 }
@@ -117,11 +161,21 @@ pub fn inventory_applied(full: Update) -> Result<()> {
     let Some(s) = guard.as_mut() else {
         return Ok(());
     };
-    let kept: BTreeSet<u16> = s.hidden.iter().copied().filter(|ep| full.kinds.contains_key(ep)).collect();
+    let mut kept = s.hidden.clone();
+    kept.all.retain(|ep| full.kinds.contains_key(ep));
+    for eps in kept.from.values_mut() {
+        eps.retain(|ep| full.kinds.contains_key(ep));
+    }
+    kept.from.retain(|_, eps| !eps.is_empty());
     s.full = full;
     if kept != s.hidden {
+        let views_changed = kept.from != s.hidden.from;
         s.hidden = kept;
         store(&s.dir, &s.hidden)?;
+        if views_changed {
+            // The node needs no answer: the retired endpoints are gone.
+            drop(matter_frontend::set_views(s.hidden.from.clone()));
+        }
     }
     Ok(())
 }
@@ -132,6 +186,62 @@ pub enum Ask {
     List,
     Hide(BTreeSet<u16>),
     Show(BTreeSet<u16>),
+    HideFrom(Fabric, BTreeSet<u16>),
+    ShowTo(Fabric, BTreeSet<u16>),
+}
+
+/// A fabric as the operator names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fabric {
+    /// Its Compressed Fabric Identifier.
+    Compressed(u64),
+    /// Its Fabric Index on this bridge.
+    Index(u8),
+}
+
+impl Fabric {
+    fn parse(text: &str) -> Result<Self> {
+        if text.len() == 16 {
+            return Ok(Self::Compressed(cfid(text)?));
+        }
+        text.parse::<u8>()
+            .ok()
+            .filter(|&i| i != 0)
+            .map(Self::Index)
+            .ok_or_else(|| anyhow!("name the fabric by its Compressed Fabric Identifier (16 hex digits) or its Fabric Index: {text:?}"))
+    }
+
+    /// The Compressed Fabric Identifier of the fabric among `fabrics`.
+    fn resolve(self, fabrics: &[FabricInfo]) -> Result<u64> {
+        let found = fabrics.iter().find(|f| match self {
+            Self::Compressed(id) => f.compressed_id == id,
+            Self::Index(i) => f.index == i,
+        });
+        found.map(|f| f.compressed_id).ok_or_else(|| {
+            anyhow!(
+                "the bridge has no such fabric: {}",
+                match self {
+                    Self::Compressed(id) => format!("{id:016X}"),
+                    Self::Index(i) => format!("index {i}"),
+                }
+            )
+        })
+    }
+}
+
+/// One line for each fabric: what it is and what is hidden from it.
+fn fabric_lines(fabrics: &[FabricInfo]) -> Vec<String> {
+    fabrics
+        .iter()
+        .map(|f| {
+            let label = if f.label.is_empty() { String::new() } else { format!(" \"{}\"", f.label) };
+            let hidden = if f.hidden.is_empty() { "nothing hidden".to_owned() } else { format!("hidden {:?}", f.hidden) };
+            format!(
+                "Fabric {} {:016X}: vendor {:#06x}{label}, bridge node {:X}, {hidden}",
+                f.index, f.compressed_id, f.vendor_id, f.node_id
+            )
+        })
+        .collect()
 }
 
 impl Ask {
@@ -157,11 +267,27 @@ impl Ask {
             ensure!(!set.is_empty(), "name the endpoints, such as 41,106 or 2-164");
             Ok(set)
         };
+        let fabric_eps = || -> Result<(Fabric, BTreeSet<u16>)> {
+            let (fabric, eps) = rest.trim().split_once(' ').ok_or_else(|| anyhow!("name the fabric, then the endpoints"))?;
+            let fabric = Fabric::parse(fabric)?;
+            Ok((fabric, Self::parse(&format!("hide {eps}"))?.endpoints()))
+        };
         match word {
             "list" if rest.trim().is_empty() => Ok(Self::List),
             "hide" => Ok(Self::Hide(eps()?)),
             "show" => Ok(Self::Show(eps()?)),
-            _ => Err(anyhow!("expected list, hide EPS or show EPS, EPS such as 41,106 or 2-164")),
+            "hide-from" => fabric_eps().map(|(f, e)| Self::HideFrom(f, e)),
+            "show-to" => fabric_eps().map(|(f, e)| Self::ShowTo(f, e)),
+            _ => Err(anyhow!(
+                "expected list, hide EPS, show EPS, hide-from FABRIC EPS or show-to FABRIC EPS, EPS such as 41,106 or 2-164"
+            )),
+        }
+    }
+
+    fn endpoints(self) -> BTreeSet<u16> {
+        match self {
+            Self::Hide(e) | Self::Show(e) | Self::HideFrom(_, e) | Self::ShowTo(_, e) => e,
+            Self::List => BTreeSet::new(),
         }
     }
 }
@@ -173,12 +299,22 @@ pub fn ask(ask: &Ask) -> Result<Vec<String>> {
         Ask::List => {
             let guard = STATE.lock().unwrap();
             let s = guard.as_ref().ok_or_else(|| anyhow!("the Matter server is not serving yet"))?;
-            return Ok(vec![if s.hidden.is_empty() {
-                "No bridged devices are hidden".to_owned()
+            let mut lines = vec![if s.hidden.all.is_empty() {
+                "No bridged devices are hidden from every controller".to_owned()
             } else {
-                format!("Hidden: {:?}", s.hidden)
-            }]);
+                format!("Hidden from every controller: {:?}", s.hidden.all)
+            }];
+            let fabrics = matter_frontend::fabrics();
+            lines.extend(fabric_lines(&fabrics));
+            for (id, eps) in &s.hidden.from {
+                if !fabrics.iter().any(|f| f.compressed_id == *id) {
+                    lines.push(format!("Fabric {id:016X} (not on this bridge now): hidden {eps:?}"));
+                }
+            }
+            return Ok(lines);
         }
+        Ask::HideFrom(fabric, eps) => return per_fabric(*fabric, eps, true),
+        Ask::ShowTo(fabric, eps) => return per_fabric(*fabric, eps, false),
         Ask::Hide(eps) => (eps, true),
         Ask::Show(eps) => (eps, false),
     };
@@ -186,14 +322,15 @@ pub fn ask(ask: &Ask) -> Result<Vec<String>> {
     let s = guard.as_mut().ok_or_else(|| anyhow!("the Matter server is not serving yet"))?;
     let unknown: Vec<_> = eps.iter().filter(|ep| !s.full.kinds.contains_key(ep)).collect();
     ensure!(unknown.is_empty(), "not bridged endpoints: {unknown:?}");
-    let next: BTreeSet<u16> = if hide { s.hidden.union(eps).copied().collect() } else { s.hidden.difference(eps).copied().collect() };
-    if next == s.hidden {
+    let all: BTreeSet<u16> = if hide { s.hidden.all.union(eps).copied().collect() } else { s.hidden.all.difference(eps).copied().collect() };
+    if all == s.hidden.all {
         return Ok(vec![format!("Nothing to do: {eps:?} already {}", if hide { "hidden" } else { "shown" })]);
     }
+    let next = Hidden { all, from: s.hidden.from.clone() };
     // The set is stored first, so a restart never shows what the operator
     // was told is hidden; it goes back if the server refuses the change.
     store(&s.dir, &next)?;
-    let update = shown(&s.full, &next);
+    let update = shown(&s.full, &next.all);
     let (reply, answer) = tokio::sync::oneshot::channel();
     let applied: Result<Applied> = s
         .updates
@@ -214,7 +351,48 @@ pub fn ask(ask: &Ask) -> Result<Vec<String>> {
         line.push_str(&format!("; bridge ConfigurationVersion is now {version}"));
     }
     eprintln!("Matter: {line}");
-    Ok(vec![line, format!("Hidden now: {:?}", s.hidden)])
+    Ok(vec![line, format!("Hidden now: {:?}", s.hidden.all)])
+}
+
+/// Hides `eps` from one fabric, or shows them to it again.
+fn per_fabric(fabric: Fabric, eps: &BTreeSet<u16>, hide: bool) -> Result<Vec<String>> {
+    let mut guard = STATE.lock().unwrap();
+    let s = guard.as_mut().ok_or_else(|| anyhow!("the Matter server is not serving yet"))?;
+    let id = fabric.resolve(&matter_frontend::fabrics())?;
+    let unknown: Vec<_> = eps.iter().filter(|ep| !s.full.kinds.contains_key(ep)).collect();
+    ensure!(unknown.is_empty(), "not bridged endpoints: {unknown:?}");
+    let before = s.hidden.from.get(&id).cloned().unwrap_or_default();
+    let after: BTreeSet<u16> = if hide { before.union(eps).copied().collect() } else { before.difference(eps).copied().collect() };
+    if after == before {
+        return Ok(vec![format!(
+            "Nothing to do: {eps:?} already {} fabric {id:016X}",
+            if hide { "hidden from" } else { "shown to" }
+        )]);
+    }
+    let mut next = s.hidden.clone();
+    if after.is_empty() {
+        next.from.remove(&id);
+    } else {
+        next.from.insert(id, after);
+    }
+    // Stored first, as above.
+    store(&s.dir, &next)?;
+    let fabrics = matter_frontend::set_views(next.from.clone())
+        .blocking_recv()
+        .map_err(|_| anyhow!("the Matter server has stopped"));
+    let fabrics = match fabrics {
+        Ok(f) => f,
+        Err(e) => {
+            store(&s.dir, &s.hidden).context("putting hidden.json back")?;
+            return Err(e);
+        }
+    };
+    s.hidden = next;
+    let line = format!("{} {eps:?} {} fabric {id:016X}", if hide { "Hid" } else { "Showed" }, if hide { "from" } else { "to" });
+    eprintln!("Matter: {line}");
+    let mut lines = vec![line];
+    lines.extend(fabric_lines(&fabrics));
+    Ok(lines)
 }
 
 #[cfg(test)]
@@ -233,6 +411,15 @@ mod tests {
         assert_eq!(Ask::parse("hide 2-4,9").unwrap(), Ask::Hide([2, 3, 4, 9].into()));
         assert_eq!(Ask::parse("show 2-164").unwrap(), Ask::Show((2..=164).collect()));
         assert!(Ask::parse("hide 9-2").is_err());
+        assert_eq!(
+            Ask::parse("hide-from 89383E7117C95365 149-152").unwrap(),
+            Ask::HideFrom(Fabric::Compressed(0x89383E7117C95365), [149, 150, 151, 152].into())
+        );
+        assert_eq!(Ask::parse("show-to 6 41,106").unwrap(), Ask::ShowTo(Fabric::Index(6), [41, 106].into()));
+        assert!(Ask::parse("hide-from 6").is_err());
+        assert!(Ask::parse("hide-from 0 41").is_err());
+        assert!(Ask::parse("hide-from 89383E7117C9536 41").is_err());
+        assert!(Ask::parse("hide-from 89383E7117C9536Z 41").is_err());
         assert!(Ask::parse("hide 2-").is_err());
     }
 
@@ -240,10 +427,22 @@ mod tests {
     fn the_hidden_set_round_trips_and_an_empty_set_leaves_no_file() {
         let dir = std::env::temp_dir().join(format!("zm-hidden-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        assert!(load(&dir).unwrap().is_empty());
-        store(&dir, &[41, 106].into()).unwrap();
-        assert_eq!(load(&dir).unwrap(), BTreeSet::from([41, 106]));
-        store(&dir, &BTreeSet::new()).unwrap();
+        assert_eq!(load(&dir).unwrap(), Hidden::default());
+        let all = |eps: &[u16]| Hidden { all: eps.iter().copied().collect(), from: Views::new() };
+        store(&dir, &all(&[41, 106])).unwrap();
+        assert_eq!(load(&dir).unwrap(), all(&[41, 106]));
+        // A file from before per-fabric views reads the same.
+        assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap().contains("hidden_from"), false);
+        let both = Hidden { all: [41].into(), from: [(0x89383E7117C95365, [149, 150].into())].into() };
+        store(&dir, &both).unwrap();
+        assert!(std::fs::read_to_string(dir.join(FILE)).unwrap().contains("\"89383E7117C95365\""));
+        assert_eq!(load(&dir).unwrap(), both);
+        let only_views = Hidden { all: BTreeSet::new(), from: both.from.clone() };
+        store(&dir, &only_views).unwrap();
+        assert_eq!(load(&dir).unwrap(), only_views);
+        std::fs::write(dir.join(FILE), b"{\"hidden_from\":{\"1234\":[1]}}").unwrap();
+        assert!(load(&dir).is_err());
+        store(&dir, &Hidden::default()).unwrap();
         assert!(!dir.join(FILE).exists());
         std::fs::write(dir.join(FILE), b"{\"hidden\":[1],\"extra\":2}").unwrap();
         assert!(load(&dir).is_err());
