@@ -87,6 +87,60 @@ pub enum Request {
         cluster: u16,
         target: BindingTarget,
     },
+    /// SONOFF relays' local timer ("inching"): after each switch to the
+    /// opposite of `mode`, the relay returns to `mode` by itself after
+    /// `seconds`. The device acknowledges the setting but cannot report it.
+    SonoffInching {
+        peer: Endpoint,
+        enabled: bool,
+        #[serde(default)]
+        mode: InchingMode,
+        #[serde(default)]
+        seconds: f64,
+    },
+}
+
+/// The state a SONOFF relay's local timer returns it to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InchingMode {
+    #[default]
+    On,
+    Off,
+}
+
+/// SONOFF's (Shenzhen CoolKit) manufacturer code and private cluster.
+pub const SONOFF_MANUFACTURER: u16 = 0x1286;
+pub const SONOFF_CLUSTER: u16 = 0xfc11;
+
+/// The protocolData payload that sets a relay channel's inching timer, as
+/// zigbee-herdsman-converters' `inchingControlSet` builds it: command 0x01,
+/// sub-command 0x17, seven bytes, sequence 0x80, mode (bit 7 enable, bit 0
+/// back-to-ON), channel, time in half seconds (LE), two reserved bytes, and an
+/// XOR check over everything before it.
+pub fn inching_payload(
+    enabled: bool,
+    mode: InchingMode,
+    seconds: f64,
+    channel: u8,
+) -> Result<Vec<u8>> {
+    ensure!(
+        !enabled || (0.5..=3599.5).contains(&seconds),
+        "inching time must be 0.5..3599.5 seconds"
+    );
+    let halves = if enabled {
+        (seconds * 2.0).round() as u16
+    } else {
+        0
+    };
+    let mut p = vec![0x01, 0x17, 0x07, 0x80];
+    p.push(if enabled { 0x80 } else { 0 } | u8::from(mode == InchingMode::On));
+    p.push(channel);
+    p.extend(halves.to_le_bytes());
+    p.extend([0, 0]);
+    let check = p.iter().fold(0, |a, b| a ^ b);
+    p.push(check);
+    Ok(p)
 }
 
 #[derive(Default)]
@@ -242,6 +296,18 @@ impl Request {
             Self::Bindings { ieee } => {
                 ensure!(inventory.peers.contains_key(ieee), "unknown operator peer");
             }
+            Self::SonoffInching {
+                peer,
+                enabled,
+                mode,
+                seconds,
+            } => {
+                ensure!(
+                    inventory.endpoint(*peer)?.servers.contains(&SONOFF_CLUSTER),
+                    "endpoint has no interviewed SONOFF private cluster"
+                );
+                inching_payload(*enabled, *mode, *seconds, 0)?;
+            }
             Self::Bind {
                 source,
                 cluster,
@@ -336,7 +402,8 @@ pub async fn execute(
         Request::GroupList { peer }
         | Request::GroupView { peer, .. }
         | Request::GroupAdd { peer, .. }
-        | Request::GroupRemove { peer, .. } => peer.ieee,
+        | Request::GroupRemove { peer, .. }
+        | Request::SonoffInching { peer, .. } => peer.ieee,
         Request::Bindings { ieee } => *ieee,
         Request::Bind { source, .. } | Request::Unbind { source, .. } => source.ieee,
     };
@@ -371,6 +438,47 @@ pub async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn inching_payload_matches_the_converters() -> Result<()> {
+        // inching_control ENABLE, inching_time 60, inching_mode ON, channel 1:
+        // mode 0x81, 120 half seconds.
+        assert_eq!(
+            inching_payload(true, InchingMode::On, 60.0, 0)?,
+            [
+                0x01,
+                0x17,
+                0x07,
+                0x80,
+                0x81,
+                0x00,
+                0x78,
+                0x00,
+                0x00,
+                0x00,
+                0x01 ^ 0x17 ^ 0x07 ^ 0x80 ^ 0x81 ^ 0x78
+            ]
+        );
+        assert_eq!(
+            inching_payload(true, InchingMode::On, 1200.0, 0)?[6..8],
+            2400u16.to_le_bytes()
+        );
+        let off = inching_payload(false, InchingMode::On, 0.0, 0)?;
+        assert_eq!(off[4], 0x01);
+        assert_eq!(off[6..8], [0, 0]);
+        assert!(inching_payload(true, InchingMode::On, 0.0, 0).is_err());
+        let request: Request = serde_json::from_str(
+            r#"{"operation":"sonoff_inching","peer":{"ieee":"04e3e5fffea6f1fc","endpoint":1},"enabled":true,"seconds":1200}"#,
+        )?;
+        assert!(matches!(
+            request,
+            Request::SonoffInching {
+                enabled: true,
+                mode: InchingMode::On,
+                ..
+            }
+        ));
+        Ok(())
+    }
     #[test]
     fn operator_plan_checks_ids_profiles_and_cluster_direction() -> Result<()> {
         let peer = Endpoint {
@@ -470,6 +578,42 @@ mod tests {
             )
             .is_none()
         );
+        let sonoff = Request::SonoffInching {
+            peer,
+            enabled: true,
+            mode: InchingMode::On,
+            seconds: 1200.0,
+        };
+        assert!(
+            sonoff.validate(&inventory).is_err(),
+            "needs the private cluster"
+        );
+        inventory
+            .peers
+            .get_mut(&peer.ieee)
+            .unwrap()
+            .get_mut(&1)
+            .unwrap()
+            .servers
+            .push(SONOFF_CLUSTER);
+        sonoff.validate(&inventory)?;
+        assert!(
+            Request::SonoffInching {
+                peer,
+                enabled: true,
+                mode: InchingMode::On,
+                seconds: 3600.0
+            }
+            .validate(&inventory)
+            .is_err()
+        );
+        Request::SonoffInching {
+            peer,
+            enabled: false,
+            mode: InchingMode::On,
+            seconds: 0.0,
+        }
+        .validate(&inventory)?;
         for raw in [
             r#"{"operation":"group_list","peer":{"ieee":1,"endpoint":1}}"#,
             r#"{"operation":"bindings","ieee":"0000000000000000"}"#,
