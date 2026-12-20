@@ -78,7 +78,8 @@ impl Session<'_, '_> {
                     )
             })
             .context("administration sequence pool busy")?;
-        body[usize::from(aps.profile != 0)] = seq;
+        let at = sequence_at(aps.profile, &body);
+        body[at] = seq;
         let mut args = vec![0];
         args.extend(target.short().to_le_bytes());
         args.extend(aps.profile.to_le_bytes());
@@ -138,7 +139,7 @@ impl Session<'_, '_> {
                             src: aps.dst,
                             dst: aps.src,
                         })
-                    && msg.body.get(usize::from(aps.profile != 0)) == Some(&seq)
+                    && msg.body.get(sequence_at(aps.profile, msg.body)) == Some(&seq)
                     && accept(msg.body)
                 {
                     return Ok(Some(msg.body.to_vec()));
@@ -347,9 +348,77 @@ impl Session<'_, '_> {
         }
     }
 
+    /// SONOFF's private protocolData command (0xfc11/0x01, manufacturer
+    /// specific). The relay answers with a Default Response.
+    async fn sonoff(
+        &mut self,
+        member: &Member,
+        profile: u16,
+        ep: u8,
+        data: &[u8],
+    ) -> Result<Option<Vec<u8>>> {
+        let mut bytes = Vec::new();
+        Frame {
+            header: Header {
+                frame_type: FrameType::ClusterSpecific,
+                direction: Direction::ClientToServer,
+                manufacturer: Some(SONOFF_MANUFACTURER),
+                disable_default_response: false,
+                sequence: 0,
+                command_id: 0x01,
+            },
+            payload: data,
+        }
+        .encode_into(&mut bytes);
+        let aps = Aps {
+            profile,
+            cluster: SONOFF_CLUSTER,
+            src: crate::interview::client_endpoint(SONOFF_CLUSTER),
+            dst: ep,
+        };
+        self.transfer(member, aps, bytes, true, |b| {
+            let Ok(frame) = Frame::decode(b) else { return false };
+            frame.header.direction == Direction::ServerToClient
+                && frame.header.general_command() == Some(GeneralCommand::DefaultResponse)
+                && matches!(Payload::decode(frame), Ok(Payload::DefaultResponse(r)) if r.command_id == 0x01)
+        })
+        .await
+    }
+
     pub(super) async fn execute(&mut self, request: &Request) -> Result<Response> {
         let member = self.source.clone();
         match request {
+            Request::SonoffInching {
+                peer,
+                enabled,
+                mode,
+                seconds,
+            } => {
+                let d = self.descriptor(&member, peer.endpoint).await?;
+                ensure!(
+                    d.servers.contains(&SONOFF_CLUSTER),
+                    "current endpoint has no SONOFF private cluster"
+                );
+                let data = inching_payload(*enabled, *mode, *seconds, 0)?;
+                let sent = self.sonoff(&member, d.profile, peer.endpoint, &data).await;
+                Ok(match mutation_status(sent, false)? {
+                    Mutation::Accepted => Response {
+                        outcome: Outcome::Acknowledged,
+                        device_status: Some(0),
+                        detail:
+                            "Device acknowledged; it cannot report its inching setting, so test it"
+                                .into(),
+                        data: json!({"enabled": enabled, "mode": mode, "seconds": seconds}),
+                    },
+                    Mutation::Rejected(s) => Response::rejected(s),
+                    Mutation::Unknown(reason) => Response {
+                        outcome: Outcome::Indeterminate,
+                        device_status: None,
+                        detail: reason,
+                        data: Value::Null,
+                    },
+                })
+            }
             Request::Bindings { .. } => match self.bindings(&member).await? {
                 Ok(rows) => Ok(Response::read(json!({"bindings":rows}))),
                 Err(s) => Ok(Response::rejected(s)),
@@ -503,6 +572,16 @@ impl Session<'_, '_> {
                 Ok(finish(status, readback))
             }
         }
+    }
+}
+
+/// Where a frame's transaction sequence number sits: ZDO's first byte, or
+/// ZCL's after the frame control and any manufacturer code.
+fn sequence_at(profile: u16, body: &[u8]) -> usize {
+    match profile {
+        0 => 0,
+        _ if body.first().is_some_and(|fc| fc & 0x04 != 0) => 3,
+        _ => 1,
     }
 }
 

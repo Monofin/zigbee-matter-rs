@@ -42,6 +42,7 @@ Cluster IDs and group IDs are JSON numbers. Unknown fields are refused.
 | `bindings` | `ieee` | Read the device's whole binding table, paged |
 | `bind` | `source`, `cluster`, `target` | Add a binding, then read the table back |
 | `unbind` | `source`, `cluster`, `target` | Remove a binding, then read the table back |
+| `sonoff_inching` | `peer`, `enabled`, optional `mode` (`on`, the default, or `off`), `seconds` (0.5 to 3599.5 when enabled) | Set a SONOFF relay's local timer: after each switch away from `mode`, the relay returns to `mode` by itself after `seconds`. Acknowledged only: the relay cannot report the setting, so test it |
 
 `peer` and `source` are `{ "ieee": …, "endpoint": … }`. A binding `target` is
 one of `{ "kind": "coordinator" }`, `{ "kind": "group", "group": … }` or
@@ -53,6 +54,9 @@ Only peers with a completed interview listed in the manifest's sources or
 `service_interviews` can be addressed. The plan is checked against those
 interviews before the radio opens:
 
+- `sonoff_inching` needs SONOFF's private cluster (`0xfc11`) on that endpoint.
+  It sends the same `protocolData` command as zigbee-herdsman-converters'
+  `inching_control_set`, manufacturer code `0x1286`.
 - Group operations need an interviewed Groups server on that endpoint. Devices
   with a Door Lock cluster are refused, because their group administration
   needs a separate security policy.
