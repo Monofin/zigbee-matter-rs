@@ -164,6 +164,8 @@ pub(crate) struct ReadOutcome {
 pub(crate) enum Finished {
     Command(Outcome),
     Read(ReadOutcome),
+    /// Work that reports its own outcome, such as an operator's parameter write.
+    Task,
 }
 
 type Command = Pin<Box<dyn Future<Output = Finished>>>;
@@ -219,6 +221,16 @@ pub(crate) fn start_read(read: impl Future<Output = ReadOutcome> + 'static) {
         hub.reads += 1;
         hub.in_flight.push(Box::pin(async move { Finished::Read(read.await) }));
     });
+    wake();
+}
+
+/// Start work that reports its own outcome and needs nothing from the radio
+/// loop when it finishes.
+pub(crate) fn start_task(task: impl Future<Output = ()> + 'static) {
+    with(|hub| hub.in_flight.push(Box::pin(async move {
+        task.await;
+        Finished::Task
+    })));
     wake();
 }
 

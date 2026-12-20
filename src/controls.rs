@@ -205,14 +205,24 @@ pub(crate) fn answers(
         && r.destination == 1
         && r.profile == 0x0104
         && r.cluster == cluster
-        && let [control, tsn, cmd, payload @ ..] = r.body.as_slice()
-        && control & 0xef == 0x08
-        && *tsn == token
-        && *cmd == response
+        && let Some((control, tsn, cmd, payload)) = split_header(&r.body)
+        && control & 0xeb == 0x08
+        && tsn == token
+        && cmd == response
     {
         Some(payload)
     } else {
         None
+    }
+}
+
+/// A ZCL frame's control, sequence number, command and payload, past any
+/// manufacturer code.
+fn split_header(body: &[u8]) -> Option<(u8, u8, u8, &[u8])> {
+    match body {
+        [control, _, _, tsn, cmd, payload @ ..] if control & 0x04 != 0 => Some((*control, *tsn, *cmd, payload)),
+        [control, tsn, cmd, payload @ ..] if control & 0x04 == 0 => Some((*control, *tsn, *cmd, payload)),
+        _ => None,
     }
 }
 

@@ -9,9 +9,9 @@ members = ["crates/ember-coordinator", "crates/zigbee-services", "crates/matter-
 resolver = "3"
 
 [workspace.dependencies]
-zigbee-zcl = { git = "https://github.com/Monofin/zigbee-bridge-rs", rev = "2756abcec6aa00ebf08bb1b579ade94ad6b977e4" }
-zigbee-devices = { git = "https://github.com/Monofin/zigbee-bridge-rs", rev = "2756abcec6aa00ebf08bb1b579ade94ad6b977e4" }
-zigbee-catalogue = { git = "https://github.com/Monofin/zigbee-bridge-rs", rev = "2756abcec6aa00ebf08bb1b579ade94ad6b977e4" }
+zigbee-zcl = { git = "https://github.com/Monofin/zigbee-bridge-rs", rev = "8d91ff9df433ddefea1886b15edfa6200ba34b5a" }
+zigbee-devices = { git = "https://github.com/Monofin/zigbee-bridge-rs", rev = "8d91ff9df433ddefea1886b15edfa6200ba34b5a" }
+zigbee-catalogue = { git = "https://github.com/Monofin/zigbee-bridge-rs", rev = "8d91ff9df433ddefea1886b15edfa6200ba34b5a" }
 
 [dependencies]
 # The bridge's Matter side: the endpoint interface (crates/matter-api),
