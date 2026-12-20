@@ -29,6 +29,7 @@ mod observed;
 mod operator;
 mod ota_admin;
 mod pairing;
+mod parameters;
 mod pipeline;
 mod refresh;
 mod sources;
@@ -367,6 +368,9 @@ Usage: zigbee-matter STATE_DIR
        zigbee-matter --matter-stats [--history [HOURS]] STATE_DIR
        zigbee-matter --log MODULE=LEVEL|MODULE=default STATE_DIR
        zigbee-matter --devices list|hide EPS|show EPS STATE_DIR   (EPS: 41,106 or 2-164)
+       zigbee-matter --config list STATE_DIR
+       zigbee-matter --config get|read DEVICE [NAME] STATE_DIR   (DEVICE: Matter endpoint or IEEE)
+       zigbee-matter --config set DEVICE NAME VALUE STATE_DIR
        zigbee-matter --adopt CANDIDATES STATE_DIR
        zigbee-matter --check-config STATE_DIR
        zigbee-matter --check-restore BACKUP_DIR
@@ -386,7 +390,7 @@ async fn main() -> Result<()> {
     // See `logging::DEFAULT`; RUST_LOG still overrides.
     logging::init();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if pairing::stats_cli(&args)? {
+    if pairing::stats_cli(&args)? || pairing::config_cli(&args)? {
         return Ok(());
     }
     if let [flag, dir] = args.as_slice()
@@ -699,6 +703,8 @@ async fn main() -> Result<()> {
         // After a live inventory change: its endpoints, and startup reads the
         // previous pass had not made yet.
         let mut reloaded: Option<Reloaded> = None;
+        // Device settings heard and writes in progress, across live inventory changes.
+        let parameter_values = parameters::Shared::default();
         let result = loop {
         let pass: Result<Option<Next>> = async {
         let (sources, routes) = (&current.0, &current.1);
@@ -899,6 +905,7 @@ async fn main() -> Result<()> {
                     eprintln!("{name}({ieee:016x}) rejoined the network; its values stand");
                     continue;
                 }
+                parameters::retire(&parameter_values, ieee);
                 routes.tuya.reset(ieee);
                 routes.motion.reset(ieee, at);
                 tx.send_modify(|s| latest.borrow_mut().invalidate(s, endpoints.iter().copied(), at));
@@ -990,6 +997,9 @@ async fn main() -> Result<()> {
         };
         // Responses to pipelined commands go back to their command.
         let mut handle = |report: &device_reports::Report| -> Result<()> {
+            // Settings ride along on every frame: values, Tuya write
+            // confirmations, and what was held for a sleeping device.
+            parameters::heard(&routes.parameters, &parameter_values, report);
             if pipeline::deliver(report) {
                 return Ok(());
             }
@@ -1351,6 +1361,7 @@ async fn main() -> Result<()> {
                                 _ = std::future::ready(()), if mesh_ready => Some(refresh::Work::Mesh),
                                 asked = pair_requests.recv(), if pair_listening && inventory_asked.is_none() => {
                                     match asked {
+                                        Some(asker) if asker.1 == pairing::Kind::Config => parameters::answer(&routes.parameters, &parameter_values, asker, &|ieee| alive.borrow().receiver_on(ieee)),
                                         Some(asker) if matches!(asker.1, pairing::Kind::Inventory(_)) => inventory_asked = Some(asker),
                                         Some(asker) if asker.1 != pairing::Kind::Pair => mesh_asked = Some(asker),
                                         Some(asker) => pair_asked = Some(asker),
@@ -2030,6 +2041,7 @@ async fn main() -> Result<()> {
                             let freed = match &finished {
                                 pipeline::Finished::Command(o) => o.ieee,
                                 pipeline::Finished::Read(r) => Some(r.ieee),
+                                pipeline::Finished::Task => None,
                             };
                             if let Some(ieee) = freed {
                                 busy.remove(&ieee);
@@ -2076,6 +2088,7 @@ async fn main() -> Result<()> {
                                         }
                                     });
                                 }
+                                pipeline::Finished::Task => {}
                             }
                         }
                     }

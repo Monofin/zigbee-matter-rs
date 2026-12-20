@@ -207,6 +207,10 @@ impl Alive {
             self.unanswered.insert(ieee);
         }
     }
+    /// Whether the peer's radio stays on when idle, once the network has said.
+    pub fn receiver_on(&self, ieee: u64) -> Option<bool> {
+        self.receiver.get(&ieee).map(|r| matches!(r, Receiver::On))
+    }
     /// A router listed the peer as its child, with the receiver-on-when-idle
     /// capability the peer gave it. Settles what a Node Descriptor would and
     /// stops asking for one; an answer the peer itself gave is kept.

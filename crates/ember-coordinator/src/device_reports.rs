@@ -863,7 +863,10 @@ impl Member {
                 radio.application_sequence_free(&self.0, 0x0104, cluster, (1, endpoint), *seq)
             })
             .ok_or_else(|| anyhow::anyhow!("ZCL sequence pool busy"))?;
-        payload[1] = seq;
+        // A manufacturer-specific frame carries its code before the sequence number.
+        let at = if payload[0] & 0x04 != 0 { 3 } else { 1 };
+        ensure!(payload.len() > at + 1, "missing ZCL header");
+        payload[at] = seq;
         let mut args = vec![0];
         args.extend(self.0.short().to_le_bytes());
         args.extend(0x0104_u16.to_le_bytes());

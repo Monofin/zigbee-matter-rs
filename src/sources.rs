@@ -71,6 +71,8 @@ pub struct Routes {
     routes: BTreeMap<(u64, u8, u16), u16>,
     wanted: BTreeSet<(u8, u16)>,
     profiles: BTreeMap<(u64, u8), u16>,
+    /// Devices whose settings `--config` reads and sets.
+    pub parameters: std::rc::Rc<crate::parameters::Peers>,
 }
 impl Routes {
     pub fn new(sources: &[Source], dir: &std::path::Path) -> Result<Self> {
@@ -98,6 +100,7 @@ impl Routes {
         let mut covers = BTreeMap::new();
         let mut level_quirks = BTreeMap::new();
         let mut meters = BTreeMap::new();
+        let mut parameters = crate::parameters::Peers::default();
         let mut power = BTreeMap::new();
         let mut buttons = BTreeMap::new();
         let mut kinds = BTreeMap::new();
@@ -258,6 +261,19 @@ impl Routes {
                 }
                 let maker = descriptor.manufacturer.as_deref().unwrap_or_default();
                 let model = descriptor.model.as_deref().unwrap_or_default();
+                parameters.add(
+                    ieee,
+                    s.matter_endpoint,
+                    maker,
+                    model,
+                    descriptor.endpoints.iter().map(|e| {
+                        (e.id, e.servers.iter().flatten().copied().collect())
+                    }),
+                    report.entries.iter().rev().find_map(|entry| match entry.observation {
+                        Observation::ReceiverOnWhenIdle { enabled } => Some(enabled),
+                        _ => None,
+                    }),
+                )?;
                 features
                     .names
                     .entry(s.matter_endpoint)
@@ -915,6 +931,8 @@ impl Routes {
                 )),
             "\"emulate_lighting\" applies to lights"
         );
+        // Answers and reports of the settings `--config` shows.
+        wanted.extend(parameters.interest());
         Ok(Self {
             motion,
             tuya,
@@ -941,6 +959,7 @@ impl Routes {
             covers,
             power,
             profiles,
+            parameters: std::rc::Rc::new(parameters),
         })
     }
     pub fn meter_report(

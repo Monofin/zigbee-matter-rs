@@ -26,6 +26,8 @@ const STATS: &str = "stats";
 const HISTORY: &str = "history";
 const LOG: &str = "log";
 const DEVICES: &str = "devices";
+/// A device parameter request: the word, a space and one JSON object.
+const CONFIG: &str = "config";
 /// The largest inventory plan the socket takes.
 const MAX_PLAN: u64 = 1 << 20;
 /// The longest request line read, newline included. A line that does not
@@ -45,6 +47,8 @@ pub enum Kind {
     Crawl,
     /// List the inventory, or preview or apply a plan.
     Inventory(Inventory),
+    /// List, read or set device parameters; the request is in the bytes.
+    Config,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +66,10 @@ impl Request {
         }
         // The operator may have gone; the session still runs to its end.
         let _ = self.0.send(line);
+    }
+    /// Where further lines for this operator go, for work that outlives the request.
+    pub fn replier(&self) -> mpsc::UnboundedSender<String> {
+        self.0.clone()
     }
     pub fn paired(&self, line: impl std::fmt::Display) {
         self.say(format!("{SUCCESS}{line}"));
@@ -111,7 +119,12 @@ pub fn listen(dir: &Path) -> Result<mpsc::Receiver<Request>> {
                     let _ = write.write_all(text.as_bytes()).await;
                     return;
                 }
+                let mut plan = Vec::new();
                 let kind = match line.trim() {
+                    config if config.starts_with(CONFIG) && config[CONFIG.len()..].starts_with(' ') => {
+                        plan = config[CONFIG.len()..].trim().as_bytes().to_vec();
+                        Kind::Config
+                    }
                     REQUEST => Kind::Pair,
                     MESH => Kind::Mesh,
                     CRAWL => Kind::Crawl,
@@ -124,7 +137,6 @@ pub fn listen(dir: &Path) -> Result<mpsc::Receiver<Request>> {
                     }
                 };
                 // A plan follows its request line, up to the end of the stream.
-                let mut plan = Vec::new();
                 if matches!(kind, Kind::Inventory(Inventory::Preview | Inventory::Apply)) {
                     match (&mut read).take(MAX_PLAN + 1).read_to_end(&mut plan).await {
                         Ok(n) if n as u64 <= MAX_PLAN => {}
@@ -201,6 +213,43 @@ pub fn stats_cli(args: &[std::ffi::OsString]) -> Result<bool> {
         ensure!(!line.starts_with("FAILED"), "{line}");
         println!("{line}");
     }
+    Ok(true)
+}
+
+/// `--config list STATE_DIR`, `--config get DEVICE [NAME] STATE_DIR`,
+/// `--config read DEVICE [NAME] STATE_DIR` and `--config set DEVICE NAME VALUE
+/// STATE_DIR`: ask the running bridge about device parameters. DEVICE is a
+/// Matter endpoint or an IEEE address. VALUE is JSON (`4.5`, `true`,
+/// `"high"`); a bare word is taken as a string. Prints the bridge's lines and
+/// waits for the device's answer; returns false for any other arguments.
+pub fn config_cli(args: &[std::ffi::OsString]) -> Result<bool> {
+    let args: Vec<&str> = args.iter().map(|a| a.to_str().unwrap_or("")).collect();
+    let (request, dir) = match args.as_slice() {
+        ["--config", "list", dir] => (serde_json::json!({"op": "list"}), dir),
+        ["--config", op @ ("get" | "read"), device, dir] => (serde_json::json!({"op": op, "device": device}), dir),
+        ["--config", op @ ("get" | "read"), device, name, dir] => {
+            (serde_json::json!({"op": op, "device": device, "name": name}), dir)
+        }
+        ["--config", "set", device, name, value, dir] => {
+            let value: serde_json::Value =
+                serde_json::from_str(value).unwrap_or_else(|_| serde_json::Value::String((*value).to_owned()));
+            (serde_json::json!({"op": "set", "device": device, "name": name, "value": value}), dir)
+        }
+        _ => return Ok(false),
+    };
+    let path = Path::new(dir).join(SOCKET);
+    let mut stream = std::os::unix::net::UnixStream::connect(&path)
+        .with_context(|| format!("no running bridge is listening on {}", path.display()))?;
+    stream.write_all(format!("{CONFIG} {request}\n").as_bytes())?;
+    let mut failed = None;
+    for line in BufReader::new(stream).lines() {
+        let line = line?;
+        println!("{line}");
+        if line.starts_with("FAILED") {
+            failed = Some(line);
+        }
+    }
+    ensure!(failed.is_none(), "{}", failed.unwrap_or_default());
     Ok(true)
 }
 

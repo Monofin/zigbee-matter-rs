@@ -1438,7 +1438,7 @@ dependencies = [
 [[package]]
 name = "zigbee-catalogue"
 version = "0.1.0"
-source = "git+https://github.com/Monofin/zigbee-bridge-rs?rev=2756abcec6aa00ebf08bb1b579ade94ad6b977e4#2756abcec6aa00ebf08bb1b579ade94ad6b977e4"
+source = "git+https://github.com/Monofin/zigbee-bridge-rs?rev=8d91ff9df433ddefea1886b15edfa6200ba34b5a#8d91ff9df433ddefea1886b15edfa6200ba34b5a"
 dependencies = [
  "anyhow",
  "redb",
@@ -1450,7 +1450,7 @@ dependencies = [
 [[package]]
 name = "zigbee-devices"
 version = "0.1.0"
-source = "git+https://github.com/Monofin/zigbee-bridge-rs?rev=2756abcec6aa00ebf08bb1b579ade94ad6b977e4#2756abcec6aa00ebf08bb1b579ade94ad6b977e4"
+source = "git+https://github.com/Monofin/zigbee-bridge-rs?rev=8d91ff9df433ddefea1886b15edfa6200ba34b5a#8d91ff9df433ddefea1886b15edfa6200ba34b5a"
 dependencies = [
  "anyhow",
  "serde",
@@ -1492,7 +1492,7 @@ dependencies = [
 [[package]]
 name = "zigbee-zcl"
 version = "0.1.0"
-source = "git+https://github.com/Monofin/zigbee-bridge-rs?rev=2756abcec6aa00ebf08bb1b579ade94ad6b977e4#2756abcec6aa00ebf08bb1b579ade94ad6b977e4"
+source = "git+https://github.com/Monofin/zigbee-bridge-rs?rev=8d91ff9df433ddefea1886b15edfa6200ba34b5a#8d91ff9df433ddefea1886b15edfa6200ba34b5a"
 
 [[package]]
 name = "zmij"
