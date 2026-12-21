@@ -308,27 +308,25 @@ async fn apply_live(
     let next = read_manifest(dir)
         .and_then(|bytes| validate(dir, &bytes, false))
         .map_err(refused)?;
-    let (reply, answer) = tokio::sync::oneshot::channel();
-    let update = matter_frontend::Update {
+    let full = matter_frontend::Update {
         kinds: next.routes.kinds.clone(),
         features: next.routes.features.clone(),
         // A new device type gets a new endpoint ID: see docs/INVENTORY.md.
         same_id_reshape: false,
     };
-    // Hidden endpoints stay hidden (see visibility.rs).
-    let full = update.clone();
-    let update = visibility::for_inventory(&full);
-    updates
-        .send((update, reply))
-        .await
-        .map_err(|_| anyhow::anyhow!("the Matter server has stopped"))
-        .map_err(refused)?;
-    let applied = answer
-        .await
-        .map_err(|_| anyhow::anyhow!("the Matter server has stopped"))
-        .and_then(|result| result)
-        .map_err(refused)?;
-    if let Err(e) = visibility::inventory_applied(full) {
+    // Hidden endpoints stay hidden (see visibility.rs), and no operator
+    // hide or show runs while the change is applied.
+    let (applied, stored) = visibility::change_inventory(full, async |update| {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        updates
+            .send((update, reply))
+            .await
+            .map_err(|_| anyhow::anyhow!("the Matter server has stopped"))?;
+        answer.await.map_err(|_| anyhow::anyhow!("the Matter server has stopped"))?
+    })
+    .await
+    .map_err(refused)?;
+    if let Err(e) = stored {
         asker.say(format!("hidden.json could not be updated: {e:#}"));
     }
     for line in serde_json::to_string_pretty(&summary)?.lines() {

@@ -145,9 +145,30 @@ pub fn serve(dir: &Path, updates: Sender<(Update, Reply)>, full: Update, hidden:
     *STATE.lock().unwrap() = Some(State { dir: dir.to_owned(), updates, full, hidden });
 }
 
+/// Held by whatever changes the served composition or the hidden sets: a
+/// live inventory change for the whole of it, an operator's hide or show
+/// for the whole of theirs. They wait their turn here, a live inventory
+/// change without blocking the thread the Matter server runs on, so the
+/// server answers whichever goes first. (Before, a hide holding [`STATE`]
+/// while it waited for the server, and an inventory change taking [`STATE`]
+/// on the server's own thread, stopped the bridge for good.)
+pub static COMPOSITION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Applies a live inventory change whose composition is `full`: `apply`
+/// gets it less the hidden endpoints and has the server take it. Returns
+/// what the server applied and whether hidden.json kept up.
+pub async fn change_inventory(
+    full: Update,
+    apply: impl AsyncFnOnce(Update) -> Result<Applied>,
+) -> Result<(Applied, Result<()>)> {
+    let _composition = COMPOSITION.lock().await;
+    let applied = apply(for_inventory(&full)).await?;
+    Ok((applied, inventory_applied(full)))
+}
+
 /// The update an inventory change to `full` sends: `full` less the hidden
 /// endpoints.
-pub fn for_inventory(full: &Update) -> Update {
+fn for_inventory(full: &Update) -> Update {
     match STATE.lock().unwrap().as_ref() {
         Some(s) => shown(full, &s.hidden.all),
         None => full.clone(),
@@ -156,7 +177,7 @@ pub fn for_inventory(full: &Update) -> Update {
 
 /// The inventory change to `full` was applied. Hidden endpoints it retired
 /// leave the hidden set.
-pub fn inventory_applied(full: Update) -> Result<()> {
+fn inventory_applied(full: Update) -> Result<()> {
     let mut guard = STATE.lock().unwrap();
     let Some(s) = guard.as_mut() else {
         return Ok(());
@@ -299,6 +320,8 @@ impl Ask {
 /// Carry out `ask`. Blocks until the Matter server has applied a change:
 /// call it off the bridge's own thread.
 pub fn ask(ask: &Ask) -> Result<Vec<String>> {
+    // Called off the server's thread (pairing.rs), so it may block here.
+    let _composition = if *ask == Ask::List { None } else { Some(COMPOSITION.blocking_lock()) };
     let (eps, hide) = match ask {
         Ask::List => {
             let guard = STATE.lock().unwrap();
@@ -569,6 +592,69 @@ mod tests {
     fn a_refused_fabric_shows_in_the_list() {
         let lines = fabric_lines(&[fabric(1, HOME, &[41], Some("saving the node's state: disk full"))]);
         assert!(lines[0].ends_with("hidden {41} (NOT APPLIED: the node refused it: saving the node's state: disk full)"), "{}", lines[0]);
+    }
+
+    /// The only test that touches STATE. A hide waits on the server while a
+    /// live inventory change starts on the server's own (single) thread:
+    /// both must finish. Before COMPOSITION the inventory change blocked that
+    /// thread on STATE, the server never answered the hide, and the bridge
+    /// stopped for good; the watchdog turns that into a failure, not a hang.
+    #[test]
+    fn a_hide_and_a_live_inventory_change_at_once_both_finish() {
+        let dir = std::env::temp_dir().join(format!("zm-hide-inventory-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let kinds = |eps: &[u16]| -> BTreeMap<u16, Kind> { eps.iter().map(|&ep| (ep, Kind::Outlet)).collect() };
+        let full = Update { kinds: kinds(&[41, 106]), features: Default::default(), same_id_reshape: false };
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let run_dir = dir.clone();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+            let served = rt.block_on(async move {
+                let (updates, mut server_rx) = tokio::sync::mpsc::channel::<(Update, Reply)>(4);
+                serve(&run_dir, updates.clone(), full, Hidden::default());
+                let first_heard = std::sync::Arc::new(tokio::sync::Notify::new());
+                let heard = first_heard.clone();
+                // The server: answers each update, the first only after the
+                // inventory change below has started.
+                let server = tokio::spawn(async move {
+                    let mut served = Vec::new();
+                    while let Some((update, reply)) = server_rx.recv().await {
+                        if served.is_empty() {
+                            heard.notify_one();
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        }
+                        served.push(update.kinds.keys().copied().collect::<Vec<u16>>());
+                        let _ = reply.send(Ok(Applied::default()));
+                        if served.len() == 2 {
+                            break;
+                        }
+                    }
+                    served
+                });
+                let hide = tokio::task::spawn_blocking(|| ask(&Ask::Hide([41].into())));
+                first_heard.notified().await;
+                // The hide is waiting on the server now.
+                let next = Update { kinds: kinds(&[41, 106, 7]), features: Default::default(), same_id_reshape: false };
+                let (applied, stored) = change_inventory(next, async |update| {
+                    let (reply, answer) = tokio::sync::oneshot::channel();
+                    updates.send((update, reply)).await.unwrap();
+                    answer.await.unwrap()
+                })
+                .await
+                .unwrap();
+                stored.unwrap();
+                let _ = applied;
+                hide.await.unwrap().unwrap();
+                server.await.unwrap()
+            });
+            let _ = done_tx.send(served);
+        });
+        let served = done_rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the bridge stopped: hide and inventory change deadlocked");
+        // The hide went first, and the inventory change kept 41 hidden.
+        assert_eq!(served, vec![vec![106], vec![7, 106]]);
+        assert_eq!(load(&dir).unwrap().all, BTreeSet::from([41]));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
