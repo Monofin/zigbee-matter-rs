@@ -41,7 +41,9 @@ pub struct Peer {
     /// recorded it; a sleepy device takes a frame only just after it has sent
     /// one. What the running bridge has since learnt comes first.
     pub listening: Option<bool>,
-    device: Device,
+    /// The parameter table's entry, when it knows the device. Every
+    /// interviewed device is listed, so its reporting can be configured.
+    device: Option<Device>,
 }
 
 /// The configurable devices, by IEEE address.
@@ -64,14 +66,11 @@ impl Peers {
             peer.matter_endpoints.insert(matter_endpoint);
             return Ok(());
         }
-        let table = Table::builtin()?;
-        let Some(device) = table.device(manufacturer, model) else {
-            return Ok(());
-        };
+        let device = Table::builtin()?.device(manufacturer, model);
         self.0.insert(
             ieee,
             Peer {
-                label: device.label(),
+                label: device.as_ref().and_then(Device::label),
                 manufacturer: manufacturer.to_owned(),
                 model: model.to_owned(),
                 endpoints: endpoints.into_iter().collect(),
@@ -89,7 +88,7 @@ impl Peers {
     pub fn interest(&self) -> BTreeSet<(u8, u16)> {
         let mut out = BTreeSet::new();
         for peer in self.0.values() {
-            for p in peer.device.parameters() {
+            for p in peer.parameters() {
                 match p.write.as_ref().map(|w| &w.address) {
                     Some(Address::TuyaDp { .. }) => {
                         out.extend(peer.endpoints.iter().filter(|(_, s)| s.contains(&TUYA_CLUSTER)).map(|(&ep, _)| (ep, TUYA_CLUSTER)));
@@ -120,6 +119,12 @@ impl Peers {
 }
 
 impl Peer {
+    fn parameters(&self) -> impl Iterator<Item = &'static Parameter> + '_ {
+        self.device.iter().flat_map(Device::parameters)
+    }
+    fn parameter(&self, name: &str) -> Option<&'static Parameter> {
+        self.device.as_ref()?.parameter(name)
+    }
     /// The endpoint a parameter lives on: its own, if the device has it, else
     /// the first with the cluster.
     fn endpoint_for(&self, p: &Parameter) -> Option<u8> {
@@ -166,6 +171,8 @@ pub struct Live {
     writes: Vec<Write>,
     /// Reads asked for sleepy devices, run when the device is next heard.
     held_reads: BTreeMap<u64, Vec<(Option<String>, Option<UnboundedSender<String>>)>>,
+    /// Reporting reads and changes asked for sleepy devices.
+    held_reporting: BTreeMap<u64, Vec<(Reporting, Option<UnboundedSender<String>>)>>,
 }
 
 pub type Shared = Rc<RefCell<Live>>;
@@ -184,6 +191,139 @@ pub enum Ask {
     Get { device: String, name: Option<String> },
     Read { device: String, name: Option<String> },
     Set { device: String, name: String, value: Json },
+    /// Read one attribute's reporting configuration, or, with `minimum` and
+    /// `maximum`, change it and read it back.
+    Reporting {
+        device: String,
+        cluster: u16,
+        attribute: u16,
+        #[serde(default)]
+        minimum: Option<u16>,
+        #[serde(default)]
+        maximum: Option<u16>,
+        /// In the attribute's own units, as on the wire: 20 is 0.2 °C for
+        /// Temperature Measurement. Only for analog (numeric) attributes.
+        #[serde(default)]
+        change: Option<f64>,
+    },
+}
+
+/// One reporting request, checked and encoded before anything is sent.
+#[derive(Clone, Debug, PartialEq)]
+struct Reporting {
+    endpoint: u8,
+    cluster: u16,
+    attribute: u16,
+    /// The Configure Reporting record, when the request changes it.
+    configure: Option<(u8, u16, u16, Option<Vec<u8>>)>,
+}
+
+/// The wire bytes of a reportable change of type `ty`.
+fn change_bytes(ty: u8, change: Option<f64>) -> Result<Option<Vec<u8>>> {
+    let analog = matches!(ty, 0x20..=0x2f | 0x38..=0x3a | 0xe0..=0xe2);
+    let Some(change) = change else {
+        ensure!(!analog, "a numeric attribute needs a reportable change");
+        return Ok(None);
+    };
+    ensure!(analog, "type {ty:#04x} is not numeric, so it takes no reportable change");
+    ensure!(change.is_finite() && change >= 0.0, "the reportable change must be zero or more");
+    Ok(Some(match ty {
+        0x39 => (change as f32).to_le_bytes().to_vec(),
+        0x3a => change.to_le_bytes().to_vec(),
+        0x38 => bail!("semi-precision changes are not supported"),
+        _ => {
+            ensure!(change.fract() == 0.0, "an integer attribute's reportable change is a whole number");
+            let width = if ty >= 0xe0 { 4 } else { usize::from(ty & 7) + 1 };
+            let bits = 8 * width as u32 - u32::from((0x28..=0x2f).contains(&ty));
+            ensure!(change < 2f64.powi(bits as i32), "{change} does not fit the attribute's type {ty:#04x}");
+            (change as u64).to_le_bytes()[..width].to_vec()
+        }
+    }))
+}
+
+impl Reporting {
+    fn new(peer: &Peer, cluster: u16, attribute: u16, minimum: Option<u16>, maximum: Option<u16>, change: Option<f64>) -> Result<Self> {
+        let endpoint = peer
+            .endpoints
+            .iter()
+            .find(|(_, s)| s.contains(&cluster))
+            .map(|(&e, _)| e)
+            .with_context(|| format!("the device has no {cluster:#06x} server"))?;
+        let configure = match (minimum, maximum) {
+            (None, None) => {
+                ensure!(change.is_none(), "a reportable change needs a minimum and maximum interval");
+                None
+            }
+            (Some(min), Some(max)) => {
+                let ty = zigbee_zcl::standard_attributes::wire_type(cluster, attribute)
+                    .with_context(|| format!("attribute {attribute:#06x} of cluster {cluster:#06x} is not a standard attribute with a known type"))?;
+                // 0xffff maximum turns reporting off; otherwise the minimum may not exceed it (0 = no periodic report).
+                ensure!(max == 0xffff || max == 0 || min <= max, "the minimum interval is above the maximum");
+                Some((ty, min, max, change_bytes(ty, change)?))
+            }
+            _ => bail!("give both the minimum and the maximum interval"),
+        };
+        Ok(Self { endpoint, cluster, attribute, configure })
+    }
+}
+
+/// A Reporting Configuration record as one JSON line.
+fn reporting_line(cluster: u16, row: &zigbee_zcl::reporting::ReportingResult<'_>) -> Json {
+    use zigbee_zcl::reporting::{Configuration, ReportingResult};
+    match row {
+        ReportingResult::Success(r) => match &r.configuration {
+            Configuration::Reported { data_type, minimum, maximum, change } => json!({
+                "cluster": cluster, "attribute": r.id, "data_type": data_type.id(),
+                "minimum": minimum, "maximum": maximum,
+                "change": change.as_ref().and_then(|v| number(v.data_type().id(), v.as_bytes())),
+            }),
+            Configuration::Received { timeout } => json!({"cluster": cluster, "attribute": r.id, "timeout": timeout}),
+        },
+        // 0x8b NOT_FOUND: nothing configured, the device's own default applies.
+        ReportingResult::Error(e) => json!({"cluster": cluster, "attribute": e.key.id, "status": format!("{:#04x}", e.status.get())}),
+    }
+}
+
+/// A numeric wire value.
+fn number(ty: u8, bytes: &[u8]) -> Option<f64> {
+    match (ty, bytes.len()) {
+        (0x39, 4) => Some(f64::from(f32::from_le_bytes(bytes.try_into().ok()?))),
+        (0x3a, 8) => Some(f64::from_le_bytes(bytes.try_into().ok()?)),
+        (0x38, _) | (_, 0) | (_, 9..) => None,
+        (_, width) => {
+            let mut buf = [0u8; 8];
+            buf[..width].copy_from_slice(bytes);
+            let raw = i64::from_le_bytes(buf);
+            let shift = 64 - 8 * width as u32;
+            Some(if (0x28..=0x2f).contains(&ty) { ((raw << shift) >> shift) as f64 } else { raw as f64 })
+        }
+    }
+}
+
+fn general_frame(payload: zigbee_zcl::foundation::Payload<'_>) -> Result<Vec<u8>> {
+    use zigbee_zcl::{Direction, Frame, FrameType, Header};
+    let bytes = payload.encode().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let mut frame = Vec::new();
+    Frame {
+        header: Header {
+            frame_type: FrameType::General,
+            manufacturer: None,
+            direction: Direction::ClientToServer,
+            disable_default_response: false,
+            sequence: 0,
+            command_id: payload.command() as u8,
+        },
+        payload: &bytes,
+    }
+    .encode_into(&mut frame);
+    Ok(frame)
+}
+
+/// A general response frame rebuilt around the payload the pipeline returns.
+fn response_frame(command: u8, payload: &[u8]) -> Vec<u8> {
+    let mut full = vec![0x18, 0, command];
+    full.extend_from_slice(payload);
+    full
 }
 
 /// Answer a `--config` request from the bridge's socket.
@@ -214,7 +354,7 @@ pub fn ask(peers: &Rc<Peers>, live: &Shared, ask: Ask, asker: UnboundedSender<St
                 let _ = asker.send(
                     json!({"ieee": format!("{ieee:016x}"), "label": p.label, "manufacturer": p.manufacturer, "model": p.model,
                         "matter_endpoints": p.matter_endpoints, "listening": listening(*ieee, p),
-                        "parameters": p.device.parameters().count()})
+                        "parameters": p.parameters().count()})
                     .to_string(),
                 );
             }
@@ -235,14 +375,91 @@ pub fn ask(peers: &Rc<Peers>, live: &Shared, ask: Ask, asker: UnboundedSender<St
                 failed(e);
             }
         }
+        Ask::Reporting { device, cluster, attribute, minimum, maximum, change } => {
+            let asked = peers.find(&device).and_then(|(ieee, peer)| {
+                let job = Reporting::new(peer, cluster, attribute, minimum, maximum, change)?;
+                Ok((ieee, job, listening(ieee, peer)))
+            });
+            match asked {
+                Ok((ieee, job, true)) => start_reporting(ieee, job, Some(asker.clone())),
+                Ok((ieee, job, false)) => {
+                    let _ = asker.send("HELD the device sleeps; the reporting request goes out when the device is next heard".to_owned());
+                    live.borrow_mut().held_reporting.entry(ieee).or_default().push((job, Some(asker.clone())));
+                }
+                Err(e) => failed(e),
+            }
+        }
     }
+}
+
+fn start_reporting(ieee: u64, job: Reporting, asker: Option<UnboundedSender<String>>) {
+    crate::pipeline::start_task(async move {
+        if let Err(e) = reporting_once(ieee, &job, &asker).await {
+            say(&asker, format!("FAILED {e:#}. A change was sent at most once; read the configuration before trying again"));
+        }
+    });
+}
+
+/// Configure Reporting once, if asked, then Read Reporting Configuration.
+async fn reporting_once(ieee: u64, job: &Reporting, asker: &Option<UnboundedSender<String>>) -> Result<()> {
+    use zigbee_zcl::{
+        Frame,
+        attributes::WriteStatus,
+        foundation::Payload,
+        reporting::{Configuration, ReportingDirection, ReportingKey, ReportingRecord, ReportingResult},
+        value::{DataType, Value},
+    };
+    let until = unbounded();
+    let member = Pipelined.resolve(ieee, until).await?;
+    let peer = (ieee, job.endpoint);
+    if let Some((ty, minimum, maximum, change)) = &job.configure {
+        let data_type = DataType::try_from(*ty).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let change = change.as_deref().map(|b| Value::from_bytes(data_type, b)).transpose().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let record = ReportingRecord {
+            id: job.attribute,
+            configuration: Configuration::Reported { data_type, minimum: *minimum, maximum: *maximum, change },
+        };
+        let mut frame = general_frame(Payload::ConfigureReporting(vec![record]))?;
+        let reply = Pipelined.exchange(&member, peer, job.cluster, &mut frame, 0x07, until).await?;
+        let full = response_frame(0x07, &reply.value);
+        let frame = Frame::decode(&full).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        match Payload::decode(frame).map_err(|e| anyhow::anyhow!("{e:?}"))? {
+            Payload::ConfigureReportingResponse(WriteStatus::Success) => {
+                say(asker, "ACCEPTED the device accepted the reporting change; reading it back")
+            }
+            Payload::ConfigureReportingResponse(WriteStatus::Failures(f)) => {
+                bail!("the device refused the reporting change with status {:#04x}", f.first().map_or(0, |e| e.status.get()))
+            }
+            _ => bail!("malformed Configure Reporting Response"),
+        }
+    }
+    let key = ReportingKey { direction: ReportingDirection::Reported, id: job.attribute };
+    let mut frame = general_frame(Payload::ReadReportingConfiguration(vec![key]))?;
+    let reply = Pipelined.exchange(&member, peer, job.cluster, &mut frame, 0x09, until).await?;
+    let full = response_frame(0x09, &reply.value);
+    let frame = Frame::decode(&full).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let Payload::ReadReportingConfigurationResponse(rows) = Payload::decode(frame).map_err(|e| anyhow::anyhow!("{e:?}"))? else {
+        bail!("malformed Read Reporting Configuration Response");
+    };
+    let [row] = rows.as_slice() else {
+        bail!("the device answered with {} records for one attribute", rows.len());
+    };
+    say(asker, reporting_line(job.cluster, row).to_string());
+    if let Some((ty, minimum, maximum, change)) = &job.configure {
+        let same = matches!(row, ReportingResult::Success(r) if r.id == job.attribute
+            && matches!(&r.configuration, Configuration::Reported { data_type, minimum: m, maximum: x, change: c }
+                if data_type.id() == *ty && m == minimum && x == maximum && c.as_ref().map(Value::as_bytes) == change.as_deref()));
+        ensure!(same, "the device reads back another configuration than the one it accepted");
+        say(asker, "CONFIRMED the device reads back the new reporting configuration");
+    }
+    Ok(())
 }
 
 fn describe(live: &Shared, ieee: u64, peer: &Peer, name: Option<&str>) -> Result<Vec<String>> {
     let live = live.borrow();
     let params: Vec<&Parameter> = match name {
-        Some(n) => vec![peer.device.parameter(n).with_context(|| format!("{n} is not a parameter of this device"))?],
-        None => peer.device.parameters().collect(),
+        Some(n) => vec![peer.parameter(n).with_context(|| format!("{n} is not a parameter of this device"))?],
+        None => peer.parameters().collect(),
     };
     Ok(params
         .into_iter()
@@ -292,7 +509,7 @@ fn set(
     listening: &dyn Fn(u64, &Peer) -> bool,
 ) -> Result<()> {
     let (ieee, peer) = peers.find(device)?;
-    let p = peer.device.parameter(name).with_context(|| format!("{name} is not a parameter of this device"))?;
+    let p = peer.parameter(name).with_context(|| format!("{name} is not a parameter of this device"))?;
     // Validate and encode before anything is queued or sent.
     let wire = p.encode(&value)?;
     let ep = peer.endpoint_for(p).context("the device has no endpoint with this parameter's cluster")?;
@@ -325,7 +542,7 @@ fn read(
 ) -> Result<()> {
     let (ieee, peer) = peers.find(device)?;
     if let Some(n) = &name {
-        peer.device.parameter(n).with_context(|| format!("{n} is not a parameter of this device"))?;
+        peer.parameter(n).with_context(|| format!("{n} is not a parameter of this device"))?;
     }
     if !listening(ieee, peer) {
         let _ = asker.send("HELD the device sleeps; the read goes out when the device is next heard".to_owned());
@@ -373,7 +590,7 @@ fn start_write(peers: Rc<Peers>, live: Shared, ieee: u64, name: String) {
 /// Send one write. `Some(value)` when the device's answer confirms it.
 async fn write_once(peers: &Peers, live: &Shared, ieee: u64, name: &str) -> Result<Option<Json>> {
     let peer = peers.get(ieee).context("device gone")?;
-    let p = peer.device.parameter(name).context("parameter gone")?;
+    let p = peer.parameter(name).context("parameter gone")?;
     let value = live
         .borrow()
         .writes
@@ -421,8 +638,8 @@ fn start_read(peers: Rc<Peers>, live: Shared, ieee: u64, name: Option<String>, a
 async fn read_once(peers: &Peers, live: &Shared, ieee: u64, name: Option<&str>, asker: &Option<UnboundedSender<String>>) -> Result<()> {
     let peer = peers.get(ieee).context("device gone")?;
     let params: Vec<&Parameter> = match name {
-        Some(n) => vec![peer.device.parameter(n).context("parameter gone")?],
-        None => peer.device.parameters().collect(),
+        Some(n) => vec![peer.parameter(n).context("parameter gone")?],
+        None => peer.parameters().collect(),
     };
     let until = unbounded();
     let member = Pipelined.resolve(ieee, until).await?;
@@ -477,6 +694,11 @@ pub fn heard(peers: &Rc<Peers>, live: &Shared, r: &Report) {
             start_read(peers.clone(), live.clone(), r.ieee, name, asker);
         }
     }
+    if let Some(jobs) = live.borrow_mut().held_reporting.remove(&r.ieee) {
+        for (job, asker) in jobs {
+            start_reporting(r.ieee, job, asker);
+        }
+    }
     if r.profile != 0x0104 || !r.local_destination() {
         return;
     }
@@ -512,6 +734,9 @@ pub fn retire(live: &Shared, ieee: u64) {
         }
     });
     l.held_reads.remove(&ieee);
+    for (_, asker) in l.held_reporting.remove(&ieee).unwrap_or_default() {
+        say(&asker, "FAILED reporting request withdrawn: the device left or rejoined");
+    }
 }
 
 /// The parameter values a report carries.
@@ -533,7 +758,7 @@ fn observed(peer: &Peer, r: &Report) -> Vec<(&'static Parameter, Json)> {
             && let Ok(records) = zigbee_devices::tuya::decode(&payload[2..])
         {
             for dp in records {
-                if let Some(p) = peer.device.tuya_parameter(dp.id)
+                if let Some(p) = peer.device.as_ref().and_then(|d| d.tuya_parameter(dp.id))
                     && let Some(v) = p.observe_tuya(dp.kind, dp.bytes)
                 {
                     out.push((p, v));
@@ -559,7 +784,8 @@ fn observed(peer: &Peer, r: &Report) -> Vec<(&'static Parameter, Json)> {
             _ => return out,
         };
         let Ok((value, tail)) = zigbee_zcl::value::Value::split_typed(typed) else { return out };
-        for p in peer.device.zcl_parameters(r.cluster, id) {
+        for p in peer.parameters().filter(|p| matches!(p.write.as_ref().map(|w| &w.address),
+            Some(Address::ZclAttribute { cluster, attribute, .. }) if *cluster == r.cluster && *attribute == id)) {
             let code = match p.write.as_ref().map(|w| &w.address) {
                 Some(Address::ZclAttribute { manufacturer_code, .. }) => *manufacturer_code,
                 _ => None,
@@ -625,6 +851,82 @@ mod tests {
         assert_eq!(peers.find("96").unwrap().0, 0xa4c138232aa1eb3c);
         assert_eq!(peers.find("a4c138232aa1eb3c").unwrap().0, 0xa4c138232aa1eb3c);
         assert!(peers.find("97").is_err());
+    }
+
+    fn thermometer() -> Peers {
+        let mut peers = Peers::default();
+        // A device the parameter table does not know is still listed.
+        peers
+            .add(0x9035eafffe0d85a2, 2, "Example", "Thermometer", [(1, BTreeSet::from([0, 1, 0x0402, 0x0405]))], Some(false))
+            .unwrap();
+        peers
+    }
+
+    #[test]
+    fn a_reporting_change_is_encoded_in_the_attributes_own_type() {
+        assert_eq!(change_bytes(0x29, Some(20.0)).unwrap(), Some(vec![20, 0]));
+        assert_eq!(change_bytes(0x21, Some(300.0)).unwrap(), Some(vec![0x2c, 0x01]));
+        assert_eq!(change_bytes(0x20, Some(255.0)).unwrap(), Some(vec![255]));
+        assert_eq!(change_bytes(0xe2, Some(5.0)).unwrap(), Some(vec![5, 0, 0, 0]));
+        assert_eq!(change_bytes(0x39, Some(0.5)).unwrap(), Some(0.5f32.to_le_bytes().to_vec()));
+        assert_eq!(change_bytes(0x10, None).unwrap(), None);
+        assert!(change_bytes(0x29, Some(32768.0)).is_err(), "int16 change above its range");
+        assert!(change_bytes(0x20, Some(256.0)).is_err());
+        assert!(change_bytes(0x29, Some(0.5)).is_err(), "integer attributes take whole changes");
+        assert!(change_bytes(0x29, Some(-1.0)).is_err());
+        assert!(change_bytes(0x29, None).is_err(), "numeric attributes need a change");
+        assert!(change_bytes(0x10, Some(1.0)).is_err(), "a boolean takes no change");
+    }
+
+    #[test]
+    fn a_reporting_request_is_checked_against_the_device_before_it_is_sent() {
+        let peers = thermometer();
+        let (_, peer) = peers.find("2").unwrap();
+        let read = Reporting::new(peer, 0x0402, 0, None, None, None).unwrap();
+        assert_eq!((read.endpoint, read.configure), (1, None));
+        let set = Reporting::new(peer, 0x0402, 0, Some(10), Some(3600), Some(20.0)).unwrap();
+        assert_eq!(set.configure, Some((0x29, 10, 3600, Some(vec![20, 0]))));
+        assert!(Reporting::new(peer, 0x0006, 0, None, None, None).is_err(), "no On/Off server");
+        assert!(Reporting::new(peer, 0x0402, 0, Some(10), None, None).is_err());
+        assert!(Reporting::new(peer, 0x0402, 0, None, None, Some(20.0)).is_err());
+        assert!(Reporting::new(peer, 0x0402, 0, Some(3600), Some(10), Some(20.0)).is_err());
+        assert!(Reporting::new(peer, 0x0402, 0x7777, Some(10), Some(3600), Some(20.0)).is_err(), "unknown attribute type");
+        let a: Ask = serde_json::from_str(r#"{"op":"reporting","device":"2","cluster":1026,"attribute":0,"minimum":10,"maximum":3600,"change":20}"#).unwrap();
+        assert_eq!(a, Ask::Reporting { device: "2".into(), cluster: 1026, attribute: 0, minimum: Some(10), maximum: Some(3600), change: Some(20.0) });
+    }
+
+    #[test]
+    fn a_reporting_readback_reads_as_one_json_line() {
+        use zigbee_zcl::{Frame, foundation::Payload};
+        // status 0, direction 0, attribute 0, int16, min 10, max 3600, change 100.
+        let full = response_frame(0x09, &[0, 0, 0, 0, 0x29, 10, 0, 0x10, 0x0e, 100, 0]);
+        let Payload::ReadReportingConfigurationResponse(rows) = Payload::decode(Frame::decode(&full).unwrap()).unwrap() else {
+            panic!("not a reporting configuration response");
+        };
+        assert_eq!(
+            reporting_line(0x0402, &rows[0]),
+            json!({"cluster": 0x0402, "attribute": 0, "data_type": 0x29, "minimum": 10, "maximum": 3600, "change": 100.0})
+        );
+        let full = response_frame(0x09, &[0x8b, 0, 0, 0]);
+        let Payload::ReadReportingConfigurationResponse(rows) = Payload::decode(Frame::decode(&full).unwrap()).unwrap() else {
+            panic!("not a reporting configuration response");
+        };
+        assert_eq!(reporting_line(0x0402, &rows[0]), json!({"cluster": 0x0402, "attribute": 0, "status": "0x8b"}));
+        assert_eq!(number(0x29, &[0x9c, 0xff]), Some(-100.0));
+    }
+
+    #[tokio::test]
+    async fn a_sleepy_devices_reporting_change_waits_until_it_is_heard() {
+        let peers = Rc::new(thermometer());
+        let live = Shared::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let ask_it = Ask::Reporting { device: "9035eafffe0d85a2".into(), cluster: 0x0402, attribute: 0, minimum: Some(10), maximum: Some(3600), change: Some(20.0) };
+        ask(&peers, &live, ask_it, tx, &|_| None);
+        assert!(rx.recv().await.unwrap().starts_with("HELD"));
+        assert_eq!(live.borrow().held_reporting[&0x9035eafffe0d85a2].len(), 1);
+        retire(&live, 0x9035eafffe0d85a2);
+        assert!(rx.recv().await.unwrap().starts_with("FAILED reporting request withdrawn"));
+        assert!(live.borrow().held_reporting.is_empty());
     }
 
     #[tokio::test]

@@ -219,8 +219,9 @@ pub fn stats_cli(args: &[std::ffi::OsString]) -> Result<bool> {
 }
 
 /// `--config list STATE_DIR`, `--config get DEVICE [NAME] STATE_DIR`,
-/// `--config read DEVICE [NAME] STATE_DIR` and `--config set DEVICE NAME VALUE
-/// STATE_DIR`: ask the running bridge about device parameters. DEVICE is a
+/// `--config read DEVICE [NAME] STATE_DIR`, `--config set DEVICE NAME VALUE
+/// STATE_DIR` and `--config reporting DEVICE CLUSTER ATTRIBUTE [MIN MAX
+/// CHANGE] STATE_DIR` (CHANGE `-` for a non-numeric attribute): ask the running bridge about device parameters. DEVICE is a
 /// Matter endpoint or an IEEE address. VALUE is JSON (`4.5`, `true`,
 /// `"high"`); a bare word is taken as a string. Prints the bridge's lines and
 /// waits for the device's answer; returns false for any other arguments.
@@ -231,6 +232,21 @@ pub fn config_cli(args: &[std::ffi::OsString]) -> Result<bool> {
         ["--config", op @ ("get" | "read"), device, dir] => (serde_json::json!({"op": op, "device": device}), dir),
         ["--config", op @ ("get" | "read"), device, name, dir] => {
             (serde_json::json!({"op": op, "device": device, "name": name}), dir)
+        }
+        ["--config", "reporting", device, cluster, attribute, dir] => (
+            serde_json::json!({"op": "reporting", "device": device, "cluster": number(cluster)?, "attribute": number(attribute)?}),
+            dir,
+        ),
+        ["--config", "reporting", device, cluster, attribute, minimum, maximum, change, dir] => {
+            let change = match *change {
+                "-" => serde_json::Value::Null,
+                c => serde_json::json!(c.parse::<f64>().with_context(|| format!("{c} is not a number"))?),
+            };
+            (
+                serde_json::json!({"op": "reporting", "device": device, "cluster": number(cluster)?, "attribute": number(attribute)?,
+                    "minimum": number(minimum)?, "maximum": number(maximum)?, "change": change}),
+                dir,
+            )
         }
         ["--config", "set", device, name, value, dir] => {
             let value: serde_json::Value =
@@ -253,6 +269,15 @@ pub fn config_cli(args: &[std::ffi::OsString]) -> Result<bool> {
     }
     ensure!(failed.is_none(), "{}", failed.unwrap_or_default());
     Ok(true)
+}
+
+/// A 16-bit number written in decimal or as 0x-prefixed hexadecimal.
+fn number(text: &str) -> Result<u16> {
+    match text.strip_prefix("0x") {
+        Some(hex) => u16::from_str_radix(hex, 16),
+        None => text.parse(),
+    }
+    .with_context(|| format!("{text} is not a 16-bit number"))
 }
 
 /// `--pair STATE_DIR`: ask the running bridge for one pairing session.

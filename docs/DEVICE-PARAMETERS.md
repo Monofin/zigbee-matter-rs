@@ -28,7 +28,9 @@ in zigbee-bridge-rs `PARAMETERS-COVERAGE.md`.
 
 A device has parameters when the manifest lists it with a completed
 interview and the table knows its manufacturer and model (model alone when
-the manufacturer is not listed).
+the manufacturer is not listed). Every interviewed device is listed, with
+no parameters when the table does not know it, so that its reporting can
+still be read and changed.
 
 ## Commands
 
@@ -40,6 +42,7 @@ zigbee-matter --config list STATE_DIR
 zigbee-matter --config get DEVICE [NAME] STATE_DIR
 zigbee-matter --config read DEVICE [NAME] STATE_DIR
 zigbee-matter --config set DEVICE NAME VALUE STATE_DIR
+zigbee-matter --config reporting DEVICE CLUSTER ATTRIBUTE [MIN MAX CHANGE] STATE_DIR
 ```
 
 Every answer is one JSON object or one status word per line. The command
@@ -60,6 +63,19 @@ exits with an error if any line starts with `FAILED`.
   anything is sent. `VALUE` is JSON (`4.5`, `true`, `"medium"`); anything
   that is not JSON is taken as a string, so `medium` works too.
 
+- `reporting` reads how the device reports one attribute of one of its
+  server clusters (Read Reporting Configuration). `CLUSTER` and `ATTRIBUTE`
+  are decimal or `0x` hexadecimal. With `MIN MAX CHANGE` it sets the minimum
+  and maximum report intervals in seconds and the reportable change
+  (Configure Reporting), then reads the configuration back. `CHANGE` is in
+  the attribute's own wire units, so `20` is 0.2 °C for Temperature
+  Measurement `MeasuredValue`; give `-` for an attribute that is not
+  numeric. Only standard attributes, whose type the bridge knows, can be
+  changed. Reports reach the bridge only while the device's cluster is
+  bound to the coordinator, which the interview sets up. The answer is one JSON line, `status` `0x8b` meaning the device has no
+  configuration of its own for it, then `ACCEPTED` and `CONFIRMED` when the
+  readback matches, or `FAILED`.
+
 ## How a write ends
 
 A write goes out once and is never repeated. The bridge sets no time limit
@@ -72,8 +88,8 @@ stop waiting at any time without withdrawing the write.
   frame, then `CONFIRMED` when the device reports the datapoint with the
   new value, or `FAILED` if it reports another value.
 - A device whose radio sleeps (from its Node Descriptor, its parent's child
-  table, or the interview) gets the write, or a read, the next time the
-  bridge hears from it: `HELD` says so. A second `set` of the same parameter
+  table, or the interview) gets the write, a read or a reporting request
+  the next time the bridge hears from it: `HELD` says so. A second `set` of the same parameter
   replaces a held write (`REPLACED`); a write already sent stays until the
   device answers it.
 - A device that leaves or rejoins without its network key loses its values
