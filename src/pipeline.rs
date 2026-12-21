@@ -52,7 +52,8 @@ use tokio::sync::oneshot;
 pub(crate) enum Op {
     Resolve {
         ieee: u64,
-        until: Instant,
+        /// `None`: no deadline (see [`Link`]).
+        until: Option<Instant>,
         reply: oneshot::Sender<Result<Member>>,
     },
     Send {
@@ -61,7 +62,8 @@ pub(crate) enum Op {
         cluster: u16,
         frame: Vec<u8>,
         response: u8,
-        until: Instant,
+        /// `None`: no deadline (see [`Link`]).
+        until: Option<Instant>,
         /// Told once the radio has handed the frame to the network.
         sent: Option<oneshot::Sender<()>>,
         reply: oneshot::Sender<Result<Reply<Vec<u8>>>>,
@@ -86,7 +88,9 @@ struct Route {
     reply: oneshot::Sender<Result<Reply<Vec<u8>>>>,
     /// The frame as the command built it, for a resend.
     frame: Vec<u8>,
-    until: Instant,
+    /// `None`: no deadline, so a delivered frame waits for its answer until
+    /// the device answers, rejoins or a newer command replaces this one.
+    until: Option<Instant>,
     /// When the adapter took this attempt; its verdict is at or after it.
     sent_at: Instant,
     /// Still waiting for the stack's delivery verdict, so holding a slot.
@@ -170,10 +174,14 @@ pub(crate) enum Finished {
 
 type Command = Pin<Box<dyn Future<Output = Finished>>>;
 
-type Discovering = (
-    oneshot::Receiver<Result<Member>>,
-    oneshot::Sender<Result<Member>>,
-);
+/// An address discovery's answer and the command waiting for it.
+struct Discovering {
+    answer: oneshot::Receiver<Result<Member>>,
+    reply: oneshot::Sender<Result<Member>>,
+    ieee: u64,
+    /// The command has no deadline.
+    unbounded: bool,
+}
 
 #[derive(Default)]
 struct Hub {
@@ -252,7 +260,7 @@ fn push(op: Op) {
 /// Hand each answered address discovery to its command.
 fn poll_discoveries(cx: &mut Context<'_>) {
     let mut discovering = with(|hub| std::mem::take(&mut hub.discovering));
-    discovering.retain_mut(|(answer, reply)| {
+    discovering.retain_mut(|Discovering { answer, reply, .. }| {
         if reply.is_closed() {
             return false;
         }
@@ -337,7 +345,74 @@ pub(crate) fn finished() -> Option<Finished> {
     })
 }
 
-/// Hand `r` to the command waiting for it. Returns whether one was.
+/// The OnOff the device at `peer` reports in `r`, received at or after `since`.
+fn reported_on_off(r: &Report, peer: (u64, u8), since: Instant) -> Option<bool> {
+    use zigbee_zcl::{Direction, Frame, foundation::Payload};
+    if r.ieee != peer.0
+        || r.endpoint != peer.1
+        || r.destination != 1
+        || r.profile != 0x0104
+        || r.cluster != 6
+        || r.received < since
+    {
+        return None;
+    }
+    let frame = Frame::decode(&r.body).ok()?;
+    if frame.header.direction != Direction::ServerToClient || frame.header.manufacturer.is_some() {
+        return None;
+    }
+    let Ok(Payload::ReportAttributes(attrs)) = Payload::decode(frame) else {
+        return None;
+    };
+    attrs
+        .iter()
+        .find(|a| a.id == 0 && a.value.data_type().id() == 0x10)
+        .and_then(|a| match a.value.as_bytes() {
+            [v @ 0..=1] => Some(*v == 1),
+            _ => None,
+        })
+}
+
+/// The answer a report from the device stands for, on a route with no
+/// deadline: an On or Off command is carried out once the device reports the
+/// state it was sent to, and a read of OnOff is answered by the OnOff the
+/// device reports after the read was sent. The report is the device's own
+/// word, as the answer would be; the answer may have been lost on the way.
+fn evidence(route: &Route, r: &Report) -> Option<Vec<u8>> {
+    if route.until.is_some() {
+        return None;
+    }
+    report_answers(route.peer, route.cluster, &route.frame, route.response, route.sent_at, r)
+}
+
+/// [`evidence`] for a frame sent to `peer` on `cluster` at `sent_at`.
+fn report_answers(
+    peer: (u64, u8),
+    cluster: u16,
+    frame: &[u8],
+    response: u8,
+    sent_at: Instant,
+    r: &Report,
+) -> Option<Vec<u8>> {
+    if cluster != 6 {
+        return None;
+    }
+    let on = reported_on_off(r, peer, sent_at)?;
+    let control = *frame.first()?;
+    match (response, control & 0x07, command_id(frame)) {
+        (0x0b, 0x01, Some(command @ (0x00 | 0x01))) if (command == 0x01) == on => {
+            Some(vec![command, 0])
+        }
+        (0x01, 0x00, Some(0x00)) if frame.get(3..) == Some(&[0, 0][..]) => {
+            Some(vec![0, 0, 0, 0x10, u8::from(on)])
+        }
+        _ => None,
+    }
+}
+
+/// Hand `r` to the command waiting for it. Returns whether one was. A report
+/// that stands for an answer (see [`evidence`]) answers its command and is
+/// still returned unhandled, since it is the device's state for the bridge too.
 pub(crate) fn deliver(r: &Report) -> bool {
     let route = with(|hub| {
         let i = hub.routes.iter().position(|route| {
@@ -346,6 +421,32 @@ pub(crate) fn deliver(r: &Report) -> bool {
         Some(hub.routes.swap_remove(i))
     });
     let Some(route) = route else {
+        let evidenced: Vec<(Route, Vec<u8>)> = with(|hub| {
+            let mut found = Vec::new();
+            let mut i = 0;
+            while i < hub.routes.len() {
+                match evidence(&hub.routes[i], r) {
+                    Some(value) => found.push((hub.routes.swap_remove(i), value)),
+                    None => i += 1,
+                }
+            }
+            found
+        });
+        for (route, value) in evidenced {
+            log::info!(
+                target: "latency",
+                "frame to {:016x} ep {:#04x} cluster {:#06x}: answered by the device's report after {} us",
+                route.peer.0,
+                route.peer.1,
+                route.cluster,
+                route.sent_at.elapsed().as_micros()
+            );
+            let _ = route.reply.send(Ok(Reply {
+                value,
+                received: r.received,
+            }));
+            wake();
+        }
         return false;
     };
     if route.on_air {
@@ -363,11 +464,56 @@ pub(crate) fn deliver(r: &Report) -> bool {
     true
 }
 
+/// A newer command for the device `ieee` is waiting. A command with no
+/// deadline that is still waiting for this device's answer, after the stack
+/// delivered its frame, or for its address, ends now: its frame may have been
+/// carried out, so the radio loop reconciles, and the newer command follows.
+/// Without this, an answer lost on the way would hold the device's commands
+/// back until it left or rejoined.
+pub(crate) fn supersede(ieee: u64) {
+    let (routes, discoveries) = with(|hub| {
+        let (old, live): (Vec<Route>, Vec<Route>) = std::mem::take(&mut hub.routes)
+            .into_iter()
+            .partition(|route| gives_way(route.peer.0, route.until, route.on_air, ieee));
+        hub.routes = live;
+        let (gone, kept): (Vec<Discovering>, Vec<Discovering>) =
+            std::mem::take(&mut hub.discovering)
+                .into_iter()
+                .partition(|d| d.ieee == ieee && d.unbounded);
+        hub.discovering = kept;
+        (old, gone)
+    });
+    for route in routes {
+        log::info!(
+            "frame to {:016x} ep {:#04x} cluster {:#06x}: delivered, unanswered; replaced by a newer command",
+            route.peer.0,
+            route.peer.1,
+            route.cluster
+        );
+        let _ = route
+            .reply
+            .send(Err(anyhow!("replaced by a newer command before the device answered")));
+    }
+    for d in discoveries {
+        let _ = d
+            .reply
+            .send(Err(anyhow!("replaced by a newer command during address discovery")));
+    }
+    wake();
+}
+
+/// Whether a frame to `peer` gives way to a newer command for `ieee`: only
+/// with no deadline, and only once the stack has delivered it, since a frame
+/// still on the air ends on the stack's verdict.
+fn gives_way(peer: u64, until: Option<Instant>, on_air: bool, ieee: u64) -> bool {
+    peer == ieee && until.is_none() && !on_air
+}
+
 /// Drop routes and address discoveries whose command gave up, fail routes
 /// whose device rejoined, and settle frames the stack has given its verdict on.
 pub(crate) fn sweep(radio: &Ezsp<'_>, directory: &Directory) {
     settle(directory);
-    with(|hub| hub.discovering.retain(|(_, reply)| !reply.is_closed()));
+    with(|hub| hub.discovering.retain(|d| !d.reply.is_closed()));
     directory.sweep_discoveries(radio);
     let stale: Vec<Route> = with(|hub| {
         let (stale, live) = std::mem::take(&mut hub.routes)
@@ -548,13 +694,20 @@ pub(crate) async fn serve(radio: &mut Ezsp<'_>, directory: &Directory, seq: &mut
                     Err(e) => {
                         let _ = reply.send(Err(e));
                     }
-                    Ok(None) if Instant::now() >= until => {
+                    Ok(None) if !crate::controls::open(until) => {
                         let _ = reply.send(Err(anyhow!("address resolution expired")));
                     }
                     Ok(None) => {
                         let (found, answer) = oneshot::channel();
                         directory.discover(radio, ieee, seq, found).await;
-                        with(|hub| hub.discovering.push((answer, reply)));
+                        with(|hub| {
+                            hub.discovering.push(Discovering {
+                                answer,
+                                reply,
+                                ieee,
+                                unbounded: until.is_none(),
+                            })
+                        });
                     }
                 }
             }
@@ -572,7 +725,7 @@ pub(crate) async fn serve(radio: &mut Ezsp<'_>, directory: &Directory, seq: &mut
                 if reply.is_closed() {
                     continue;
                 }
-                if Instant::now() >= until || !member.current(radio) {
+                if !crate::controls::open(until) || !member.current(radio) {
                     let _ = reply.send(Err(anyhow!("transaction expired before send")));
                     continue;
                 }
@@ -612,10 +765,10 @@ pub(crate) async fn serve(radio: &mut Ezsp<'_>, directory: &Directory, seq: &mut
 pub(crate) struct Pipelined;
 
 impl Link for Pipelined {
-    async fn resolve(&mut self, ieee: u64, until: Instant) -> Result<Member> {
+    async fn resolve(&mut self, ieee: u64, until: Option<Instant>) -> Result<Member> {
         let (reply, member) = oneshot::channel();
         push(Op::Resolve { ieee, until, reply });
-        match tokio::time::timeout_at(until.into(), member).await {
+        match within(until, member).await {
             Ok(Ok(member)) => member,
             Ok(Err(_)) => bail!("radio loop dropped the address lookup"),
             Err(_) => bail!("address resolution expired"),
@@ -628,7 +781,7 @@ impl Link for Pipelined {
         cluster: u16,
         frame: &mut [u8],
         response: u8,
-        until: Instant,
+        until: Option<Instant>,
     ) -> Result<Reply<Vec<u8>>> {
         transact(member, peer, cluster, frame, response, until, None).await
     }
@@ -639,7 +792,7 @@ impl Link for Pipelined {
         cluster: u16,
         frame: &mut [u8],
         response: u8,
-        until: Instant,
+        until: Option<Instant>,
         sent: &mut dyn FnMut(),
     ) -> Result<Reply<Vec<u8>>> {
         transact(member, peer, cluster, frame, response, until, Some(sent)).await
@@ -652,7 +805,7 @@ async fn transact(
     cluster: u16,
     frame: &mut [u8],
     response: u8,
-    until: Instant,
+    until: Option<Instant>,
     on_sent: Option<&mut dyn FnMut()>,
 ) -> Result<Reply<Vec<u8>>> {
     let (reply, answer) = oneshot::channel();
@@ -677,14 +830,25 @@ async fn transact(
     // A frame the loop drops or fails to send closes `accepted`; the answer
     // then carries the reason.
     if let (Some(accepted), Some(on_sent)) = (accepted, on_sent) {
-        if let Ok(Ok(())) = tokio::time::timeout_at(until.into(), accepted).await {
+        if let Ok(Ok(())) = within(until, accepted).await {
             on_sent();
         }
     }
-    match tokio::time::timeout_at(until.into(), answer).await {
+    match within(until, answer).await {
         Ok(Ok(answer)) => answer,
         Ok(Err(_)) => bail!("radio loop dropped the transaction"),
         Err(_) => bail!("Zigbee response timed out"),
+    }
+}
+
+/// `wait`, bounded by `until` when there is one.
+async fn within<F: Future>(
+    until: Option<Instant>,
+    wait: F,
+) -> Result<F::Output, tokio::time::error::Elapsed> {
+    match until {
+        Some(until) => tokio::time::timeout_at(until.into(), wait).await,
+        None => Ok(wait.await),
     }
 }
 
@@ -740,6 +904,11 @@ pub(crate) fn job(routes: &crate::sources::Routes, q: &matter_frontend::Request)
         }),
         _ => None,
     }
+}
+
+/// Whether `q` runs as a pipelined command with no deadline: On/Off.
+pub(crate) fn unbounded(routes: &crate::sources::Routes, q: &matter_frontend::Request) -> bool {
+    matches!(job(routes, q), Some(Job::Power { .. }))
 }
 
 /// A state read the pipeline can run: a lamp's or outlet's own state.
@@ -801,8 +970,11 @@ impl Job {
         mutation: &mut crate::controls::Mutation,
     ) -> Result<Vec<Observation>> {
         match self {
+            // On/Off has no deadline: the stack's delivery verdict, the
+            // device's answer or report, its leaving or rejoining, or a newer
+            // command for it ends each wait.
             Job::Power { peer, op } => {
-                crate::controls::execute_via(&mut Pipelined, peer, op, until, mutation)
+                crate::controls::execute_via(&mut Pipelined, peer, op, None, mutation)
                     .await
                     .map(|v| vec![Observation::known(6, 0, i32::from(v.value), v.received)])
             }
@@ -811,6 +983,63 @@ impl Job {
             }
             Job::Color { peer, features, op } => {
                 crate::color::execute_via(&mut Pipelined, peer, features, op, until, mutation).await
+            }
+        }
+    }
+}
+
+/// A radio loop for tests, served by hand: each frame a command sends waits
+/// for the test to answer it, in whatever order the test chooses.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    /// A frame a command handed to the radio, waiting for the device.
+    pub(crate) struct Sent {
+        pub(crate) peer: (u64, u8),
+        pub(crate) cluster: u16,
+        pub(crate) frame: Vec<u8>,
+        reply: oneshot::Sender<Result<Reply<Vec<u8>>>>,
+    }
+
+    impl Sent {
+        /// The device's response, received at `received`.
+        pub(crate) fn answer(self, payload: &[u8], received: Instant) {
+            let _ = self.reply.send(Ok(Reply { value: payload.to_vec(), received }));
+        }
+    }
+
+    /// Nothing queued or in flight on this thread.
+    pub(crate) fn reset() {
+        with(|hub| *hub = Hub::default());
+    }
+
+    /// Poll the commands in flight once, serving nothing.
+    pub(crate) fn poll() {
+        poll_commands(&mut Context::from_waker(Waker::noop()));
+    }
+
+    /// Run the commands in flight until each waits for a device: address
+    /// lookups are answered at once, and the frames sent are handed back in
+    /// the order they were sent.
+    pub(crate) fn run() -> Vec<Sent> {
+        let mut sent = Vec::new();
+        loop {
+            poll();
+            let ops: Vec<Op> = with(|hub| {
+                hub.done.clear();
+                hub.ops.drain(..).collect()
+            });
+            if ops.is_empty() {
+                return sent;
+            }
+            for op in ops {
+                match op {
+                    Op::Resolve { ieee, reply, .. } => {
+                        let _ = reply.send(Ok(Member::fixture(ieee, 0x1234)));
+                    }
+                    Op::Send { peer, cluster, frame, reply, .. } => sent.push(Sent { peer, cluster, frame, reply }),
+                }
             }
         }
     }
@@ -888,6 +1117,78 @@ mod tests {
         assert!(!repeatable(0x0006, &[]));
     }
 
+    fn on_off_report(ieee: u64, endpoint: u8, received: Instant, body: &[u8]) -> Report {
+        Report {
+            received,
+            ieee,
+            profile: 0x0104,
+            destination: 1,
+            endpoint,
+            cluster: 6,
+            body: body.to_vec(),
+        }
+    }
+
+    #[test]
+    fn the_devices_on_off_report_answers_a_command_and_read_with_no_deadline() {
+        let sent = Instant::now();
+        let after = sent + std::time::Duration::from_millis(5);
+        // Report Attributes, server to client: OnOff (0x0000) boolean.
+        let on = on_off_report(7, 2, after, &[0x18, 40, 0x0a, 0, 0, 0x10, 1]);
+        let off = on_off_report(7, 2, after, &[0x18, 41, 0x0a, 0, 0, 0x10, 0]);
+        // On (cluster-specific command 0x01) waits for its Default Response.
+        let command_on = [0x01, 9, 0x01];
+        assert_eq!(report_answers((7, 2), 6, &command_on, 0x0b, sent, &on), Some(vec![0x01, 0]));
+        assert_eq!(report_answers((7, 2), 6, &command_on, 0x0b, sent, &off), None);
+        assert_eq!(report_answers((7, 2), 6, &[0x01, 9, 0x00], 0x0b, sent, &off), Some(vec![0x00, 0]));
+        // Toggle could end either way: only its own answer counts.
+        assert_eq!(report_answers((7, 2), 6, &[0x01, 9, 0x02], 0x0b, sent, &on), None);
+        // A read of OnOff takes the reported value.
+        let read = [0x10, 10, 0x00, 0, 0];
+        assert_eq!(report_answers((7, 2), 6, &read, 0x01, sent, &on), Some(vec![0, 0, 0, 0x10, 1]));
+        assert_eq!(report_answers((7, 2), 6, &read, 0x01, sent, &off), Some(vec![0, 0, 0, 0x10, 0]));
+        // Another attribute, another device or endpoint, or a report from
+        // before the frame was sent answers nothing.
+        assert_eq!(report_answers((7, 2), 6, &[0x10, 10, 0x00, 0x03, 0x40], 0x01, sent, &on), None);
+        assert_eq!(report_answers((8, 2), 6, &read, 0x01, sent, &on), None);
+        assert_eq!(report_answers((7, 3), 6, &read, 0x01, sent, &on), None);
+        let before = on_off_report(7, 2, sent - std::time::Duration::from_millis(5), &[0x18, 39, 0x0a, 0, 0, 0x10, 1]);
+        assert_eq!(report_answers((7, 2), 6, &read, 0x01, sent, &before), None);
+        // A client-to-server frame or a manufacturer-specific report is not
+        // the device's state.
+        assert_eq!(report_answers((7, 2), 6, &read, 0x01, sent, &on_off_report(7, 2, after, &[0x10, 40, 0x0a, 0, 0, 0x10, 1])), None);
+        assert_eq!(
+            report_answers((7, 2), 6, &read, 0x01, sent, &on_off_report(7, 2, after, &[0x1c, 0x5f, 0x11, 40, 0x0a, 0, 0, 0x10, 1])),
+            None
+        );
+        // Other clusters keep to their own answers.
+        assert_eq!(report_answers((7, 2), 8, &read, 0x01, sent, &on), None);
+    }
+
+    #[test]
+    fn only_a_delivered_frame_with_no_deadline_gives_way_to_a_newer_command() {
+        let now = Instant::now();
+        assert!(gives_way(7, None, false, 7));
+        assert!(!gives_way(7, None, true, 7), "the stack's verdict ends a frame on the air");
+        assert!(!gives_way(7, Some(now), false, 7), "a bounded frame keeps its deadline");
+        assert!(!gives_way(8, None, false, 7));
+    }
+
+    #[tokio::test]
+    async fn a_wait_with_no_deadline_ends_only_on_its_answer() {
+        let (tx, rx) = oneshot::channel::<u8>();
+        let waiting = tokio::spawn(within(None, rx));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished());
+        tx.send(5).unwrap();
+        assert_eq!(waiting.await.unwrap().unwrap().unwrap(), 5);
+        let (_tx, rx) = oneshot::channel::<u8>();
+        let bounded = within(Some(Instant::now() + std::time::Duration::from_millis(20)), rx);
+        assert!(bounded.await.is_err());
+        assert!(crate::controls::open(None));
+        assert!(!crate::controls::open(Some(Instant::now())));
+    }
+
     #[test]
     fn an_address_lookup_waits_for_a_free_discovery_slot() {
         let mut hub = Hub {
@@ -899,12 +1200,17 @@ mod tests {
         };
         let lookup = Op::Resolve {
             ieee: 1,
-            until: Instant::now(),
+            until: Some(Instant::now()),
             reply: oneshot::channel().0,
         };
         assert!(servable(&hub, &lookup));
         let (_found, answer) = oneshot::channel();
-        hub.discovering.push((answer, oneshot::channel().0));
+        hub.discovering.push(Discovering {
+            answer,
+            reply: oneshot::channel().0,
+            ieee: 1,
+            unbounded: false,
+        });
         assert!(!servable(&hub, &lookup));
         hub.discovering.clear();
         assert!(servable(&hub, &lookup));

@@ -192,7 +192,7 @@ pub(crate) async fn refresh_via(
     startup: bool,
     until: Instant,
 ) -> Result<Vec<crate::observed::Observation>> {
-    let member = link.resolve(peer.0, until).await?;
+    let member = link.resolve(peer.0, Some(until)).await?;
     Ok(collect(
         link,
         &member,
@@ -211,7 +211,7 @@ pub(crate) async fn read_startup_via(
     peer: (u64, u8),
     until: Instant,
 ) -> Result<Vec<crate::observed::Observation>> {
-    let member = link.resolve(peer.0, until).await?;
+    let member = link.resolve(peer.0, Some(until)).await?;
     let reply = read_attr_via(link, &member, peer, (8, 0x4000, 0x20), until).await?;
     let value = decode(0x4000, 0x20, &reply.value)
         .ok_or_else(|| anyhow::anyhow!("invalid physical startup level"))?;
@@ -230,7 +230,7 @@ pub(crate) async fn execute_via(
     until: Instant,
     mutation: &mut crate::controls::Mutation,
 ) -> Result<Vec<crate::observed::Observation>> {
-    let member = link.resolve(peer.0, until).await?;
+    let member = link.resolve(peer.0, Some(until)).await?;
     if let LevelCommand::Action {
         action,
         with_on_off,

@@ -31,3 +31,7 @@ zigbee-devices.workspace = true
 
 libc = "0.2"
 tempfile = "3"
+
+[dev-dependencies]
+# Radio memberships made up for tests of the pipeline and what runs on it.
+ember-coordinator = { path = "crates/ember-coordinator", features = ["test-fixtures"] }

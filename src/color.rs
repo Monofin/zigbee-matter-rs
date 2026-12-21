@@ -381,7 +381,7 @@ async fn read_batch(
         frame.extend(attr.to_le_bytes());
     }
     let reply = link
-        .exchange(member, peer, CLUSTER, &mut frame, 1, until)
+        .exchange(member, peer, CLUSTER, &mut frame, 1, Some(until))
         .await?;
     Ok(decode_batch(features, attrs, &reply.value)?
         .into_iter()
@@ -401,7 +401,7 @@ pub(crate) async fn refresh_via(
     until: Instant,
 ) -> Result<Vec<crate::observed::Observation>> {
     let features = features.into();
-    let m = link.resolve(peer.0, until).await?;
+    let m = link.resolve(peer.0, Some(until)).await?;
     Ok(collect(link, &m, peer, features, &status(features, true), until).await)
 }
 
@@ -427,7 +427,7 @@ pub(crate) async fn execute_via(
             "invalid startup colour temperature"
         );
     }
-    let member = link.resolve(peer.0, until).await?;
+    let member = link.resolve(peer.0, Some(until)).await?;
     let limits = || {
         features
             .temperature

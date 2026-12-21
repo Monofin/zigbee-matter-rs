@@ -285,7 +285,7 @@ pub(crate) async fn refresh_via(
     emulated: crate::emulation::Parts,
     until: Instant,
 ) -> Result<Vec<Observation>> {
-    let member = link.resolve(peer.0, until).await?;
+    let member = link.resolve(peer.0, Some(until)).await?;
     collect_via(link, &member, peer, &physical_attributes(emulated), until).await
 }
 pub async fn refresh(

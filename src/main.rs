@@ -1003,8 +1003,14 @@ async fn main() -> Result<()> {
         // Responses to pipelined commands go back to their command.
         let mut handle = |report: &device_reports::Report| -> Result<()> {
             // Settings ride along on every frame: values, Tuya write
-            // confirmations, and what was held for a sleeping device.
-            parameters::heard(&routes.parameters, &parameter_values, report);
+            // confirmations, and what was held for a sleeping device. A
+            // device that left or rejoined has its writes withdrawn first, so
+            // its first frame since neither sends nor confirms one of them;
+            // a frame received before it left says nothing of the device now.
+            retire();
+            if !retired.borrow().get(&report.ieee).is_some_and(|&at| report.received < at) {
+                parameters::heard(&routes.parameters, &parameter_values, report);
+            }
             if pipeline::deliver(report) {
                 return Ok(());
             }
@@ -1531,7 +1537,12 @@ async fn main() -> Result<()> {
                     device_reports::Activity::Wake(Some(refresh::Work::Request(Some(request)))) => {
                         let q: matter_frontend::Request = request;
                         let dequeued = Instant::now();
-                        if endpoint_peers.get(&q.endpoint).is_some_and(|ieee| busy.contains(ieee)) {
+                        if let Some(&ieee) = endpoint_peers.get(&q.endpoint)
+                            && busy.contains(&ieee)
+                        {
+                            // A command with no deadline that is still waiting for this
+                            // device's answer gives way to this one.
+                            pipeline::supersede(ieee);
                             // A controller's absolute light command waiting behind the light's
                             // previous one is answered now, as it would be on send: the controller
                             // sends its next slider position only after this answer. A newer one of
@@ -1567,7 +1578,7 @@ async fn main() -> Result<()> {
                             continue;
                         }
                         if (q.reply.is_closed() && answered_early.is_none())
-                            || q.deadline <= Instant::now()
+                            || (q.deadline <= Instant::now() && !pipeline::unbounded(&routes, &q))
                             || q.permit.as_ref().is_some_and(|p| !p.current())
                         {
                             continue;

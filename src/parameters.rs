@@ -147,6 +147,10 @@ struct Heard {
 
 /// A write not yet confirmed by the device.
 struct Write {
+    /// This write and no other: the task sending it, the device's answer and
+    /// a report that confirms it all find it by this, never by its parameter,
+    /// as an earlier write of the same parameter may still be unanswered.
+    id: u64,
     ieee: u64,
     name: String,
     value: Json,
@@ -159,8 +163,21 @@ struct Write {
 enum Stage {
     /// Waiting for a sleepy device to be heard.
     Held,
-    /// On its way, or accepted and waiting for the device's report.
+    /// On its way since no later than this.
     Sent(Instant),
+    /// A Tuya datapoint write the device's Default Response accepted, received
+    /// at this moment; waiting for the device's report of the datapoint.
+    Accepted(Instant),
+}
+
+impl Stage {
+    /// When the write left, if it has.
+    fn sent(self) -> Option<Instant> {
+        match self {
+            Stage::Held => None,
+            Stage::Sent(at) | Stage::Accepted(at) => Some(at),
+        }
+    }
 }
 
 /// Parameter values and writes in progress. Shared by the radio loop's report
@@ -169,6 +186,7 @@ enum Stage {
 pub struct Live {
     heard: BTreeMap<(u64, String), Heard>,
     writes: Vec<Write>,
+    next_write: u64,
     /// Reads asked for sleepy devices, run when the device is next heard.
     held_reads: BTreeMap<u64, Vec<(Option<String>, Option<UnboundedSender<String>>)>>,
     /// Reporting reads and changes asked for sleepy devices.
@@ -410,7 +428,7 @@ async fn reporting_once(ieee: u64, job: &Reporting, asker: &Option<UnboundedSend
         value::{DataType, Value},
     };
     let until = unbounded();
-    let member = Pipelined.resolve(ieee, until).await?;
+    let member = Pipelined.resolve(ieee, Some(until)).await?;
     let peer = (ieee, job.endpoint);
     if let Some((ty, minimum, maximum, change)) = &job.configure {
         let data_type = DataType::try_from(*ty).map_err(|e| anyhow::anyhow!("{e:?}"))?;
@@ -420,7 +438,7 @@ async fn reporting_once(ieee: u64, job: &Reporting, asker: &Option<UnboundedSend
             configuration: Configuration::Reported { data_type, minimum: *minimum, maximum: *maximum, change },
         };
         let mut frame = general_frame(Payload::ConfigureReporting(vec![record]))?;
-        let reply = Pipelined.exchange(&member, peer, job.cluster, &mut frame, 0x07, until).await?;
+        let reply = Pipelined.exchange(&member, peer, job.cluster, &mut frame, 0x07, Some(until)).await?;
         let full = response_frame(0x07, &reply.value);
         let frame = Frame::decode(&full).map_err(|e| anyhow::anyhow!("{e:?}"))?;
         match Payload::decode(frame).map_err(|e| anyhow::anyhow!("{e:?}"))? {
@@ -435,7 +453,7 @@ async fn reporting_once(ieee: u64, job: &Reporting, asker: &Option<UnboundedSend
     }
     let key = ReportingKey { direction: ReportingDirection::Reported, id: job.attribute };
     let mut frame = general_frame(Payload::ReadReportingConfiguration(vec![key]))?;
-    let reply = Pipelined.exchange(&member, peer, job.cluster, &mut frame, 0x09, until).await?;
+    let reply = Pipelined.exchange(&member, peer, job.cluster, &mut frame, 0x09, Some(until)).await?;
     let full = response_frame(0x09, &reply.value);
     let frame = Frame::decode(&full).map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let Payload::ReadReportingConfigurationResponse(rows) = Payload::decode(frame).map_err(|e| anyhow::anyhow!("{e:?}"))? else {
@@ -465,7 +483,7 @@ fn describe(live: &Shared, ieee: u64, peer: &Peer, name: Option<&str>) -> Result
         .into_iter()
         .map(|p| {
             let heard = live.heard.get(&(ieee, p.name.clone()));
-            let write = live.writes.iter().find(|w| w.ieee == ieee && w.name == p.name);
+            let write = live.writes.iter().rfind(|w| w.ieee == ieee && w.name == p.name);
             let mut line = json!({
                 "name": p.name, "label": p.label, "unit": p.unit, "kind": p.kind, "category": p.category,
                 "min": p.min, "max": p.max, "step": p.step, "values": p.values,
@@ -482,6 +500,7 @@ fn describe(live: &Shared, ieee: u64, peer: &Peer, name: Option<&str>) -> Result
                 line["pending"] = json!({"value": w.value, "stage": match w.stage {
                     Stage::Held => "held until the device is next heard".to_owned(),
                     Stage::Sent(at) => format!("sent {} s ago, not yet confirmed", at.elapsed().as_secs()),
+                    Stage::Accepted(at) => format!("accepted {} s ago, waiting for the device's report", at.elapsed().as_secs()),
                 }});
             }
             // Leave out what a source did not say.
@@ -522,12 +541,14 @@ fn set(
         say(&old.asker, format!("REPLACED by a new value {value}"));
     }
     let held = !listening(ieee, peer);
-    l.writes.push(Write { ieee, name: p.name.clone(), value: value.clone(), wire, stage: Stage::Held, asker: Some(asker.clone()) });
+    let id = l.next_write;
+    l.next_write += 1;
+    l.writes.push(Write { id, ieee, name: p.name.clone(), value: value.clone(), wire, stage: Stage::Held, asker: Some(asker.clone()) });
     drop(l);
     if held {
         let _ = asker.send(format!("HELD {} = {value}: the device sleeps; it goes out when the device is next heard", p.name));
     } else {
-        start_write(peers.clone(), live.clone(), ieee, p.name.clone());
+        start_write(peers.clone(), live.clone(), ieee, id);
     }
     Ok(())
 }
@@ -553,62 +574,75 @@ fn read(
     Ok(())
 }
 
-/// Send the oldest held write of `name` to `ieee`.
-fn start_write(peers: Rc<Peers>, live: Shared, ieee: u64, name: String) {
+/// Send write `id` to `ieee`, if it is still held. Each write has its own
+/// task; whatever settles a write first (this task, a report, a newer value or
+/// the device leaving) removes it and tells the operator, and the others then
+/// leave it alone.
+fn start_write(peers: Rc<Peers>, live: Shared, ieee: u64, id: u64) {
     crate::pipeline::start_task(async move {
-        let asker = {
+        let (name, asker) = {
             let mut l = live.borrow_mut();
-            let Some(w) = l.writes.iter_mut().find(|w| w.ieee == ieee && w.name == name && w.stage == Stage::Held) else {
+            let Some(w) = l.writes.iter_mut().find(|w| w.id == id && w.stage == Stage::Held) else {
                 return;
             };
             w.stage = Stage::Sent(Instant::now());
-            w.asker.clone()
+            (w.name.clone(), w.asker.clone())
         };
-        let outcome = write_once(&peers, &live, ieee, &name).await;
+        let outcome = write_once(&peers, &live, ieee, id, &name).await;
         let mut l = live.borrow_mut();
-        let i = l.writes.iter().position(|w| w.ieee == ieee && w.name == name && matches!(w.stage, Stage::Sent(_)));
+        let Some(i) = l.writes.iter().position(|w| w.id == id) else {
+            // Settled while on its way, and the operator told so already.
+            return;
+        };
         match outcome {
             // A Tuya write: the device's report of the datapoint confirms it.
-            Ok(None) => say(&asker, format!("SENT {name}; the device accepted the frame, waiting for its report of the new value")),
-            Ok(Some(confirmed)) => {
-                if let Some(i) = i {
-                    let w = l.writes.remove(i);
-                    l.heard.insert((ieee, name.clone()), Heard { value: w.value.clone(), at: Instant::now(), how: "write accepted" });
+            Ok(Answer::Accepted(at)) => {
+                l.writes[i].stage = Stage::Accepted(at);
+                say(&asker, format!("SENT {name}; the device accepted the frame, waiting for its report of the new value"));
+            }
+            Ok(Answer::Confirmed(at)) => {
+                let w = l.writes.remove(i);
+                // Answers are handled in the order their tasks run, not the
+                // order they were received: keep the newest.
+                if l.heard.get(&(ieee, name.clone())).is_none_or(|h| h.at <= at) {
+                    l.heard.insert((ieee, name.clone()), Heard { value: w.value.clone(), at, how: "write accepted" });
                 }
-                say(&asker, format!("CONFIRMED {name} = {confirmed}: the device accepted the write"));
+                say(&asker, format!("CONFIRMED {name} = {}: the device accepted the write", w.value));
             }
             Err(e) => {
-                if let Some(i) = i {
-                    l.writes.remove(i);
-                }
+                l.writes.remove(i);
                 say(&asker, format!("FAILED {e:#}. The write was sent at most once; read the value before trying again"));
             }
         }
     });
 }
 
-/// Send one write. `Some(value)` when the device's answer confirms it.
-async fn write_once(peers: &Peers, live: &Shared, ieee: u64, name: &str) -> Result<Option<Json>> {
+/// What the device said to a write, and when its answer was received.
+#[derive(Debug, PartialEq)]
+enum Answer {
+    /// A ZCL Write Attributes Response with success.
+    Confirmed(Instant),
+    /// A Default Response accepting a Tuya datapoint frame.
+    Accepted(Instant),
+}
+
+/// Send write `id` once.
+async fn write_once(peers: &Peers, live: &Shared, ieee: u64, id: u64, name: &str) -> Result<Answer> {
     let peer = peers.get(ieee).context("device gone")?;
     let p = peer.parameter(name).context("parameter gone")?;
-    let value = live
-        .borrow()
-        .writes
-        .iter()
-        .find(|w| w.ieee == ieee && w.name == name)
-        .map(|w| w.value.clone())
-        .context("write withdrawn")?;
+    let until = unbounded();
+    let member = Pipelined.resolve(ieee, Some(until)).await?;
+    // Taken only now: the device may have left while its address was looked up.
+    let value = live.borrow().writes.iter().find(|w| w.id == id).map(|w| w.value.clone()).context("write withdrawn")?;
     let ep = peer.endpoint_for(p).context("no endpoint")?;
     let request = p.set(ep, &value, 0)?;
     let mut frame = request.frame;
-    let until = unbounded();
-    let member = Pipelined.resolve(ieee, until).await?;
     match &p.write.as_ref().context("no write")?.address {
         Address::ZclAttribute { .. } => {
-            let reply = Pipelined.exchange(&member, (ieee, request.endpoint), request.cluster, &mut frame, 0x04, until).await?;
+            let reply = Pipelined.exchange(&member, (ieee, request.endpoint), request.cluster, &mut frame, 0x04, Some(until)).await?;
             // Write Attributes Response: one success status, or a status per failed attribute.
             match reply.value.as_slice() {
-                [0] => Ok(Some(value)),
+                [0] => Ok(Answer::Confirmed(reply.received)),
                 [status, ..] => bail!("the device refused the write with status {status:#04x}"),
                 [] => bail!("empty Write Attributes Response"),
             }
@@ -616,9 +650,9 @@ async fn write_once(peers: &Peers, live: &Shared, ieee: u64, name: &str) -> Resu
         Address::TuyaDp { .. } => {
             // Ask for the Default Response, so a delivered and accepted frame is known.
             frame[0] &= !0x10;
-            let reply = Pipelined.exchange(&member, (ieee, request.endpoint), request.cluster, &mut frame, 0x0b, until).await?;
+            let reply = Pipelined.exchange(&member, (ieee, request.endpoint), request.cluster, &mut frame, 0x0b, Some(until)).await?;
             match reply.value.as_slice() {
-                [_, 0] => Ok(None),
+                [_, 0] => Ok(Answer::Accepted(reply.received)),
                 [_, status] => bail!("the device refused the datapoint with status {status:#04x}"),
                 _ => bail!("malformed Default Response"),
             }
@@ -642,7 +676,7 @@ async fn read_once(peers: &Peers, live: &Shared, ieee: u64, name: Option<&str>, 
         None => peer.parameters().collect(),
     };
     let until = unbounded();
-    let member = Pipelined.resolve(ieee, until).await?;
+    let member = Pipelined.resolve(ieee, Some(until)).await?;
     let mut tuya_asked = false;
     for p in params {
         match p.write.as_ref().map(|w| &w.address) {
@@ -650,7 +684,7 @@ async fn read_once(peers: &Peers, live: &Shared, ieee: u64, name: Option<&str>, 
                 let Some(ep) = peer.endpoint_for(p) else { continue };
                 let request = p.read_request(ep, 0)?;
                 let mut frame = request.frame;
-                let reply = Pipelined.exchange(&member, (ieee, ep), request.cluster, &mut frame, 0x01, until).await?;
+                let reply = Pipelined.exchange(&member, (ieee, ep), request.cluster, &mut frame, 0x01, Some(until)).await?;
                 let payload = reply.value.as_slice();
                 ensure!(payload.len() >= 3 && u16::from_le_bytes([payload[0], payload[1]]) == *attribute, "unexpected Read Attributes Response");
                 if payload[2] != 0 {
@@ -671,7 +705,7 @@ async fn read_once(peers: &Peers, live: &Shared, ieee: u64, name: Option<&str>, 
                 let ep = peer.endpoint_for(p).unwrap_or(1);
                 let mut frame = zigbee_devices::parameters::tuya_query(ep, 0).frame;
                 frame[0] &= !0x10;
-                Pipelined.exchange(&member, (ieee, ep), TUYA_CLUSTER, &mut frame, 0x0b, until).await?;
+                Pipelined.exchange(&member, (ieee, ep), TUYA_CLUSTER, &mut frame, 0x0b, Some(until)).await?;
                 say(asker, "ASKED the device to report all its datapoints; `--config get` shows them as they arrive");
             }
             _ => {}
@@ -685,9 +719,9 @@ async fn read_once(peers: &Peers, live: &Shared, ieee: u64, name: Option<&str>, 
 pub fn heard(peers: &Rc<Peers>, live: &Shared, r: &Report) {
     let Some(peer) = peers.get(r.ieee) else { return };
     // A sleepy device listens just after it talks.
-    let due: Vec<String> = live.borrow().writes.iter().filter(|w| w.ieee == r.ieee && w.stage == Stage::Held).map(|w| w.name.clone()).collect();
-    for name in due {
-        start_write(peers.clone(), live.clone(), r.ieee, name);
+    let due: Vec<u64> = live.borrow().writes.iter().filter(|w| w.ieee == r.ieee && w.stage == Stage::Held).map(|w| w.id).collect();
+    for id in due {
+        start_write(peers.clone(), live.clone(), r.ieee, id);
     }
     if let Some(reads) = live.borrow_mut().held_reads.remove(&r.ieee) {
         for (name, asker) in reads {
@@ -705,19 +739,52 @@ pub fn heard(peers: &Rc<Peers>, live: &Shared, r: &Report) {
     for (p, value) in observed(peer, r) {
         let mut l = live.borrow_mut();
         l.heard.insert((r.ieee, p.name.clone()), Heard { value: value.clone(), at: r.received, how: "report" });
-        // A Tuya write is confirmed by the device's report of the datapoint after it was sent.
-        if let Some(i) = l.writes.iter().position(|w| {
-            w.ieee == r.ieee && w.name == p.name && matches!(w.stage, Stage::Sent(at) if r.received >= at)
-                && matches!(p.write.as_ref().map(|x| &x.address), Some(Address::TuyaDp { .. }))
-        }) {
-            let w = l.writes.remove(i);
-            let same = p.encode(&value).ok() == Some(w.wire);
-            say(&w.asker, if same {
-                format!("CONFIRMED {} = {value}: the device reports the new value", p.name)
-            } else {
-                format!("FAILED {} reports {value}, not the {} asked for", p.name, w.value)
-            });
+        if matches!(p.write.as_ref().map(|x| &x.address), Some(Address::TuyaDp { .. })) {
+            settle_tuya(&mut l, r, p, &value);
         }
+    }
+}
+
+/// Settle the Tuya writes of `p` that a report of `value` answers. A Tuya
+/// report carries no reference to the write it follows, so it is matched by
+/// value and time: it can answer only writes sent before it was received,
+/// oldest first, as the device takes them in that order.
+///
+/// The newest of those asking for `value` is confirmed, and the earlier ones
+/// were overtaken by it. A report of a value no write asked for fails only
+/// the writes the device had already accepted when the report was received:
+/// a report received sooner may have left the device before the write
+/// arrived, so those writes wait for the next report.
+fn settle_tuya(l: &mut Live, r: &Report, p: &Parameter, value: &Json) {
+    let wire = p.encode(value).ok();
+    let answerable: Vec<usize> = (0..l.writes.len())
+        .filter(|&i| {
+            let w = &l.writes[i];
+            w.ieee == r.ieee && w.name == p.name && w.stage.sent().is_some_and(|at| r.received >= at)
+        })
+        .collect();
+    let settled: Vec<(usize, String)> = match answerable.iter().rposition(|&i| Some(l.writes[i].wire) == wire) {
+        Some(k) => answerable[..=k]
+            .iter()
+            .enumerate()
+            .map(|(j, &i)| {
+                let line = if j == k {
+                    format!("CONFIRMED {} = {value}: the device reports the new value", p.name)
+                } else {
+                    format!("SUPERSEDED {} = {}: the device reports {value}, from a later write", p.name, l.writes[i].value)
+                };
+                (i, line)
+            })
+            .collect(),
+        None => answerable
+            .into_iter()
+            .filter(|&i| matches!(l.writes[i].stage, Stage::Accepted(at) if r.received > at))
+            .map(|i| (i, format!("FAILED {} reports {value}, not the {} asked for", p.name, l.writes[i].value)))
+            .collect(),
+    };
+    for (i, line) in settled.into_iter().rev() {
+        let w = l.writes.remove(i);
+        say(&w.asker, line);
     }
 }
 
@@ -727,7 +794,10 @@ pub fn retire(live: &Shared, ieee: u64) {
     l.heard.retain(|(i, _), _| *i != ieee);
     l.writes.retain(|w| {
         if w.ieee == ieee {
-            say(&w.asker, format!("FAILED {} withdrawn: the device left or rejoined", w.name));
+            say(&w.asker, match w.stage {
+                Stage::Held => format!("FAILED {} withdrawn before it was sent: the device left or rejoined", w.name),
+                _ => format!("FAILED {} withdrawn: the device left or rejoined after the write was sent, and may or may not have taken it; read the value before trying again", w.name),
+            });
             false
         } else {
             true
@@ -943,5 +1013,204 @@ mod tests {
         ask(&peers, &live, Ask::Set { device: "96".into(), name: "maximum_range".into(), value: json!(20) }, tx, &|_| None);
         assert!(rx.recv().await.unwrap().starts_with("FAILED 20 is above the maximum"));
         assert_eq!(live.borrow().writes.len(), 1, "a refused value leaves the held write alone");
+    }
+
+    // Writes against the real pipeline queue, its device answered by hand.
+
+    use crate::pipeline::testing;
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    const RADAR: u64 = 0xa4c138232aa1eb3c;
+    const SENSOR: u64 = 0x0017_8801_0000_0001;
+
+    /// The radar (Tuya datapoints) and a Philips motion sensor (a ZCL attribute).
+    fn devices(listening: bool) -> (Rc<Peers>, Shared) {
+        testing::reset();
+        let mut peers = radar();
+        peers.0.get_mut(&RADAR).unwrap().listening = Some(listening);
+        peers.add(SENSOR, 50, "Philips", "SML001", [(2, BTreeSet::from([0x0406]))], Some(listening)).unwrap();
+        assert!(peers.get(SENSOR).is_some(), "the table knows the SML001");
+        (Rc::new(peers), Shared::default())
+    }
+
+    fn set_to(peers: &Rc<Peers>, live: &Shared, device: &str, name: &str, value: Json) -> UnboundedReceiver<String> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        ask(peers, live, Ask::Set { device: device.into(), name: name.into(), value }, tx, &|_| None);
+        rx
+    }
+
+    /// What the operator has been told so far.
+    fn told(rx: &mut UnboundedReceiver<String>) -> Vec<String> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    fn at(ms: u64) -> Instant {
+        Instant::now() + Duration::from_millis(ms)
+    }
+
+    /// The radar's dataReport of its maximum range, in centimetres.
+    fn range_report(cm: u32, received: Instant) -> Report {
+        let mut body = vec![0x09, 5, 0x02, 0x01, 0x02, 4, 2, 0, 4];
+        body.extend(cm.to_be_bytes());
+        Report { received, ..report(body) }
+    }
+
+    /// The datapoint a Tuya dataRequest sets, in centimetres.
+    fn range_sent(frame: &[u8]) -> u32 {
+        assert_eq!(frame[2], 0x00, "dataRequest");
+        u32::from_be_bytes(frame[frame.len() - 4..].try_into().unwrap())
+    }
+
+    /// The occupancy timeout a Write Attributes frame carries.
+    fn timeout_sent(frame: &[u8]) -> u16 {
+        assert_eq!(frame[2], 0x02, "Write Attributes");
+        u16::from_le_bytes(frame[frame.len() - 2..].try_into().unwrap())
+    }
+
+    const ACCEPTED: [u8; 2] = [0x00, 0x00];
+
+    #[tokio::test]
+    async fn a_second_write_sends_its_own_value_while_the_first_is_unanswered() {
+        let (peers, live) = devices(true);
+        let mut first = set_to(&peers, &live, "50", "occupancy_timeout", json!(30));
+        let [a] = <[_; 1]>::try_from(testing::run()).ok().unwrap();
+        let mut second = set_to(&peers, &live, "50", "occupancy_timeout", json!(60));
+        let [b] = <[_; 1]>::try_from(testing::run()).ok().unwrap();
+        assert_eq!((a.peer, a.cluster, timeout_sent(&a.frame)), ((SENSOR, 2), 0x0406, 30));
+        assert_eq!(timeout_sent(&b.frame), 60, "the second write's frame carries the second value");
+        // The device answers the second first, and the first was received last.
+        b.answer(&[0], at(10));
+        assert!(testing::run().is_empty());
+        assert_eq!(told(&mut second), ["CONFIRMED occupancy_timeout = 60: the device accepted the write"]);
+        assert!(told(&mut first).is_empty(), "the first write is still its own and unanswered");
+        a.answer(&[0], at(20));
+        assert!(testing::run().is_empty());
+        assert_eq!(told(&mut first), ["CONFIRMED occupancy_timeout = 30: the device accepted the write"]);
+        assert!(live.borrow().writes.is_empty());
+        assert_eq!(live.borrow().heard[&(SENSOR, "occupancy_timeout".to_owned())].value, json!(30));
+    }
+
+    #[tokio::test]
+    async fn the_device_value_is_the_newest_answer_whichever_task_runs_last() {
+        let (peers, live) = devices(true);
+        let _first = set_to(&peers, &live, "50", "occupancy_timeout", json!(30));
+        let [a] = <[_; 1]>::try_from(testing::run()).ok().unwrap();
+        let _second = set_to(&peers, &live, "50", "occupancy_timeout", json!(60));
+        let [b] = <[_; 1]>::try_from(testing::run()).ok().unwrap();
+        // Both answered before either task runs; the first write's answer came later.
+        a.answer(&[0], at(20));
+        b.answer(&[0], at(10));
+        testing::run();
+        assert_eq!(live.borrow().heard[&(SENSOR, "occupancy_timeout".to_owned())].value, json!(30));
+    }
+
+    #[tokio::test]
+    async fn a_tuya_write_awaiting_its_report_is_not_sent_again_by_the_next() {
+        let (peers, live) = devices(true);
+        let mut first = set_to(&peers, &live, "96", "maximum_range", json!(4.5));
+        let [a] = <[_; 1]>::try_from(testing::run()).ok().unwrap();
+        a.answer(&ACCEPTED, at(10));
+        assert!(testing::run().is_empty());
+        assert!(told(&mut first)[0].starts_with("SENT maximum_range"));
+        let mut second = set_to(&peers, &live, "96", "maximum_range", json!(6));
+        let [b] = <[_; 1]>::try_from(testing::run()).ok().unwrap();
+        assert_eq!(range_sent(&b.frame), 600, "the second write sends 6 m, not the first write's 4.5 m again");
+        b.answer(&ACCEPTED, at(20));
+        testing::run();
+        heard(&peers, &live, &range_report(600, at(30)));
+        assert_eq!(told(&mut first), ["SUPERSEDED maximum_range = 4.5: the device reports 6, from a later write"]);
+        assert_eq!(&told(&mut second)[1..], ["CONFIRMED maximum_range = 6: the device reports the new value"]);
+        assert!(live.borrow().writes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_report_already_on_its_way_does_not_answer_a_write() {
+        let (peers, live) = devices(true);
+        let mut rx = set_to(&peers, &live, "96", "maximum_range", json!(4.5));
+        let [a] = <[_; 1]>::try_from(testing::run()).ok().unwrap();
+        // The device's report of its old range, received after the write left
+        // but before the device accepted it.
+        heard(&peers, &live, &range_report(600, at(5)));
+        assert!(told(&mut rx).is_empty(), "the old value does not fail the write");
+        a.answer(&ACCEPTED, at(10));
+        testing::run();
+        assert!(told(&mut rx)[0].starts_with("SENT"));
+        heard(&peers, &live, &range_report(450, at(20)));
+        assert_eq!(told(&mut rx), ["CONFIRMED maximum_range = 4.5: the device reports the new value"]);
+    }
+
+    #[tokio::test]
+    async fn a_report_after_the_device_accepted_a_write_settles_it() {
+        let (peers, live) = devices(true);
+        let mut rx = set_to(&peers, &live, "96", "maximum_range", json!(4.5));
+        let [a] = <[_; 1]>::try_from(testing::run()).ok().unwrap();
+        a.answer(&ACCEPTED, at(10));
+        testing::run();
+        told(&mut rx);
+        heard(&peers, &live, &range_report(600, at(20)));
+        assert_eq!(told(&mut rx), ["FAILED maximum_range reports 6, not the 4.5 asked for"]);
+        assert!(live.borrow().writes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_report_before_the_default_response_ends_the_write() {
+        let (peers, live) = devices(true);
+        let mut rx = set_to(&peers, &live, "96", "maximum_range", json!(4.5));
+        let [a] = <[_; 1]>::try_from(testing::run()).ok().unwrap();
+        heard(&peers, &live, &range_report(450, at(5)));
+        assert_eq!(told(&mut rx), ["CONFIRMED maximum_range = 4.5: the device reports the new value"]);
+        a.answer(&ACCEPTED, at(10));
+        testing::run();
+        assert!(told(&mut rx).is_empty(), "nothing after CONFIRMED");
+        assert!(live.borrow().writes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_answer_after_a_rejoin_settles_neither_the_withdrawn_write_nor_the_next() {
+        let (peers, live) = devices(true);
+        let mut first = set_to(&peers, &live, "50", "occupancy_timeout", json!(30));
+        let [a] = <[_; 1]>::try_from(testing::run()).ok().unwrap();
+        retire(&live, SENSOR);
+        let line = told(&mut first).join("\n");
+        assert!(line.starts_with("FAILED occupancy_timeout withdrawn") && line.contains("may or may not have taken it"), "{line}");
+        let mut second = set_to(&peers, &live, "50", "occupancy_timeout", json!(60));
+        let [b] = <[_; 1]>::try_from(testing::run()).ok().unwrap();
+        a.answer(&[0], at(10));
+        testing::run();
+        assert!(told(&mut first).is_empty(), "no CONFIRMED after withdrawn");
+        assert!(told(&mut second).is_empty(), "the old answer does not confirm the new write");
+        assert_eq!(live.borrow().writes.len(), 1);
+        b.answer(&[0], at(20));
+        testing::run();
+        assert_eq!(told(&mut second), ["CONFIRMED occupancy_timeout = 60: the device accepted the write"]);
+    }
+
+    #[tokio::test]
+    async fn a_write_withdrawn_while_its_address_is_looked_up_is_never_sent() {
+        let (peers, live) = devices(true);
+        let mut rx = set_to(&peers, &live, "50", "occupancy_timeout", json!(30));
+        testing::poll();
+        retire(&live, SENSOR);
+        assert!(testing::run().is_empty(), "no frame goes out");
+        assert!(told(&mut rx)[0].starts_with("FAILED occupancy_timeout withdrawn"));
+        assert!(told(&mut rx).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_sleepy_device_gets_its_held_write_once_and_its_waking_report_does_not_answer_it() {
+        let (peers, live) = devices(false);
+        let mut rx = set_to(&peers, &live, "96", "maximum_range", json!(4.5));
+        assert!(told(&mut rx)[0].starts_with("HELD"));
+        // Two frames as it wakes, heard before the write's task runs; the
+        // first already carries the value asked for.
+        heard(&peers, &live, &range_report(450, at(1)));
+        heard(&peers, &live, &range_report(450, at(2)));
+        let [a] = <[_; 1]>::try_from(testing::run()).ok().unwrap();
+        assert_eq!(range_sent(&a.frame), 450);
+        assert!(told(&mut rx).is_empty(), "reports from before the write left answer nothing");
+        a.answer(&ACCEPTED, at(10));
+        testing::run();
+        heard(&peers, &live, &range_report(450, at(20)));
+        assert_eq!(&told(&mut rx)[1..], ["CONFIRMED maximum_range = 4.5: the device reports the new value"]);
     }
 }
