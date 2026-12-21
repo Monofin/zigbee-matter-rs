@@ -5,6 +5,10 @@ edition = "2024"
 publish = false
 license = "MIT OR Apache-2.0"
 
+[features]
+# Fixtures for other crates' tests. Nothing a real radio would accept.
+test-fixtures = []
+
 [dependencies]
 redb = "=5.0.0"
 anyhow = "1"

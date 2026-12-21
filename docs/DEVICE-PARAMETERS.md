@@ -70,14 +70,25 @@ stop waiting at any time without withdrawing the write.
   says success, `FAILED` with the status it gave otherwise.
 - Tuya datapoint: `SENT` once the device's Default Response accepts the
   frame, then `CONFIRMED` when the device reports the datapoint with the
-  new value, or `FAILED` if it reports another value.
+  new value, or `FAILED` if it reports another value after accepting the
+  frame. A report received before the device accepted the frame may have
+  left the device before the write arrived: it confirms the write if it
+  carries the new value, and otherwise answers nothing. A Tuya report names
+  no write, so it is matched by value: with several writes of one datapoint
+  unanswered, a report of a later write's value confirms that write and ends
+  the earlier ones as `SUPERSEDED`.
 - A device whose radio sleeps (from its Node Descriptor, its parent's child
   table, or the interview) gets the write, or a read, the next time the
   bridge hears from it: `HELD` says so. A second `set` of the same parameter
   replaces a held write (`REPLACED`); a write already sent stays until the
   device answers it.
 - A device that leaves or rejoins without its network key loses its values
-  and writes in progress. A secured rejoin keeps them.
+  and writes in progress: `FAILED ... withdrawn`. A write already sent may
+  or may not have been taken; any answer the device gives to it later is
+  ignored, and is never taken for a newer write. A secured rejoin keeps them.
+- Each write is its own: a second `set` of a parameter whose earlier write is
+  still unanswered sends the second value, and each answer settles only the
+  write it belongs to.
 
 ## Matter
 
