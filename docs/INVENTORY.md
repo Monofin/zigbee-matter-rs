@@ -215,6 +215,15 @@ only the ConfigurationVersion change. Apple Home has been seen to follow a hide
 only after a bridge restart, and to stall for a while after shows; hide in one
 request, and show again only when you must.
 
+A `hide-from` or `show-to` succeeds only once the node has given that fabric
+its new view. If the node refuses it (it could not save its state, say), the
+fabric leaves the bridge before the view reaches it, or the Matter server
+stops, the command fails and says why, and `hidden.json` and the node's views
+are put back as they were. `--devices list` marks a fabric whose view the node
+refused at any other time, such as at start, with `NOT APPLIED` and the
+reason. The bench check for all of this is in
+[PER-FABRIC-VIEWS-QUALIFICATION.md](PER-FABRIC-VIEWS-QUALIFICATION.md).
+
 The sets are kept in `hidden.json` under `hidden_from`, by Compressed Fabric
 Identifier, so they hold across restarts and across a controller's fabric
 getting a new index, and apply to a fabric commissioned later. Removing the

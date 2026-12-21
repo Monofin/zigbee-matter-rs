@@ -145,9 +145,30 @@ pub fn serve(dir: &Path, updates: Sender<(Update, Reply)>, full: Update, hidden:
     *STATE.lock().unwrap() = Some(State { dir: dir.to_owned(), updates, full, hidden });
 }
 
+/// Held by whatever changes the served composition or the hidden sets: a
+/// live inventory change for the whole of it, an operator's hide or show
+/// for the whole of theirs. They wait their turn here, a live inventory
+/// change without blocking the thread the Matter server runs on, so the
+/// server answers whichever goes first. (Before, a hide holding [`STATE`]
+/// while it waited for the server, and an inventory change taking [`STATE`]
+/// on the server's own thread, stopped the bridge for good.)
+pub static COMPOSITION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Applies a live inventory change whose composition is `full`: `apply`
+/// gets it less the hidden endpoints and has the server take it. Returns
+/// what the server applied and whether hidden.json kept up.
+pub async fn change_inventory(
+    full: Update,
+    apply: impl AsyncFnOnce(Update) -> Result<Applied>,
+) -> Result<(Applied, Result<()>)> {
+    let _composition = COMPOSITION.lock().await;
+    let applied = apply(for_inventory(&full)).await?;
+    Ok((applied, inventory_applied(full)))
+}
+
 /// The update an inventory change to `full` sends: `full` less the hidden
 /// endpoints.
-pub fn for_inventory(full: &Update) -> Update {
+fn for_inventory(full: &Update) -> Update {
     match STATE.lock().unwrap().as_ref() {
         Some(s) => shown(full, &s.hidden.all),
         None => full.clone(),
@@ -156,7 +177,7 @@ pub fn for_inventory(full: &Update) -> Update {
 
 /// The inventory change to `full` was applied. Hidden endpoints it retired
 /// leave the hidden set.
-pub fn inventory_applied(full: Update) -> Result<()> {
+fn inventory_applied(full: Update) -> Result<()> {
     let mut guard = STATE.lock().unwrap();
     let Some(s) = guard.as_mut() else {
         return Ok(());
@@ -236,8 +257,12 @@ fn fabric_lines(fabrics: &[FabricInfo]) -> Vec<String> {
         .map(|f| {
             let label = if f.label.is_empty() { String::new() } else { format!(" \"{}\"", f.label) };
             let hidden = if f.hidden.is_empty() { "nothing hidden".to_owned() } else { format!("hidden {:?}", f.hidden) };
+            let refused = match &f.refused {
+                Some(why) => format!(" (NOT APPLIED: the node refused it: {why})"),
+                None => String::new(),
+            };
             format!(
-                "Fabric {} {:016X}: vendor {:#06x}{label}, bridge node {:X}, {hidden}",
+                "Fabric {} {:016X}: vendor {:#06x}{label}, bridge node {:X}, {hidden}{refused}",
                 f.index, f.compressed_id, f.vendor_id, f.node_id
             )
         })
@@ -295,6 +320,8 @@ impl Ask {
 /// Carry out `ask`. Blocks until the Matter server has applied a change:
 /// call it off the bridge's own thread.
 pub fn ask(ask: &Ask) -> Result<Vec<String>> {
+    // Called off the server's thread (pairing.rs), so it may block here.
+    let _composition = if *ask == Ask::List { None } else { Some(COMPOSITION.blocking_lock()) };
     let (eps, hide) = match ask {
         Ask::List => {
             let guard = STATE.lock().unwrap();
@@ -358,7 +385,28 @@ pub fn ask(ask: &Ask) -> Result<Vec<String>> {
 fn per_fabric(fabric: Fabric, eps: &BTreeSet<u16>, hide: bool) -> Result<Vec<String>> {
     let mut guard = STATE.lock().unwrap();
     let s = guard.as_mut().ok_or_else(|| anyhow!("the Matter server is not serving yet"))?;
-    let id = fabric.resolve(&matter_frontend::fabrics())?;
+    per_fabric_with(s, &matter_frontend::fabrics(), fabric, eps, hide, |views| {
+        matter_frontend::set_views(views).blocking_recv().map_err(|_| anyhow!("the Matter server has stopped"))
+    })
+}
+
+/// [`per_fabric`], with `fabrics` the table as last seen and `give` handing
+/// the node all the views and returning the table once it has applied them.
+///
+/// hidden.json is stored first, so a restart never shows what the operator
+/// was told is hidden. It is the operator's answer only if the node gave the
+/// fabric its view: if the node refused, the fabric has left the bridge or
+/// the server has stopped, hidden.json and the node's views go back to what
+/// they were and the ask fails.
+fn per_fabric_with(
+    s: &mut State,
+    fabrics: &[FabricInfo],
+    fabric: Fabric,
+    eps: &BTreeSet<u16>,
+    hide: bool,
+    mut give: impl FnMut(Views) -> Result<Vec<FabricInfo>>,
+) -> Result<Vec<String>> {
+    let id = fabric.resolve(fabrics)?;
     let unknown: Vec<_> = eps.iter().filter(|ep| !s.full.kinds.contains_key(ep)).collect();
     ensure!(unknown.is_empty(), "not bridged endpoints: {unknown:?}");
     let before = s.hidden.from.get(&id).cloned().unwrap_or_default();
@@ -375,16 +423,27 @@ fn per_fabric(fabric: Fabric, eps: &BTreeSet<u16>, hide: bool) -> Result<Vec<Str
     } else {
         next.from.insert(id, after);
     }
-    // Stored first, as above.
     store(&s.dir, &next)?;
-    let fabrics = matter_frontend::set_views(next.from.clone())
-        .blocking_recv()
-        .map_err(|_| anyhow!("the Matter server has stopped"));
-    let fabrics = match fabrics {
+    let outcome = give(next.from.clone()).and_then(|fabrics| {
+        match fabrics.iter().find(|f| f.compressed_id == id) {
+            None => Err(anyhow!("fabric {id:016X} left the bridge before it was given its view")),
+            Some(FabricInfo { refused: Some(why), .. }) => Err(anyhow!("the node refused fabric {id:016X} its view: {why}")),
+            Some(_) => Ok(fabrics),
+        }
+    });
+    let fabrics = match outcome {
         Ok(f) => f,
         Err(e) => {
-            store(&s.dir, &s.hidden).context("putting hidden.json back")?;
-            return Err(e);
+            // The node may hold the new view in memory even when it could not
+            // save it, so it is given the old views back too.
+            let back = give(s.hidden.from.clone());
+            let stored = store(&s.dir, &s.hidden);
+            eprintln!("Matter: {e:#}");
+            return Err(match (stored, back) {
+                (Err(put), _) => e.context(format!("hidden.json could not be put back ({put:#}): fix it before restarting")),
+                (Ok(()), Err(back)) => e.context(format!("hidden.json is unchanged; the node's views could not be put back ({back:#})")),
+                (Ok(()), Ok(_)) => e.context("hidden.json and the node's views are unchanged"),
+            });
         }
     };
     s.hidden = next;
@@ -421,6 +480,181 @@ mod tests {
         assert!(Ask::parse("hide-from 89383E7117C9536 41").is_err());
         assert!(Ask::parse("hide-from 89383E7117C9536Z 41").is_err());
         assert!(Ask::parse("hide 2-").is_err());
+    }
+
+    const HOME: u64 = 0x89383E7117C95365;
+    const AUTOMATION: u64 = 0x1111222233334444;
+
+    fn fabric(index: u8, compressed_id: u64, hidden: &[u16], refused: Option<&str>) -> FabricInfo {
+        FabricInfo {
+            index,
+            compressed_id,
+            vendor_id: 0xFFF1,
+            label: String::new(),
+            node_id: 0x10,
+            hidden: hidden.iter().copied().collect(),
+            refused: refused.map(str::to_owned),
+        }
+    }
+
+    /// A bridge of endpoints 41, 106 and 7 with 7 already hidden from the
+    /// Automation fabric, its hidden.json in a fresh directory.
+    fn bridge(name: &str) -> (State, Vec<FabricInfo>) {
+        let dir = std::env::temp_dir().join(format!("zm-per-fabric-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hidden = Hidden { all: BTreeSet::new(), from: [(AUTOMATION, [7].into())].into() };
+        store(&dir, &hidden).unwrap();
+        let full = Update {
+            kinds: [(41, Kind::Outlet), (106, Kind::Outlet), (7, Kind::Outlet)].into(),
+            features: Default::default(),
+            same_id_reshape: false,
+        };
+        let (updates, _) = tokio::sync::mpsc::channel(1);
+        let fabrics = vec![fabric(1, HOME, &[], None), fabric(2, AUTOMATION, &[7], None)];
+        (State { dir, updates, full, hidden }, fabrics)
+    }
+
+    fn on_disk(s: &State) -> String {
+        std::fs::read_to_string(s.dir.join(FILE)).unwrap()
+    }
+
+    /// Runs a hide-from 1 41,106 whose first give answers `first`, and
+    /// checks it failed with `why`, leaving hidden.json, the bridge's views
+    /// and (by a second give of the old views) the node as they were.
+    fn refused_and_put_back(name: &str, first: impl FnOnce(Views) -> Result<Vec<FabricInfo>>, why: &str) {
+        let (mut s, fabrics) = bridge(name);
+        let file_before = on_disk(&s);
+        let views_before = s.hidden.clone();
+        let mut first = Some(first);
+        let mut given = Vec::new();
+        let r = per_fabric_with(&mut s, &fabrics, Fabric::Index(1), &[41, 106].into(), true, |views| {
+            given.push(views.clone());
+            match first.take() {
+                Some(f) => f(views),
+                None => Ok(vec![fabric(1, HOME, &[], None), fabric(2, AUTOMATION, &[7], None)]),
+            }
+        });
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.contains(why), "{e}");
+        assert!(e.contains("hidden.json and the node's views are unchanged"), "{e}");
+        assert_eq!(on_disk(&s), file_before);
+        assert_eq!(s.hidden, views_before);
+        assert_eq!(given.len(), 2);
+        assert_eq!(given[0], Views::from([(HOME, [41, 106].into()), (AUTOMATION, [7].into())]));
+        assert_eq!(given[1], views_before.from);
+        std::fs::remove_dir_all(&s.dir).unwrap();
+    }
+
+    #[test]
+    fn a_view_the_node_refuses_fails_the_ask_and_puts_everything_back() {
+        refused_and_put_back(
+            "refused",
+            |_| Ok(vec![fabric(1, HOME, &[41, 106], Some("saving the node's state: No space left on device")), fabric(2, AUTOMATION, &[7], None)]),
+            "the node refused fabric 89383E7117C95365 its view: saving the node's state: No space left on device",
+        );
+    }
+
+    #[test]
+    fn a_fabric_that_left_before_its_view_fails_the_ask_and_puts_everything_back() {
+        refused_and_put_back(
+            "left",
+            |_| Ok(vec![fabric(2, AUTOMATION, &[7], None)]),
+            "fabric 89383E7117C95365 left the bridge before it was given its view",
+        );
+    }
+
+    #[test]
+    fn a_stopped_server_fails_the_ask_and_puts_everything_back() {
+        refused_and_put_back("stopped", |_| Err(anyhow!("the Matter server has stopped")), "the Matter server has stopped");
+    }
+
+    #[test]
+    fn a_view_the_node_takes_is_kept() {
+        let (mut s, fabrics) = bridge("taken");
+        let lines = per_fabric_with(&mut s, &fabrics, Fabric::Compressed(HOME), &[41].into(), true, |views| {
+            Ok(vec![fabric(1, HOME, &views[&HOME].iter().copied().collect::<Vec<_>>(), None), fabric(2, AUTOMATION, &[7], None)])
+        })
+        .unwrap();
+        assert_eq!(lines[0], "Hid {41} from fabric 89383E7117C95365");
+        assert_eq!(load(&s.dir).unwrap(), s.hidden);
+        assert_eq!(s.hidden.from[&HOME], BTreeSet::from([41]));
+        // Shown again, the fabric's entry goes and the other's stays.
+        per_fabric_with(&mut s, &fabrics, Fabric::Index(1), &[41].into(), false, |_| {
+            Ok(vec![fabric(1, HOME, &[], None), fabric(2, AUTOMATION, &[7], None)])
+        })
+        .unwrap();
+        assert_eq!(load(&s.dir).unwrap().from, Views::from([(AUTOMATION, [7].into())]));
+        std::fs::remove_dir_all(&s.dir).unwrap();
+    }
+
+    #[test]
+    fn a_refused_fabric_shows_in_the_list() {
+        let lines = fabric_lines(&[fabric(1, HOME, &[41], Some("saving the node's state: disk full"))]);
+        assert!(lines[0].ends_with("hidden {41} (NOT APPLIED: the node refused it: saving the node's state: disk full)"), "{}", lines[0]);
+    }
+
+    /// The only test that touches STATE. A hide waits on the server while a
+    /// live inventory change starts on the server's own (single) thread:
+    /// both must finish. Before COMPOSITION the inventory change blocked that
+    /// thread on STATE, the server never answered the hide, and the bridge
+    /// stopped for good; the watchdog turns that into a failure, not a hang.
+    #[test]
+    fn a_hide_and_a_live_inventory_change_at_once_both_finish() {
+        let dir = std::env::temp_dir().join(format!("zm-hide-inventory-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let kinds = |eps: &[u16]| -> BTreeMap<u16, Kind> { eps.iter().map(|&ep| (ep, Kind::Outlet)).collect() };
+        let full = Update { kinds: kinds(&[41, 106]), features: Default::default(), same_id_reshape: false };
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let run_dir = dir.clone();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+            let served = rt.block_on(async move {
+                let (updates, mut server_rx) = tokio::sync::mpsc::channel::<(Update, Reply)>(4);
+                serve(&run_dir, updates.clone(), full, Hidden::default());
+                let first_heard = std::sync::Arc::new(tokio::sync::Notify::new());
+                let heard = first_heard.clone();
+                // The server: answers each update, the first only after the
+                // inventory change below has started.
+                let server = tokio::spawn(async move {
+                    let mut served = Vec::new();
+                    while let Some((update, reply)) = server_rx.recv().await {
+                        if served.is_empty() {
+                            heard.notify_one();
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        }
+                        served.push(update.kinds.keys().copied().collect::<Vec<u16>>());
+                        let _ = reply.send(Ok(Applied::default()));
+                        if served.len() == 2 {
+                            break;
+                        }
+                    }
+                    served
+                });
+                let hide = tokio::task::spawn_blocking(|| ask(&Ask::Hide([41].into())));
+                first_heard.notified().await;
+                // The hide is waiting on the server now.
+                let next = Update { kinds: kinds(&[41, 106, 7]), features: Default::default(), same_id_reshape: false };
+                let (applied, stored) = change_inventory(next, async |update| {
+                    let (reply, answer) = tokio::sync::oneshot::channel();
+                    updates.send((update, reply)).await.unwrap();
+                    answer.await.unwrap()
+                })
+                .await
+                .unwrap();
+                stored.unwrap();
+                let _ = applied;
+                hide.await.unwrap().unwrap();
+                server.await.unwrap()
+            });
+            let _ = done_tx.send(served);
+        });
+        let served = done_rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the bridge stopped: hide and inventory change deadlocked");
+        // The hide went first, and the inventory change kept 41 hidden.
+        assert_eq!(served, vec![vec![106], vec![7, 106]]);
+        assert_eq!(load(&dir).unwrap().all, BTreeSet::from([41]));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
