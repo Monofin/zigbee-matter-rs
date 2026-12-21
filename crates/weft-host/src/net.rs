@@ -74,7 +74,11 @@ fn default_interface() -> Result<String> {
 }
 
 /// How long the backend may work on one operation: its radio exchanges,
-/// retries and read-back. The backend answers every request by then.
+/// retries and read-back. On/Off is the exception: the bridge gives it no
+/// deadline, and the stack's delivery verdict, the device's answer or report,
+/// its leaving or rejoining, or a newer command for it ends the work. This
+/// limit is the bridge's own, not a Matter or Zigbee requirement; it remains
+/// for operations that hold up the radio loop while they wait.
 const OPERATION_WORK: Duration = Duration::from_secs(8);
 
 /// Why a job runs, and so what its end means.

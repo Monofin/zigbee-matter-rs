@@ -1530,7 +1530,12 @@ async fn main() -> Result<()> {
                     device_reports::Activity::Wake(Some(refresh::Work::Request(Some(request)))) => {
                         let q: matter_frontend::Request = request;
                         let dequeued = Instant::now();
-                        if endpoint_peers.get(&q.endpoint).is_some_and(|ieee| busy.contains(ieee)) {
+                        if let Some(&ieee) = endpoint_peers.get(&q.endpoint)
+                            && busy.contains(&ieee)
+                        {
+                            // A command with no deadline that is still waiting for this
+                            // device's answer gives way to this one.
+                            pipeline::supersede(ieee);
                             // A controller's absolute light command waiting behind the light's
                             // previous one is answered now, as it would be on send: the controller
                             // sends its next slider position only after this answer. A newer one of
@@ -1566,7 +1571,7 @@ async fn main() -> Result<()> {
                             continue;
                         }
                         if (q.reply.is_closed() && answered_early.is_none())
-                            || q.deadline <= Instant::now()
+                            || (q.deadline <= Instant::now() && !pipeline::unbounded(&routes, &q))
                             || q.permit.as_ref().is_some_and(|p| !p.current())
                         {
                             continue;

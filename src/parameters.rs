@@ -385,10 +385,10 @@ async fn write_once(peers: &Peers, live: &Shared, ieee: u64, name: &str) -> Resu
     let request = p.set(ep, &value, 0)?;
     let mut frame = request.frame;
     let until = unbounded();
-    let member = Pipelined.resolve(ieee, until).await?;
+    let member = Pipelined.resolve(ieee, Some(until)).await?;
     match &p.write.as_ref().context("no write")?.address {
         Address::ZclAttribute { .. } => {
-            let reply = Pipelined.exchange(&member, (ieee, request.endpoint), request.cluster, &mut frame, 0x04, until).await?;
+            let reply = Pipelined.exchange(&member, (ieee, request.endpoint), request.cluster, &mut frame, 0x04, Some(until)).await?;
             // Write Attributes Response: one success status, or a status per failed attribute.
             match reply.value.as_slice() {
                 [0] => Ok(Some(value)),
@@ -399,7 +399,7 @@ async fn write_once(peers: &Peers, live: &Shared, ieee: u64, name: &str) -> Resu
         Address::TuyaDp { .. } => {
             // Ask for the Default Response, so a delivered and accepted frame is known.
             frame[0] &= !0x10;
-            let reply = Pipelined.exchange(&member, (ieee, request.endpoint), request.cluster, &mut frame, 0x0b, until).await?;
+            let reply = Pipelined.exchange(&member, (ieee, request.endpoint), request.cluster, &mut frame, 0x0b, Some(until)).await?;
             match reply.value.as_slice() {
                 [_, 0] => Ok(None),
                 [_, status] => bail!("the device refused the datapoint with status {status:#04x}"),
@@ -425,7 +425,7 @@ async fn read_once(peers: &Peers, live: &Shared, ieee: u64, name: Option<&str>, 
         None => peer.device.parameters().collect(),
     };
     let until = unbounded();
-    let member = Pipelined.resolve(ieee, until).await?;
+    let member = Pipelined.resolve(ieee, Some(until)).await?;
     let mut tuya_asked = false;
     for p in params {
         match p.write.as_ref().map(|w| &w.address) {
@@ -433,7 +433,7 @@ async fn read_once(peers: &Peers, live: &Shared, ieee: u64, name: Option<&str>, 
                 let Some(ep) = peer.endpoint_for(p) else { continue };
                 let request = p.read_request(ep, 0)?;
                 let mut frame = request.frame;
-                let reply = Pipelined.exchange(&member, (ieee, ep), request.cluster, &mut frame, 0x01, until).await?;
+                let reply = Pipelined.exchange(&member, (ieee, ep), request.cluster, &mut frame, 0x01, Some(until)).await?;
                 let payload = reply.value.as_slice();
                 ensure!(payload.len() >= 3 && u16::from_le_bytes([payload[0], payload[1]]) == *attribute, "unexpected Read Attributes Response");
                 if payload[2] != 0 {
@@ -454,7 +454,7 @@ async fn read_once(peers: &Peers, live: &Shared, ieee: u64, name: Option<&str>, 
                 let ep = peer.endpoint_for(p).unwrap_or(1);
                 let mut frame = zigbee_devices::parameters::tuya_query(ep, 0).frame;
                 frame[0] &= !0x10;
-                Pipelined.exchange(&member, (ieee, ep), TUYA_CLUSTER, &mut frame, 0x0b, until).await?;
+                Pipelined.exchange(&member, (ieee, ep), TUYA_CLUSTER, &mut frame, 0x0b, Some(until)).await?;
                 say(asker, "ASKED the device to report all its datapoints; `--config get` shows them as they arrive");
             }
             _ => {}

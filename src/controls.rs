@@ -112,8 +112,18 @@ impl Mutation {
 /// waits. [`crate::pipeline::Pipelined`] hands each request to the radio loop
 /// and waits for the loop to route the response back, so commands to different
 /// devices are in flight together.
+/// Whether work bounded by `until` may still start: always when there is no
+/// deadline.
+pub(crate) fn open(until: Option<Instant>) -> bool {
+    until.is_none_or(|until| Instant::now() < until)
+}
+
+/// How a command or read reaches its device. `until` of `None` puts no
+/// deadline on the transaction: it ends on the stack's delivery verdict, the
+/// device's answer or the device leaving or rejoining. Only the pipeline
+/// takes that, since a transaction waiting there holds up no other device.
 pub(crate) trait Link {
-    async fn resolve(&mut self, ieee: u64, until: Instant) -> Result<Member>;
+    async fn resolve(&mut self, ieee: u64, until: Option<Instant>) -> Result<Member>;
     /// Send a ZCL frame (its sequence number is assigned on send) and wait for
     /// the response command `response` with the same sequence number.
     async fn exchange(
@@ -123,7 +133,7 @@ pub(crate) trait Link {
         cluster: u16,
         frame: &mut [u8],
         response: u8,
-        until: Instant,
+        until: Option<Instant>,
     ) -> Result<Reply<Vec<u8>>>;
     /// [`Link::exchange`], calling `sent` once the frame is on its way. A link
     /// that cannot tell when that is calls it with the response.
@@ -135,7 +145,7 @@ pub(crate) trait Link {
         cluster: u16,
         frame: &mut [u8],
         response: u8,
-        until: Instant,
+        until: Option<Instant>,
         sent: &mut dyn FnMut(),
     ) -> Result<Reply<Vec<u8>>> {
         let reply = self
@@ -155,7 +165,8 @@ pub(crate) struct Inline<'a, 'r, F> {
 }
 
 impl<F: FnMut(&Report) -> Result<()>> Link for Inline<'_, '_, F> {
-    async fn resolve(&mut self, ieee: u64, until: Instant) -> Result<Member> {
+    async fn resolve(&mut self, ieee: u64, until: Option<Instant>) -> Result<Member> {
+        let until = until.ok_or_else(|| anyhow::anyhow!("an inline transaction needs a deadline"))?;
         resolve(
             self.radio,
             self.directory,
@@ -173,8 +184,9 @@ impl<F: FnMut(&Report) -> Result<()>> Link for Inline<'_, '_, F> {
         cluster: u16,
         frame: &mut [u8],
         response: u8,
-        until: Instant,
+        until: Option<Instant>,
     ) -> Result<Reply<Vec<u8>>> {
+        let until = until.ok_or_else(|| anyhow::anyhow!("an inline transaction needs a deadline"))?;
         exchange(
             self.radio,
             self.directory,
@@ -447,8 +459,19 @@ pub(crate) async fn read_attr_via(
     link: &mut impl Link,
     member: &Member,
     peer: (u64, u8),
-    (cluster, attr, ty): (u16, u16, u8),
+    attr: (u16, u16, u8),
     until: Instant,
+) -> Result<Reply<Vec<u8>>> {
+    read_attr_on(link, member, peer, attr, Some(until)).await
+}
+
+/// [`read_attr_via`], with no deadline when `until` is `None`.
+async fn read_attr_on(
+    link: &mut impl Link,
+    member: &Member,
+    peer: (u64, u8),
+    (cluster, attr, ty): (u16, u16, u8),
+    until: Option<Instant>,
 ) -> Result<Reply<Vec<u8>>> {
     let [lo, hi] = attr.to_le_bytes();
     let reply = link
@@ -498,7 +521,7 @@ pub(crate) async fn write_attr_via(
     ensure!(Instant::now() < until, "write expired before send");
     mutation.admit()?;
     let reply = link
-        .exchange(member, peer, cluster, &mut frame, 4, until)
+        .exchange(member, peer, cluster, &mut frame, 4, Some(until))
         .await?;
     if matches!(reply.value.as_slice(), [status, a, b] if *status!=0 && [*a,*b]==[lo,hi]) {
         mutation.state = MutationState::Refused;
@@ -538,7 +561,20 @@ pub(crate) async fn command_ack_via(
     until: Instant,
     mutation: &mut crate::controls::Mutation,
 ) -> Result<Instant> {
-    ensure!(Instant::now() < until, "command expired before send");
+    command_ack_on(link, member, peer, cluster, frame, Some(until), mutation).await
+}
+
+/// [`command_ack_via`], with no deadline when `until` is `None`.
+async fn command_ack_on(
+    link: &mut impl Link,
+    member: &Member,
+    peer: (u64, u8),
+    cluster: u16,
+    frame: &mut [u8],
+    until: Option<Instant>,
+    mutation: &mut crate::controls::Mutation,
+) -> Result<Instant> {
+    ensure!(open(until), "command expired before send");
     mutation.admit()?;
     let reply = link
         .exchange_reporting_send(member, peer, cluster, frame, 0x0b, until, &mut || {
@@ -556,9 +592,9 @@ async fn read_member(
     link: &mut impl Link,
     member: &Member,
     peer: (u64, u8),
-    until: Instant,
+    until: Option<Instant>,
 ) -> Result<Reply<bool>> {
-    let raw = read_attr_via(link, member, peer, (6, 0, 0x10), until).await?;
+    let raw = read_attr_on(link, member, peer, (6, 0, 0x10), until).await?;
     match raw.value.as_slice() {
         [v @ 0..=1] => Ok(Reply {
             value: *v == 1,
@@ -570,8 +606,8 @@ async fn read_member(
 
 /// [`read`] over any [`Link`], such as the pipeline.
 pub(crate) async fn read_via(link: &mut impl Link, peer: (u64, u8), until: Instant) -> Result<Reply<bool>> {
-    let member = link.resolve(peer.0, until).await?;
-    read_member(link, &member, peer, until).await
+    let member = link.resolve(peer.0, Some(until)).await?;
+    read_member(link, &member, peer, Some(until)).await
 }
 
 pub async fn read(
@@ -588,8 +624,8 @@ pub async fn read(
         seq,
         other,
     };
-    let member = link.resolve(peer.0, until).await?;
-    read_member(&mut link, &member, peer, until).await
+    let member = link.resolve(peer.0, Some(until)).await?;
+    read_member(&mut link, &member, peer, Some(until)).await
 }
 
 pub async fn execute(
@@ -608,17 +644,18 @@ pub async fn execute(
         seq,
         other,
     };
-    execute_via(&mut link, peer, op, until, mutation).await
+    execute_via(&mut link, peer, op, Some(until), mutation).await
 }
 
 /// Send the command, then read the state back. Toggle reports whatever state
 /// the device reads back after acknowledging it: reading first as well would
-/// add a radio round trip before the command is even sent.
+/// add a radio round trip before the command is even sent. With `until` of
+/// `None` the command has no deadline (see [`Link`]).
 pub(crate) async fn execute_via(
     link: &mut impl Link,
     peer: (u64, u8),
     op: PowerCommand,
-    until: Instant,
+    until: Option<Instant>,
     mutation: &mut crate::controls::Mutation,
 ) -> Result<Reply<bool>> {
     let member = link.resolve(peer.0, until).await?;
@@ -627,7 +664,7 @@ pub(crate) async fn execute_via(
         PowerCommand::On => (1, Some(true)),
         PowerCommand::Toggle => (2, None),
     };
-    command_ack_via(
+    command_ack_on(
         link,
         &member,
         peer,
