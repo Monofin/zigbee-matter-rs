@@ -49,7 +49,7 @@ impl Destination {
             }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub(crate) fn fixture(ieee: u64, short: u16) -> Self {
         Self {
             ieee,
