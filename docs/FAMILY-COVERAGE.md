@@ -13,11 +13,11 @@ still decide whether the runtime can expose it.
 | Occupancy | Typed sensor technology and reviewed IAS, IKEA and Aqara inputs | Neither a generic IAS alarm nor an arbitrary On command establishes occupancy. The reviewed pulse-only profiles own the inferred clear; other sensors require their actual restore report. |
 | Contact and leak | Typed IAS ZoneType plus primary Alarm1, with normal enrollment and membership lifetime | Alarm2, tamper and battery-low do not change the contact/leak bit. Vibration has no equivalent typed detector in the pinned Matter device set. It must not become occupancy or a door opening. |
 | Smoke, fire and CO alarms | No generic IAS-to-SmokeCOAlarm endpoint is advertised | IAS Fire includes heat detectors. Even a known smoke/CO model needs the mandatory Matter alarm-state semantics described below. |
-| Batteries | User-replaceable primary AA, AAA, C, D, CR2 and CR123A, with typed quantity and actual voltage/percentage/alarm reports | Built-in/unknown/other sizes, rechargeable cells, mains backup and multiple power sources need additional source semantics. Size alone does not establish chemistry or replacement policy. |
+| Batteries | Every device whose Basic PowerSource or Power Configuration server shows a source 1 battery, with its voltage/percentage/alarm reports; user-replaceable primary AA, AAA, C, D, CR2 and CR123A with an installation assertion add replacement details | ZCL battery sources 2 and 3 need endpoints of their own (one Power Source per endpoint); a mains device with a backup battery shows the battery only. Size alone does not establish chemistry or replacement policy. |
 | Completed button actions | Existing reviewed Tuya buttons, SONOFF SNZB-01P, and both SOMRIG endpoints; native Switch events on each fabric | Arbitrary On/Off commands, scene-selection payloads and directional remotes are not silently recast as single/double/hold. Those controller roles need their own action and binding model. |
 
-The battery path retains the explicit `user_replaceable_primary` installation
-assertion. Adding AA/AAA/C/D uses the standard BatterySize designations; it does
+Batteries are discovered from the device's own answers; replacement details still
+need the explicit `user_replaceable_primary` installation assertion. Adding AA/AAA/C/D uses the standard BatterySize designations; it does
 not infer their chemistry or report a chemistry attribute. Numeric unknowns,
 alarm state and replacement-needed remain independently sourced. See
 [BATTERY.md](BATTERY.md).

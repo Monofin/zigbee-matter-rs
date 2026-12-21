@@ -17,7 +17,7 @@ Apple Home or Home Assistant interoperability.
 
 | Reviewed family | Property | Matter representation |
 | --- | --- | --- |
-| Soil sensor | `battery`, `battery_state` | Power Source percentage and advisory charge level, alongside temperature; cell chemistry remains unspecified |
+| Soil sensor | `battery`, `battery_state` | Power Source percentage and advisory charge level, on the temperature and moisture endpoints; cell chemistry remains unspecified |
 | Soil sensor | `temperature_unit` | Mode Select: display Celsius/Fahrenheit; measured temperature remains Celsius |
 | Soil sensor | `temperature` | Temperature Measurement, signed centidegrees Celsius |
 | Soil sensor | `soil_moisture` | Soil Measurement (0x0430), whole percent; configured instrument limits and accuracy |
@@ -262,7 +262,7 @@ requires an ActivePower accuracy entry. Voltage and power values can update
 immediately, while subscription readiness is coalesced to the standard's
 one-second minimum interval. No delayed task retains a previous controller.
 
-The soil temperature endpoint automatically includes battery observations.
+The soil temperature and moisture endpoints automatically include battery observations.
 Reported percentage is converted to half-percent units. Low charge becomes a
 Warning; medium/high become nominal. No critical threshold, cell chemistry,
 replaceability or replacement-needed alarm is invented. Unknown mandatory alarm

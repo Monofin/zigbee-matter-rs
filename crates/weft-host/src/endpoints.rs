@@ -884,13 +884,13 @@ pub fn wired_values(ac: bool) -> Vec<(u32, weft_tlv::Value)> {
     ]
 }
 
-/// The Power Source values that describe the battery itself: the source is
-/// the device's active one, and a known cell is user-replaceable, of this
-/// kind and count.
+/// The Power Source values that describe the battery itself: its role as
+/// the device's Basic PowerSource gives it (Unspecified when the device has
+/// not said), and a known cell is user-replaceable, of this kind and count.
 pub fn battery_values(b: Battery) -> Vec<(u32, weft_tlv::Value)> {
     use weft_tlv::Value;
     let mut v = vec![
-        (ps::attr::STATUS, Value::Unsigned(1)),
+        (ps::attr::STATUS, Value::Unsigned(b.status.value().into())),
         (ps::attr::DESCRIPTION, Value::Utf8(b.cell.description().into())),
     ];
     if let Some(d) = common_designation(b.cell) {
@@ -1223,7 +1223,7 @@ mod tests {
         let mut features = EndpointFeatures::default();
         features.batteries.insert(
             2,
-            Battery { cell: PrimaryCell::Cr2, quantity: 1, voltage: true, percentage: true },
+            Battery { cell: PrimaryCell::Cr2, quantity: 1, voltage: true, percentage: true, status: matter_api::SourceStatus::Active },
         );
         features.batteries.insert(3, Battery::reported_percentage());
         // With what the device says of its make and versions.

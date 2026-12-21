@@ -69,6 +69,9 @@ pub struct Routes {
     buttons: BTreeMap<(u64, u8), Vec<(u16, Button)>>,
     pub kinds: BTreeMap<u16, Kind>,
     routes: BTreeMap<(u64, u8, u16), u16>,
+    /// The Matter endpoints that carry the battery of each Power
+    /// Configuration server.
+    batteries: BTreeMap<(u64, u8), Vec<u16>>,
     wanted: BTreeSet<(u8, u16)>,
     profiles: BTreeMap<(u64, u8), u16>,
     /// Devices whose settings `--config` reads and sets.
@@ -105,6 +108,8 @@ impl Routes {
         let mut buttons = BTreeMap::new();
         let mut kinds = BTreeMap::new();
         let mut routes = BTreeMap::new();
+        let mut batteries = BTreeMap::<(u64, u8), Vec<u16>>::new();
+        let seen = crate::battery::load_seen(dir)?;
         let mut wanted = BTreeSet::new();
         let mut profiles = BTreeMap::new();
         for s in sources {
@@ -204,11 +209,35 @@ impl Routes {
                     clients: &clients,
                 };
                 profile = ep.profile;
-                if let Some(installation) = s.battery {
-                    let battery = crate::battery::classify(&report, &ep, installation)?
-                        .ok_or_else(|| {
+                // The battery: as the installation assertion describes it,
+                // or as the device's own answers show it. Every Matter
+                // endpoint of the device carries it, as each is a bridged
+                // device of its own.
+                let found = match s.battery {
+                    Some(installation) => Some((
+                        s.endpoint,
+                        crate::battery::classify(&report, &ep, installation)?.ok_or_else(|| {
                             anyhow::anyhow!("interview did not establish battery profile")
-                        })?;
+                        })?,
+                    )),
+                    // A Tuya device's battery is in its reviewed datapoints.
+                    None if s.tuya.is_some() => None,
+                    None => {
+                        let described: Vec<_> = descriptor
+                            .endpoints
+                            .iter()
+                            .filter_map(|e| {
+                                Some((e.id, e.profile?, e.servers.iter().flatten().copied().collect::<Vec<u16>>()))
+                            })
+                            .collect();
+                        let described: Vec<_> = described
+                            .iter()
+                            .map(|(id, profile, servers)| crate::battery::Described { id: *id, profile: *profile, servers })
+                            .collect();
+                        crate::battery::discover(&report, &described, s.endpoint, seen.get(&ieee))
+                    }
+                };
+                if let Some((server, battery)) = found {
                     ensure!(
                         features
                             .batteries
@@ -216,13 +245,23 @@ impl Routes {
                             .is_none_or(|old| old == battery),
                         "conflicting battery profile"
                     );
+                    let served = batteries.entry((ieee, server)).or_insert_with(Vec::new);
+                    if !served.contains(&s.matter_endpoint) {
+                        served.push(s.matter_endpoint);
+                    }
+                    let server_profile = descriptor
+                        .endpoints
+                        .iter()
+                        .find(|e| e.id == server)
+                        .and_then(|e| e.profile)
+                        .unwrap_or(ep.profile);
                     ensure!(
-                        routes
-                            .insert((ieee, s.endpoint, 1), s.matter_endpoint)
-                            .is_none_or(|old| old == s.matter_endpoint),
-                        "conflicting battery endpoint"
+                        profiles
+                            .insert((ieee, server), server_profile)
+                            .is_none_or(|old| old == server_profile),
+                        "conflicting profiles for one physical endpoint"
                     );
-                    wanted.insert((s.endpoint, 1));
+                    wanted.insert((server, 1));
                 }
                 if let Some(method) = s.identify {
                     ensure!(
@@ -953,6 +992,7 @@ impl Routes {
             identify_peers,
             kinds,
             routes,
+            batteries,
             wanted,
             buttons,
             level_quirks,
@@ -971,6 +1011,16 @@ impl Routes {
             .filter(|(_, probe)| probe.relevant(report))
             .map(|(&key, _)| key)
             .collect()
+    }
+    /// Whether the bridge serves a battery from this Power Configuration
+    /// server. A bridged device whose battery it does not serve yet is
+    /// one whose levels are worth recording.
+    pub fn serves_battery(&self, ieee: u64, ep: u8) -> bool {
+        self.batteries.contains_key(&(ieee, ep))
+    }
+    /// Whether some Matter endpoint comes from this device.
+    pub fn bridges(&self, ieee: u64) -> bool {
+        self.profiles.keys().any(|&(i, _)| i == ieee)
     }
     pub fn interested(&self, ep: u8, cl: u16) -> bool {
         self.wanted.contains(&(ep, cl)) || self.tuya.interested(ep, cl)
@@ -1033,11 +1083,14 @@ impl Routes {
                 body,
             );
         }
-        if cl == 1
-            && let Some(&id) = self.routes.get(&(ieee, ep, cl))
-            && let Some(&battery) = self.features.batteries.get(&id)
+        if cl == crate::battery::CLUSTER
+            && let Some(ids) = self.batteries.get(&(ieee, ep))
         {
-            return crate::battery::reports(id, battery, body);
+            return ids
+                .iter()
+                .filter_map(|id| Some((*id, *self.features.batteries.get(id)?)))
+                .flat_map(|(id, battery)| crate::battery::reports(id, battery, body))
+                .collect();
         }
         if cl == 0x201
             && let Some(&id) = self.routes.get(&(ieee, ep, cl))
@@ -1387,6 +1440,71 @@ mod tests {
             identify: None,
             battery: None,
         }
+    }
+
+    #[test]
+    fn every_endpoint_of_a_battery_device_carries_its_battery() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        // A temperature and humidity sensor adopted with only its battery
+        // reporting known, and a sensor with no battery evidence.
+        let rows = |ieee: &str, servers: &[u16], battery: bool| {
+            let mut rows = vec![
+                serde_json::json!({"unix_ms":0,"event":"target","ieee":ieee,"short":9,"identity_source":"z2m_database"}),
+                serde_json::json!({"unix_ms":0,"event":"simple_descriptor","sequence":0,"endpoint":1,
+                    "descriptor":{"profile":260,"device":0x0302,"version":1,"servers":servers,"clients":[]}}),
+                serde_json::json!({"unix_ms":0,"event":"active_endpoints","sequence":0,"endpoints":[1]}),
+            ];
+            if battery {
+                rows.push(serde_json::json!({"unix_ms":0,"event":"reporting_configured","endpoint":1,"cluster":1,"attribute":33}));
+            }
+            rows.push(serde_json::json!({"unix_ms":0,"event":"finished"}));
+            rows.iter().map(|r| format!("{r}\n")).collect::<String>()
+        };
+        std::fs::write(dir.join("sensor.jsonl"), rows("1122334455660020", &[0, 1, 0x402, 0x405], true))?;
+        std::fs::write(dir.join("motion.jsonl"), rows("1122334455660021", &[0, 1, 0x402], false))?;
+        let sources = || {
+            vec![
+                Source { interview: Some("sensor.jsonl".into()), ..source(Kind::Temperature, "1122334455660020") },
+                Source {
+                    interview: Some("sensor.jsonl".into()),
+                    matter_endpoint: 3,
+                    ..source(Kind::Humidity, "1122334455660020")
+                },
+                Source {
+                    interview: Some("motion.jsonl".into()),
+                    matter_endpoint: 4,
+                    ..source(Kind::Temperature, "1122334455660021")
+                },
+            ]
+        };
+        let routes = Routes::new(&sources(), dir)?;
+        let battery = matter_frontend::Battery {
+            cell: matter_frontend::PrimaryCell::Unspecified,
+            quantity: 0,
+            voltage: false,
+            percentage: true,
+            status: matter_frontend::SourceStatus::Unspecified,
+        };
+        assert_eq!(routes.features.batteries, BTreeMap::from([(2, battery), (3, battery)]));
+        let report = [0x18, 1, 0x0a, 0x21, 0, 0x20, 150];
+        assert_eq!(
+            routes.observe(0x1122334455660020, 1, 1, &report),
+            vec![((2, 0x2f, 12), Some(150)), ((3, 0x2f, 12), Some(150))]
+        );
+        assert!(routes.serves_battery(0x1122334455660020, 1));
+        assert!(routes.bridges(0x1122334455660021) && !routes.serves_battery(0x1122334455660021, 1));
+        assert!(routes.observe(0x1122334455660021, 1, 1, &report).is_empty());
+        // Once the other sensor has sent its level, the next start serves it.
+        crate::battery::record_seen(
+            dir,
+            0x1122334455660021,
+            &crate::battery::Levels { endpoint: 1, attributes: BTreeSet::from([0x21]) },
+        )?;
+        let routes = Routes::new(&sources(), dir)?;
+        assert_eq!(routes.features.batteries.get(&4), Some(&battery));
+        assert_eq!(routes.observe(0x1122334455660021, 1, 1, &report), vec![((4, 0x2f, 12), Some(150))]);
+        Ok(())
     }
 
     #[test]
