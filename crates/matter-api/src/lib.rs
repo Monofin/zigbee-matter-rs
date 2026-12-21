@@ -8,7 +8,7 @@
 //! rs-matter handlers left behind.
 mod air;
 mod battery;
-pub use battery::{Battery, PrimaryCell};
+pub use battery::{Battery, PrimaryCell, SourceStatus};
 mod fan;
 mod thermostat;
 pub use fan::FanSequence;

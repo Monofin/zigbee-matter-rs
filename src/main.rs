@@ -929,6 +929,28 @@ async fn main() -> Result<()> {
             if reacquire.borrow_mut().remove(&report.ieee) {
                 reacquired.borrow_mut().insert(report.ieee);
             }
+            // A battery level from a bridged device whose battery is not
+            // served yet: the device has shown it has one. Kept, so its
+            // Power Source is there from the next start.
+            if report.cluster == battery::CLUSTER
+                && report.profile == 0x0104
+                && report.local_destination()
+                && routes.bridges(report.ieee)
+                && !routes.serves_battery(report.ieee, report.endpoint)
+            {
+                let attributes = battery::levels_in(&report.body);
+                if !attributes.is_empty() {
+                    let levels = battery::Levels { endpoint: report.endpoint, attributes };
+                    match battery::record_seen(&dir, report.ieee, &levels) {
+                        Ok(true) => {
+                            let name = peer_endpoints.get(&report.ieee).and_then(|eps| eps.iter().find_map(|ep| routes.features.labels.get(ep))).map_or(String::new(), |l| format!("{l} "));
+                            eprintln!("Battery: {name}({:016x}) reports battery attributes {:?} on endpoint {}; its Power Source is served from the next start", report.ieee, levels.attributes, report.endpoint);
+                        }
+                        Ok(false) => {}
+                        Err(e) => eprintln!("Battery: cannot record the levels of {:016x}: {e:#}", report.ieee),
+                    }
+                }
+            }
             if !routes.accepts(report) {
                 return Ok(());
             }

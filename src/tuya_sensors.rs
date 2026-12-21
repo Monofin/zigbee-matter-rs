@@ -6,10 +6,10 @@ use serde_json::{Map, Value};
 use std::time::Instant;
 use zigbee_devices::tuya::household::{Device, Family};
 
-/// Keep one Power Source alongside the soil sensor's temperature endpoint.
-pub fn battery(device: Device, property: &str) -> Option<Battery> {
-    (device.family() == Family::Soil && property == "temperature")
-        .then(Battery::reported_percentage)
+/// The soil sensor's battery, on each of its Matter endpoints: each is a
+/// bridged device of its own.
+pub fn battery(device: Device, _property: &str) -> Option<Battery> {
+    (device.family() == Family::Soil).then(Battery::reported_percentage)
 }
 
 pub fn battery_observations(
@@ -130,7 +130,7 @@ mod tests {
                 (12, expected)
             );
         }
-        assert!(battery(soil(), "soil_moisture").is_none());
+        assert_eq!(battery(soil(), "soil_moisture"), Some(Battery::reported_percentage()));
     }
 
     #[test]
