@@ -744,6 +744,7 @@ pub async fn serve(
         numbers.iter().map(|(a, b)| format!("{a}->{b}")).collect::<Vec<_>>().join(" ")
     );
 
+    let _serving = crate::views::Serving::start();
     crate::views::apply(&mut node);
     let mut fabric_table = crate::views::table(&node);
 
