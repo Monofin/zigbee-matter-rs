@@ -816,6 +816,63 @@ impl Job {
     }
 }
 
+/// A radio loop for tests, served by hand: each frame a command sends waits
+/// for the test to answer it, in whatever order the test chooses.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    /// A frame a command handed to the radio, waiting for the device.
+    pub(crate) struct Sent {
+        pub(crate) peer: (u64, u8),
+        pub(crate) cluster: u16,
+        pub(crate) frame: Vec<u8>,
+        reply: oneshot::Sender<Result<Reply<Vec<u8>>>>,
+    }
+
+    impl Sent {
+        /// The device's response, received at `received`.
+        pub(crate) fn answer(self, payload: &[u8], received: Instant) {
+            let _ = self.reply.send(Ok(Reply { value: payload.to_vec(), received }));
+        }
+    }
+
+    /// Nothing queued or in flight on this thread.
+    pub(crate) fn reset() {
+        with(|hub| *hub = Hub::default());
+    }
+
+    /// Poll the commands in flight once, serving nothing.
+    pub(crate) fn poll() {
+        poll_commands(&mut Context::from_waker(Waker::noop()));
+    }
+
+    /// Run the commands in flight until each waits for a device: address
+    /// lookups are answered at once, and the frames sent are handed back in
+    /// the order they were sent.
+    pub(crate) fn run() -> Vec<Sent> {
+        let mut sent = Vec::new();
+        loop {
+            poll();
+            let ops: Vec<Op> = with(|hub| {
+                hub.done.clear();
+                hub.ops.drain(..).collect()
+            });
+            if ops.is_empty() {
+                return sent;
+            }
+            for op in ops {
+                match op {
+                    Op::Resolve { ieee, reply, .. } => {
+                        let _ = reply.send(Ok(Member::fixture(ieee, 0x1234)));
+                    }
+                    Op::Send { peer, cluster, frame, reply, .. } => sent.push(Sent { peer, cluster, frame, reply }),
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

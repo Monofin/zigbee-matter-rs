@@ -1004,8 +1004,14 @@ async fn main() -> Result<()> {
         // Responses to pipelined commands go back to their command.
         let mut handle = |report: &device_reports::Report| -> Result<()> {
             // Settings ride along on every frame: values, Tuya write
-            // confirmations, and what was held for a sleeping device.
-            parameters::heard(&routes.parameters, &parameter_values, report);
+            // confirmations, and what was held for a sleeping device. A
+            // device that left or rejoined has its writes withdrawn first, so
+            // its first frame since neither sends nor confirms one of them;
+            // a frame received before it left says nothing of the device now.
+            retire();
+            if !retired.borrow().get(&report.ieee).is_some_and(|&at| report.received < at) {
+                parameters::heard(&routes.parameters, &parameter_values, report);
+            }
             if pipeline::deliver(report) {
                 return Ok(());
             }

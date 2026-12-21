@@ -834,6 +834,12 @@ impl Directory {
 #[derive(Clone)]
 pub struct Member(crate::ash::Destination, Instant);
 impl Member {
+    /// A membership of its own session, for tests outside this crate: no
+    /// radio's session is this one, so no radio sends to it.
+    #[cfg(feature = "test-fixtures")]
+    pub fn fixture(ieee: u64, short: u16) -> Self {
+        Member(crate::ash::Destination::fixture(ieee, short), Instant::now())
+    }
     pub(crate) fn destination(&self) -> &crate::ash::Destination {
         &self.0
     }
