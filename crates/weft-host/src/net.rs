@@ -209,6 +209,8 @@ struct Bridge {
     /// device is next heard from.
     startup: BTreeSet<u16>,
     instance_id: String,
+    /// When the bridge started serving: older values are from before.
+    started: Instant,
 }
 
 impl Bridge {
@@ -262,10 +264,17 @@ impl Bridge {
         let now = Instant::now();
         let mut heard = BTreeSet::new();
         for (&path, sample) in samples.iter() {
-            if !self.served.contains_key(&path.0) || self.given.get(&path) == Some(&sample.value) {
+            if !self.served.contains_key(&path.0) {
                 continue;
             }
-            self.give(node, path, sample.value, sample.received, now);
+            let value = match path {
+                (_, 0x0102, 0x000B | 0x000C) => cover_target(samples, path, self.started),
+                _ => sample.value,
+            };
+            if self.given.get(&path) == Some(&value) {
+                continue;
+            }
+            self.give(node, path, value, sample.received, now);
             heard.insert(path.0);
         }
         let due: Vec<u16> = self.startup.intersection(&heard).copied().collect();
@@ -605,7 +614,43 @@ fn unchanged(old: (Kind, &EndpointFeatures), new: (Kind, &EndpointFeatures)) -> 
 
 /// The value the node takes for a sample at `path`; `None` for one the
 /// device holds no valid value for.
+/// The target to serve for a covering's axis (`path` is its TargetPosition).
+///
+/// The node works OperationalStatus out of target and current position, and
+/// leaves both to the device's reports, so the target has to say no more than
+/// the device did: it is the one the motor acknowledged or reported, until
+/// the device says it stands still. From then on it is where the device
+/// stands, which need not be exactly where it was sent, or where it was sent
+/// at all when it was moved by hand or by its own remote.
+fn cover_target(samples: &Samples, path: AttributePath, started: Instant) -> Option<i64> {
+    let (ep, cluster, attribute) = path;
+    let get = |a| samples.get(&(ep, cluster, a));
+    let (position, shift) = if attribute == 0x000B { (0x000E, 2) } else { (0x000F, 4) };
+    let target = get(attribute)?;
+    let current = get(position).and_then(|s| s.value);
+    if let Some(status) = get(0x000A).filter(|s| s.received >= target.received)
+        && let Some(motion) = status.value
+    {
+        if motion == 0 {
+            return current;
+        }
+        // Moving away from the last target: it goes somewhere else.
+        let away = match motion >> shift & 3 {
+            1 => target.value > current,
+            2 => target.value < current,
+            _ => false,
+        };
+        return target.value.filter(|_| !away);
+    }
+    // A move under way when the bridge stopped may have ended unheard.
+    target.value.filter(|_| target.received >= started)
+}
+
 fn value(path: AttributePath, v: Option<i64>, received: Instant, now: Instant) -> Option<Value> {
+    // A covering's motion is worked out by the node, and has no unknown.
+    if v.is_none() && matches!(path, (_, 0x0102, 0x000A)) {
+        return None;
+    }
     let Some(v) = v else {
         return Some(Value::Null);
     };
@@ -664,8 +709,6 @@ fn value(path: AttributePath, v: Option<i64>, received: Instant, now: Instant) -
         (0x0008, 0) if !(1..=254).contains(&v) => Value::Null,
         // OnLevel: 0xFF (and 0, which ZCL devices use alike) is null.
         (0x0008, 0x0011) if v == 0 || v == 0xFF => Value::Null,
-        // TargetPosition follows the commands the node took.
-        (0x0102, 0x000B | 0x000C) => return None,
         // StartUpColorTemperatureMireds: 0xFFFF is null.
         (0x0300, 0x4010) if v == 0xFFFF => Value::Null,
         // A color value the device gave out of its range.
@@ -727,6 +770,7 @@ pub async fn serve(
         jobs: Vec::new(),
         startup: BTreeSet::new(),
         instance_id: settings.instance_id.to_string(),
+        started: Instant::now(),
     };
     let mut numbers = Vec::new();
     for (&ep, &kind) in kinds {
@@ -927,6 +971,112 @@ mod tests {
         assert!(matches!(v((1, 0x0204, 1), 3), Some(Value::Unsigned(3))));
     }
 
+    fn samples(values: &[(u32, Option<i64>, Instant)]) -> Samples {
+        let mut samples = Samples::default();
+        for &(attribute, value, received) in values {
+            samples.insert((1, 0x0102, attribute), matter_api::Sample { value, received });
+        }
+        samples
+    }
+
+    #[test]
+    fn a_covering_heads_for_its_target_until_the_device_says_it_stands() {
+        let t = |s| Instant::now() + Duration::from_secs(s);
+        let (start, moved, sent, later) = (t(0), t(10), t(20), t(40));
+        let lift = |v: &[_]| cover_target(&samples(v), (1, 0x0102, 11), start);
+        // Open and still; then the motor acknowledges a close.
+        assert_eq!(lift(&[(14, Some(0), moved), (11, Some(0), moved), (10, Some(0), moved)]), Some(0));
+        assert_eq!(lift(&[(14, Some(0), moved), (11, Some(10000), sent), (10, None, sent)]), Some(10000));
+        // The status from before the command says nothing about it.
+        assert_eq!(lift(&[(14, Some(0), moved), (11, Some(10000), sent), (10, Some(0), moved)]), Some(10000));
+        // Closing, then arrived.
+        assert_eq!(lift(&[(14, Some(5000), later), (11, Some(10000), sent), (10, Some(10), later)]), Some(10000));
+        assert_eq!(lift(&[(14, Some(10000), later), (11, Some(10000), later), (10, Some(0), later)]), Some(10000));
+        // It stands a little short of its target, or was moved by hand.
+        assert_eq!(lift(&[(14, Some(2900), later), (11, Some(3000), sent), (10, Some(0), later)]), Some(2900));
+        // Closed earlier, now opening by its own remote: not known where to.
+        assert_eq!(lift(&[(14, Some(9000), later), (11, Some(10000), sent), (10, Some(5), later)]), None);
+        // Stopped, or a command that may have been lost.
+        assert_eq!(lift(&[(14, Some(5000), sent), (11, None, sent), (10, None, sent)]), None);
+        // The bridge restarted during the move: it may have ended unheard.
+        let before = [(14, Some(0), moved), (11, Some(10000), sent), (10, None, sent)];
+        assert_eq!(cover_target(&samples(&before), (1, 0x0102, 11), later), None);
+        // Still at rest after a restart: the target is where it stands.
+        let rest = [(14, Some(10000), sent), (11, Some(10000), sent), (10, Some(0), sent)];
+        assert_eq!(cover_target(&samples(&rest), (1, 0x0102, 11), later), Some(10000));
+        // A blind that also tilts: each axis has its own position.
+        let both = [(14, Some(100), moved), (15, Some(700), moved), (12, Some(900), sent), (10, Some(0), later)];
+        assert_eq!(cover_target(&samples(&both), (1, 0x0102, 12), start), Some(700));
+    }
+
+    /// The node takes the target of every kind of covering, and is given no
+    /// unknown motion, which it refuses.
+    #[test]
+    fn the_node_takes_a_covering_s_target() {
+        let dir = std::env::temp_dir().join(format!("weft-host-cover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = Instance {
+            instance_id: "0123456789abcdef0123456789abcdef",
+            passcode: 20202021,
+            discriminator: 3840,
+            matter_port: 5540,
+            freshness: Duration::from_secs(3600),
+            bridge_name: "Test bridge",
+        };
+        let factory = endpoints::factory(&settings, &dir).unwrap();
+        let mut node = Node::new(factory, endpoints::config("lo"), FileStore::new(dir.join("state.tlv")), None, Instant::now()).unwrap();
+        let aggregator = Endpoint { device_types: vec![AGGREGATOR], full_family: true, ..Default::default() };
+        let aggregator = node.expose(AGGREGATOR_KEY, aggregator, Instant::now()).unwrap();
+        let (requests, _) = mpsc::channel(1);
+        let mut bridge = Bridge {
+            aggregator,
+            served: BTreeMap::new(),
+            given: BTreeMap::new(),
+            refused: BTreeSet::new(),
+            numbers: BTreeMap::new(),
+            commands: Commands::new(requests),
+            jobs: Vec::new(),
+            startup: BTreeSet::new(),
+            instance_id: settings.instance_id.to_string(),
+            started: Instant::now(),
+        };
+        let kinds = [
+            (2, Kind::PositionAwareCover(matter_api::CoverType::Drapery)),
+            (3, Kind::PositionAwareCover(matter_api::CoverType::TiltBlindLiftAndTilt)),
+        ];
+        let update = matter_api::Update { kinds: kinds.into(), features: EndpointFeatures::default(), same_id_reshape: false };
+        bridge.apply(&mut node, &update).unwrap();
+        let mut samples = Samples::default();
+        let put = |samples: &mut Samples, attribute, value| {
+            let received = Instant::now();
+            samples.insert((2, 0x0102, attribute), matter_api::Sample { value, received });
+            if attribute != 8 {
+                samples.insert((3, 0x0102, attribute), matter_api::Sample { value, received });
+                if matches!(attribute, 11 | 14) {
+                    samples.insert((3, 0x0102, attribute + 1), matter_api::Sample { value, received });
+                }
+            }
+        };
+        for steps in [
+            [(8, Some(0)), (14, Some(0)), (11, Some(0)), (10, Some(0))].as_slice(),
+            &[(11, Some(10000)), (10, None)],
+            &[(8, Some(100)), (14, Some(10000)), (11, Some(10000)), (10, Some(0))],
+            &[(11, None), (10, None)],
+        ] {
+            for &(attribute, value) in steps {
+                put(&mut samples, attribute, value);
+            }
+            bridge.sync(&mut node, &samples, settings.freshness);
+            assert!(bridge.refused.is_empty(), "{steps:?}: {:?}", bridge.refused);
+            let target = steps.iter().find(|(a, _)| *a == 11).unwrap().1;
+            for path in [(2, 0x0102, 11), (3, 0x0102, 11), (3, 0x0102, 12)] {
+                assert_eq!(bridge.given.get(&path), Some(&target), "{path:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A device hidden and shown again, live or across a restart, comes
     /// back under the endpoint address it had; hiding every device is
     /// allowed.
@@ -967,6 +1117,7 @@ mod tests {
                 jobs: Vec::new(),
                 startup: BTreeSet::new(),
                 instance_id: settings.instance_id.to_string(),
+                started: Instant::now(),
             };
             bridge.apply(&mut node, &update(kinds)).unwrap();
             (node, bridge)
