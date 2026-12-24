@@ -291,6 +291,15 @@ pub enum Work {
 
 pub type Key = (u16, Function);
 
+/// The read that covers `endpoint`'s OnOff.
+pub fn on_off(routes: &Routes, endpoint: u16) -> Key {
+    if routes.lighting.contains_key(&endpoint) {
+        (endpoint, Function::Lighting)
+    } else {
+        (endpoint, Function::Power)
+    }
+}
+
 /// Queue at most one read per affected cluster. A definitive refusal and a command
 /// that never reached its send path require no reconciliation.
 pub fn reconcile(
