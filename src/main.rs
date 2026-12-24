@@ -1436,6 +1436,7 @@ async fn main() -> Result<()> {
                                     );
                                 }
                                 if mutation.state() == controls::MutationState::MayHaveApplied
+                                    && mutation.settles_at().is_none()
                                     && routes.lighting.contains_key(&q.endpoint)
                                     && matches!(q.operation, Operation::Power(_) | Operation::Lighting(_))
                                 {
@@ -1472,6 +1473,10 @@ async fn main() -> Result<()> {
                                         } else { Vec::new() };
                                         tx.send_modify(|s| { let mut latest = latest.borrow_mut(); for observation in updates {latest.merge(s, endpoint, observation);} });
                                     }
+                                }
+                                // The lamp is still fading: read it when it has finished.
+                                if let Some(at) = mutation.settles_at() {
+                                    transitions.insert(refresh::on_off(&routes, q.endpoint), at);
                                 }
                                 if let Ok(ref updates) = result {
                                     let received = Instant::now();
@@ -2211,7 +2216,12 @@ async fn main() -> Result<()> {
                             let mut mutation = controls::Mutation::new(None);
                             mutation.bind(controls::MembershipWindow { ieee, submitted: Instant::now(), changes: directory.subscribe_invalidations() });
                             match emulation::execute(action, ep, &routes, &mut radio, &mut directory, &mut sequence, Instant::now() + Duration::from_secs(4), &mut handle, &mut mutation).await {
-                                Ok(updates) => tx.send_modify(|s| { let mut latest = latest.borrow_mut(); for o in updates { latest.merge(s, ep, o); } }),
+                                Ok(updates) => {
+                                    if let Some(at) = mutation.settles_at() {
+                                        transitions.insert(refresh::on_off(&routes, ep), at);
+                                    }
+                                    tx.send_modify(|s| { let mut latest = latest.borrow_mut(); for o in updates { latest.merge(s, ep, o); } })
+                                }
                                 Err(e) => {
                                     eprintln!("Emulated Lighting: endpoint {ep} {action:?} failed: {e:#}");
                                     if mutation.state() == controls::MutationState::MayHaveApplied {

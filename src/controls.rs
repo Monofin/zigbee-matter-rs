@@ -24,6 +24,7 @@ pub(crate) struct Mutation {
     state: MutationState,
     admitted_at: Option<Instant>,
     uncertain_since: Option<Instant>,
+    settles_at: Option<Instant>,
     membership: Option<MembershipWindow>,
     permit: Option<matter_frontend::CommandPermit>,
     admission: Option<Box<dyn FnOnce(Instant)>>,
@@ -48,6 +49,7 @@ impl Mutation {
             state: MutationState::NotSent,
             admitted_at: None,
             uncertain_since: None,
+            settles_at: None,
             permit,
             admission: None,
             sent: None,
@@ -91,6 +93,11 @@ impl Mutation {
     /// Observations older than this may not describe the device any more.
     pub fn uncertain_since(&self) -> Option<Instant> {
         self.uncertain_since.or(self.admitted_at)
+    }
+    /// When a device still fading to the state it accepted has got there: its
+    /// OnOff is to be read again then.
+    pub fn settles_at(&self) -> Option<Instant> {
+        self.settles_at
     }
     pub(crate) fn admit(&mut self) -> Result<()> {
         if !self.current() || self.permit.as_ref().is_some_and(|p| !p.current()) {
@@ -154,6 +161,34 @@ pub(crate) trait Link {
         sent();
         Ok(reply)
     }
+    /// Send a command, calling `sent` once it is on its way, and wait until
+    /// the device has it: its answer, or the stack's word that the frame was
+    /// delivered. A link that does not follow deliveries waits for the answer.
+    #[allow(clippy::too_many_arguments)]
+    async fn hand_over(
+        &mut self,
+        member: &Member,
+        peer: (u64, u8),
+        cluster: u16,
+        frame: &mut [u8],
+        response: u8,
+        until: Option<Instant>,
+        sent: &mut dyn FnMut(),
+    ) -> Result<Handed> {
+        self.exchange_reporting_send(member, peer, cluster, frame, response, until, sent)
+            .await
+            .map(Handed::Answered)
+    }
+}
+
+/// How far a command handed over by [`Link::hand_over`] got.
+pub(crate) enum Handed {
+    Answered(Reply<Vec<u8>>),
+    /// Delivered at `at`. The answer may still come, or be lost on the way.
+    Delivered {
+        at: Instant,
+        answer: tokio::sync::oneshot::Receiver<Result<Reply<Vec<u8>>>>,
+    },
 }
 
 /// A [`Link`] that owns the radio for the whole transaction.
@@ -581,11 +616,17 @@ async fn command_ack_on(
             mutation.sent()
         })
         .await?;
-    if matches!(reply.value.as_slice(), [cmd,status] if *cmd==frame[2] && *status!=0) {
+    accepted(&reply, frame[2], mutation)?;
+    Ok(reply.received)
+}
+
+/// Check the Default Response to `command`.
+fn accepted(reply: &Reply<Vec<u8>>, command: u8, mutation: &mut Mutation) -> Result<()> {
+    if matches!(reply.value.as_slice(), [cmd,status] if *cmd==command && *status!=0) {
         mutation.state = MutationState::Refused;
     }
-    ensure!(reply.value == [frame[2], 0], "device rejected command");
-    Ok(reply.received)
+    ensure!(reply.value == [command, 0], "device rejected command");
+    Ok(())
 }
 
 async fn read_member(
@@ -647,6 +688,79 @@ pub async fn execute(
     execute_via(&mut link, peer, op, Some(until), mutation).await
 }
 
+/// How long the lamp fades when switched to `on`, by its own Level Control
+/// settings: OnTransitionTime or OffTransitionTime where it has one, else
+/// OnOffTransitionTime (ZCL 3.10.2.2). They count tenths of a second, so the
+/// fade may run up to a tenth past the value. `None` for a device that does
+/// not fade or does not say.
+async fn fade(
+    link: &mut impl Link,
+    member: &Member,
+    peer: (u64, u8),
+    on: bool,
+    until: Option<Instant>,
+) -> Result<Option<std::time::Duration>> {
+    let own = if on { 0x12 } else { 0x13 };
+    let reply = link
+        .exchange(member, peer, 8, &mut [0x10, 0, 0, 0x10, 0, own, 0], 1, until)
+        .await?;
+    Ok(fade_time(&reply.value, own))
+}
+
+/// The fade in a Read Attributes Response holding OnOffTransitionTime (0x10)
+/// and `own`, which overrides it unless it is absent or 0xffff.
+fn fade_time(mut records: &[u8], own: u8) -> Option<std::time::Duration> {
+    let (mut shared, mut specific) = (None, None);
+    loop {
+        records = match records {
+            [id, 0, 0, 0x21, lo, hi, rest @ ..] => {
+                let ticks = Some(u16::from_le_bytes([*lo, *hi])).filter(|&v| v != 0xffff);
+                if *id == own {
+                    specific = ticks;
+                } else if *id == 0x10 {
+                    shared = ticks;
+                }
+                rest
+            }
+            [_, _, status, rest @ ..] if *status != 0 => rest,
+            _ => break,
+        };
+    }
+    specific
+        .or(shared)
+        .filter(|&ticks| ticks > 0)
+        .map(|ticks| std::time::Duration::from_millis((u64::from(ticks) + 1) * 100))
+}
+
+/// Read back what `command` did once the stack has delivered it, without
+/// waiting for its answer first: the answer can be lost on the way, and the
+/// read-back shows the state all the same. Also returns when the device
+/// accepted the command, if its answer came before the read-back's.
+async fn read_delivered(
+    link: &mut impl Link,
+    member: &Member,
+    peer: (u64, u8),
+    command: u8,
+    mut answer: tokio::sync::oneshot::Receiver<Result<Reply<Vec<u8>>>>,
+    until: Option<Instant>,
+    mutation: &mut Mutation,
+) -> Result<(Reply<bool>, Option<Instant>)> {
+    let read = read_member(link, member, peer, until);
+    tokio::pin!(read);
+    let mut accepted_at = None;
+    loop {
+        tokio::select! {
+            biased;
+            reply = &mut answer, if accepted_at.is_none() => {
+                let reply = reply.map_err(|_| anyhow::anyhow!("radio loop dropped the transaction"))??;
+                accepted(&reply, command, mutation)?;
+                accepted_at = Some(reply.received);
+            }
+            state = &mut read => return Ok((state?, accepted_at)),
+        }
+    }
+}
+
 /// Send the command, then read the state back. Toggle reports whatever state
 /// the device reads back after acknowledging it: reading first as well would
 /// add a radio round trip before the command is even sent. With `until` of
@@ -660,26 +774,51 @@ pub(crate) async fn execute_via(
 ) -> Result<Reply<bool>> {
     let member = link.resolve(peer.0, until).await?;
     let (command, want) = match op {
-        PowerCommand::Off => (0, Some(false)),
-        PowerCommand::On => (1, Some(true)),
-        PowerCommand::Toggle => (2, None),
+        PowerCommand::Off => (0, false),
+        PowerCommand::On => (1, true),
+        PowerCommand::Toggle => {
+            command_ack_on(link, &member, peer, 6, &mut [1, 0, 2], until, mutation).await?;
+            return read_member(link, &member, peer, until).await;
+        }
     };
-    command_ack_on(
-        link,
-        &member,
-        peer,
-        6,
-        &mut [1, 0, command],
-        until,
-        mutation,
-    )
-    .await?;
-    let confirmed = read_member(link, &member, peer, until).await?;
-    ensure!(
-        want.is_none_or(|want| confirmed.value == want),
-        "device did not confirm requested state"
-    );
-    Ok(confirmed)
+    ensure!(open(until), "command expired before send");
+    mutation.admit()?;
+    let handed = link
+        .hand_over(&member, peer, 6, &mut [1, 0, command], 0x0b, until, &mut || {
+            mutation.sent()
+        })
+        .await?;
+    let (since, state, answered) = match handed {
+        Handed::Answered(reply) => {
+            accepted(&reply, command, mutation)?;
+            let state = read_member(link, &member, peer, until).await?;
+            (reply.received, state, true)
+        }
+        Handed::Delivered { at, answer } => {
+            let (state, accepted_at) =
+                read_delivered(link, &member, peer, command, answer, until, mutation).await?;
+            (accepted_at.unwrap_or(at), state, accepted_at.is_some())
+        }
+    };
+    if state.value == want {
+        return Ok(state);
+    }
+    // A lamp that fades keeps its old OnOff until the fade ends. It has taken
+    // the command, so that is its state to serve; the radio loop reads it
+    // again once the lamp's own fade time has passed.
+    if let Ok(Some(fade)) = fade(link, &member, peer, want, until).await {
+        mutation.settles_at = Some(since + fade);
+        return Ok(Reply { value: want, received: state.received });
+    }
+    // Read before the device answered the command, the state may be the one
+    // before it.
+    if !answered {
+        let state = read_member(link, &member, peer, until).await?;
+        if state.value == want {
+            return Ok(state);
+        }
+    }
+    bail!("device did not confirm requested state")
 }
 
 #[cfg(test)]

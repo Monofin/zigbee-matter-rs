@@ -30,7 +30,7 @@
 //! the stack and fails the command.
 //!
 //! The bridge runs on one thread, so the queue is thread-local state.
-use crate::controls::{Link, answers};
+use crate::controls::{Handed, Link, answers};
 use crate::observed::{Observation, Reply};
 use anyhow::{Result, anyhow, bail};
 use ember_coordinator::{
@@ -66,6 +66,8 @@ pub(crate) enum Op {
         until: Option<Instant>,
         /// Told once the radio has handed the frame to the network.
         sent: Option<oneshot::Sender<()>>,
+        /// Told once the stack has delivered the frame.
+        delivered: Option<oneshot::Sender<Instant>>,
         reply: oneshot::Sender<Result<Reply<Vec<u8>>>>,
         /// Resends already made after MAC no-acknowledgement.
         resends: u8,
@@ -95,6 +97,10 @@ struct Route {
     sent_at: Instant,
     /// Still waiting for the stack's delivery verdict, so holding a slot.
     on_air: bool,
+    /// Told once the stack has delivered the frame.
+    delivered: Option<oneshot::Sender<Instant>>,
+    /// When the stack said the frame was delivered.
+    delivered_at: Option<Instant>,
     /// Resends already made after MAC no-acknowledgement.
     resends: u8,
 }
@@ -421,6 +427,9 @@ pub(crate) fn deliver(r: &Report) -> bool {
         Some(hub.routes.swap_remove(i))
     });
     let Some(route) = route else {
+        if refuse(r) {
+            return true;
+        }
         let evidenced: Vec<(Route, Vec<u8>)> = with(|hub| {
             let mut found = Vec::new();
             let mut i = 0;
@@ -447,6 +456,7 @@ pub(crate) fn deliver(r: &Report) -> bool {
             }));
             wake();
         }
+        ask_again(r);
         return false;
     };
     if route.on_air {
@@ -462,6 +472,89 @@ pub(crate) fn deliver(r: &Report) -> bool {
     }));
     wake();
     true
+}
+
+/// Fail the request that `r`, a Default Response standing in for its own
+/// answer, refuses: a read from a cluster the device does not have, say.
+fn refuse(r: &Report) -> bool {
+    let refused = with(|hub| {
+        let i = hub.routes.iter().position(|route| {
+            answers(r, route.peer, route.cluster, route.token, 0x0b).is_some()
+        })?;
+        Some(hub.routes.swap_remove(i))
+    });
+    let Some(route) = refused else {
+        return false;
+    };
+    let _ = route.reply.send(Err(anyhow!("device refused the request")));
+    wake();
+    true
+}
+
+/// The device sent `r` after the stack delivered a read to it, and `r` is not
+/// the answer: the answer was lost on the way, and the device can be heard now,
+/// so ask again. Only a read with no deadline: nothing else ends its wait.
+fn ask_again(r: &Report) {
+    let again = with(|hub| {
+        let (lost, live): (Vec<Route>, Vec<Route>) = std::mem::take(&mut hub.routes)
+            .into_iter()
+            .partition(|route| {
+                answer_lost(route.peer.0, route.cluster, route.until, route.delivered_at, &route.frame, r)
+                    && !route.reply.is_closed()
+            });
+        hub.routes = live;
+        let again = !lost.is_empty();
+        for route in lost {
+            log::info!(
+                "frame to {:016x} ep {:#04x} cluster {:#06x}: delivered, unanswered; the device was heard since, asking again",
+                route.peer.0,
+                route.peer.1,
+                route.cluster
+            );
+            hub.ops.push_front(route.resend(0));
+        }
+        again
+    });
+    if again {
+        wake();
+    }
+}
+
+/// Whether `r` shows that the answer to the read `frame`, delivered to `peer`
+/// at `delivered_at`, was lost (see [`ask_again`]). A late answer to an earlier
+/// sending of the same read does not: asking again on each would never end.
+fn answer_lost(
+    peer: u64,
+    cluster: u16,
+    until: Option<Instant>,
+    delivered_at: Option<Instant>,
+    frame: &[u8],
+    r: &Report,
+) -> bool {
+    peer == r.ieee
+        && until.is_none()
+        && delivered_at.is_some_and(|at| r.received > at)
+        && !(r.cluster == cluster && command_id(&r.body) == Some(0x01) && r.body[0] & 0x03 == 0)
+        && frame.first().is_some_and(|control| control & 0x07 == 0)
+        && command_id(frame) == Some(0x00)
+}
+
+impl Route {
+    /// The frame, to be sent again for the same command.
+    fn resend(self, resends: u8) -> Op {
+        Op::Send {
+            member: self.member,
+            peer: self.peer,
+            cluster: self.cluster,
+            frame: self.frame,
+            response: self.response,
+            until: self.until,
+            sent: None,
+            delivered: self.delivered,
+            reply: self.reply,
+            resends,
+        }
+    }
 }
 
 /// A newer command for the device `ieee` is waiting. A command with no
@@ -558,6 +651,11 @@ fn settle(directory: &Directory) {
                         route.sent_at.elapsed().as_micros()
                     );
                     route.on_air = false;
+                    let at = Instant::now();
+                    route.delivered_at = Some(at);
+                    if let Some(delivered) = route.delivered.take() {
+                        let _ = delivered.send(at);
+                    }
                     i += 1;
                 }
                 Some(status) => {
@@ -579,17 +677,8 @@ fn settle(directory: &Directory) {
         }
         // Oldest first at the front, ahead of commands not yet sent.
         for route in resend.into_iter().rev() {
-            hub.ops.push_front(Op::Send {
-                member: route.member,
-                peer: route.peer,
-                cluster: route.cluster,
-                frame: route.frame,
-                response: route.response,
-                until: route.until,
-                sent: None,
-                reply: route.reply,
-                resends: route.resends + 1,
-            });
+            let resends = route.resends + 1;
+            hub.ops.push_front(route.resend(resends));
         }
     });
     wake();
@@ -719,6 +808,7 @@ pub(crate) async fn serve(radio: &mut Ezsp<'_>, directory: &Directory, seq: &mut
                 response,
                 until,
                 sent,
+                delivered,
                 reply,
                 resends,
             }) => {
@@ -745,6 +835,8 @@ pub(crate) async fn serve(radio: &mut Ezsp<'_>, directory: &Directory, seq: &mut
                                 until,
                                 sent_at,
                                 on_air: true,
+                                delivered,
+                                delivered_at: None,
                                 resends,
                             })
                         });
@@ -797,6 +889,49 @@ impl Link for Pipelined {
     ) -> Result<Reply<Vec<u8>>> {
         transact(member, peer, cluster, frame, response, until, Some(sent)).await
     }
+    async fn hand_over(
+        &mut self,
+        member: &Member,
+        peer: (u64, u8),
+        cluster: u16,
+        frame: &mut [u8],
+        response: u8,
+        until: Option<Instant>,
+        sent: &mut dyn FnMut(),
+    ) -> Result<Handed> {
+        let (reply, mut answer) = oneshot::channel();
+        let (on_sent, accepted) = oneshot::channel();
+        let (delivered, mut verdict) = oneshot::channel();
+        push(Op::Send {
+            member: member.clone(),
+            peer,
+            cluster,
+            frame: frame.to_vec(),
+            response,
+            until,
+            sent: Some(on_sent),
+            delivered: Some(delivered),
+            reply,
+            resends: 0,
+        });
+        if let Ok(Ok(())) = within(until, accepted).await {
+            sent();
+        }
+        let handed = async {
+            tokio::select! {
+                biased;
+                reply = &mut answer => Err(reply),
+                // Closed without a word: the answer says why.
+                Ok(at) = &mut verdict => Ok(at),
+            }
+        };
+        match within(until, handed).await {
+            Ok(Ok(at)) => Ok(Handed::Delivered { at, answer }),
+            Ok(Err(Ok(reply))) => reply.map(Handed::Answered),
+            Ok(Err(Err(_))) => bail!("radio loop dropped the transaction"),
+            Err(_) => bail!("Zigbee response timed out"),
+        }
+    }
 }
 
 async fn transact(
@@ -824,6 +959,7 @@ async fn transact(
         response,
         until,
         sent,
+        delivered: None,
         reply,
         resends: 0,
     });
@@ -999,10 +1135,15 @@ pub(crate) mod testing {
         pub(crate) peer: (u64, u8),
         pub(crate) cluster: u16,
         pub(crate) frame: Vec<u8>,
+        delivered: Option<oneshot::Sender<Instant>>,
         reply: oneshot::Sender<Result<Reply<Vec<u8>>>>,
     }
 
     impl Sent {
+        /// The stack's word that the frame was delivered at `at`.
+        pub(crate) fn deliver(&mut self, at: Instant) {
+            let _ = self.delivered.take().expect("a command that follows its delivery").send(at);
+        }
         /// The device's response, received at `received`.
         pub(crate) fn answer(self, payload: &[u8], received: Instant) {
             let _ = self.reply.send(Ok(Reply { value: payload.to_vec(), received }));
@@ -1038,7 +1179,7 @@ pub(crate) mod testing {
                     Op::Resolve { ieee, reply, .. } => {
                         let _ = reply.send(Ok(Member::fixture(ieee, 0x1234)));
                     }
-                    Op::Send { peer, cluster, frame, reply, .. } => sent.push(Sent { peer, cluster, frame, reply }),
+                    Op::Send { peer, cluster, frame, delivered, reply, .. } => sent.push(Sent { peer, cluster, frame, delivered, reply }),
                 }
             }
         }
@@ -1163,6 +1304,137 @@ mod tests {
         );
         // Other clusters keep to their own answers.
         assert_eq!(report_answers((7, 2), 8, &read, 0x01, sent, &on), None);
+    }
+
+    #[test]
+    fn a_refused_read_fails_and_is_not_asked_again() {
+        testing::reset();
+        let (reply, mut answer) = oneshot::channel();
+        let at = Instant::now();
+        with(|hub| {
+            hub.routes.push(Route {
+                member: Member::fixture(7, 0x1234),
+                peer: (7, 2),
+                cluster: 8,
+                token: 40,
+                response: 1,
+                reply,
+                frame: vec![0x10, 0, 0, 0x10, 0, 0x13, 0],
+                until: None,
+                sent_at: at,
+                on_air: false,
+                delivered: None,
+                delivered_at: Some(at),
+                resends: 0,
+            })
+        });
+        // Default Response to Read Attributes: UNSUPPORTED_CLUSTER.
+        let mut r = on_off_report(7, 2, at + std::time::Duration::from_millis(5), &[0x18, 40, 0x0b, 0, 0xc3]);
+        r.cluster = 8;
+        assert!(deliver(&r));
+        assert!(answer.try_recv().unwrap().is_err());
+        assert!(with(|hub| hub.ops.is_empty() && hub.routes.is_empty()));
+    }
+
+    /// Run `op` on device (7, 2); its result lands in the returned cell.
+    #[allow(clippy::type_complexity)]
+    fn power(op: matter_frontend::PowerCommand) -> Rc<RefCell<Option<(Result<Vec<Observation>>, Option<Instant>)>>> {
+        testing::reset();
+        let out = Rc::new(RefCell::new(None));
+        let result = out.clone();
+        start_task(async move {
+            let mut mutation = crate::controls::Mutation::new(None);
+            let r = Job::Power { peer: (7, 2), op }.run(Instant::now(), &mut mutation).await;
+            *result.borrow_mut() = Some((r, mutation.settles_at()));
+        });
+        out
+    }
+    fn one() -> testing::Sent {
+        let [sent] = <[_; 1]>::try_from(testing::run()).ok().expect("one frame");
+        sent
+    }
+    const OFF: [u8; 5] = [0, 0, 0, 0x10, 0];
+    const ON: [u8; 5] = [0, 0, 0, 0x10, 1];
+
+    #[test]
+    fn a_delivered_off_whose_answer_is_lost_is_confirmed_by_its_read_back() {
+        let out = power(matter_frontend::PowerCommand::Off);
+        let mut off = one();
+        assert_eq!(off.frame, [1, 0, 0]);
+        assert!(testing::run().is_empty(), "no read-back before the device has the command");
+        off.deliver(Instant::now());
+        let read = one();
+        assert_eq!(read.frame, [0x10, 0, 0, 0, 0]);
+        read.answer(&OFF, Instant::now());
+        testing::run();
+        let (result, settles) = out.borrow_mut().take().expect("done with no answer to the Off");
+        assert_eq!(result.unwrap()[0].value, Some(0));
+        assert!(settles.is_none());
+    }
+
+    #[test]
+    fn a_fading_lamp_is_served_as_switched_and_read_again_when_its_fade_ends() {
+        let out = power(matter_frontend::PowerCommand::Off);
+        let taken = Instant::now();
+        one().answer(&[0, 0], taken);
+        one().answer(&ON, Instant::now());
+        let times = one();
+        assert_eq!((times.cluster, times.frame.as_slice()), (8, &[0x10, 0, 0, 0x10, 0, 0x13, 0][..]));
+        times.answer(&[0x10, 0, 0, 0x21, 5, 0, 0x13, 0, 0x86], Instant::now());
+        testing::run();
+        let (result, settles) = out.borrow_mut().take().unwrap();
+        assert_eq!(result.unwrap()[0].value, Some(0));
+        assert_eq!(settles, Some(taken + std::time::Duration::from_millis(600)));
+    }
+
+    #[test]
+    fn a_device_that_does_not_fade_and_stays_on_fails_the_off() {
+        let out = power(matter_frontend::PowerCommand::Off);
+        one().answer(&[0, 0], Instant::now());
+        one().answer(&ON, Instant::now());
+        one().answer(&[0x10, 0, 0x86, 0x13, 0, 0x86], Instant::now());
+        assert!(testing::run().is_empty());
+        assert!(out.borrow_mut().take().unwrap().0.is_err());
+    }
+
+    #[test]
+    fn a_read_back_taken_before_the_answer_is_read_once_more() {
+        let out = power(matter_frontend::PowerCommand::Off);
+        let mut off = one();
+        off.deliver(Instant::now());
+        one().answer(&ON, Instant::now());
+        one().answer(&[0x10, 0, 0x86, 0x13, 0, 0x86], Instant::now());
+        one().answer(&OFF, Instant::now());
+        testing::run();
+        assert_eq!(out.borrow_mut().take().unwrap().0.unwrap()[0].value, Some(0));
+    }
+
+    #[test]
+    fn a_refusal_after_delivery_still_fails_the_command() {
+        let out = power(matter_frontend::PowerCommand::On);
+        let mut on = one();
+        on.deliver(Instant::now());
+        let _read = one();
+        on.answer(&[1, 0x86], Instant::now());
+        testing::run();
+        assert!(out.borrow_mut().take().unwrap().0.is_err());
+    }
+
+    #[test]
+    fn a_read_is_asked_again_only_once_its_device_was_heard_after_delivery() {
+        let at = Instant::now();
+        let later = at + std::time::Duration::from_millis(5);
+        let read = [0x10, 0, 0, 0, 0];
+        // Its answer to the keep-alive read of Basic.
+        let mut r = on_off_report(7, 1, later, &[0x18, 40, 0x01, 0, 0, 0, 0x20, 3]);
+        assert!(!answer_lost(7, 6, None, Some(at), &read, &r), "a late answer to the same read");
+        r.cluster = 0;
+        assert!(answer_lost(7, 6, None, Some(at), &read, &r));
+        assert!(!answer_lost(8, 6, None, Some(at), &read, &r), "another device");
+        assert!(!answer_lost(7, 6, Some(later), Some(at), &read, &r), "a bounded read keeps its deadline");
+        assert!(!answer_lost(7, 6, None, None, &read, &r), "not delivered yet");
+        assert!(!answer_lost(7, 6, None, Some(later), &read, &r), "heard before delivery");
+        assert!(!answer_lost(7, 6, None, Some(at), &[1, 0, 0], &r), "a command is never repeated here");
     }
 
     #[test]
