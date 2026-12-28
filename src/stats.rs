@@ -22,6 +22,9 @@
 //!   failed to.
 //! - Command: from taking up a controller's command until the device
 //!   confirmed the new state, or the command failed.
+//! - Send slot wait: how long a frame to a Zigbee device waited in the
+//!   radio loop's queue for one of the pipelined send slots, counted for the
+//!   radio as a whole; its worst events say how many slots were on air.
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -49,10 +52,12 @@ pub enum Measure {
     UpdateAck,
     ZigbeeDelivery,
     Command,
+    SlotWait,
 }
 
 impl Measure {
-    const ALL: [Measure; 5] = [Self::MatterAck, Self::UpdateWait, Self::UpdateAck, Self::ZigbeeDelivery, Self::Command];
+    const ALL: [Measure; 6] =
+        [Self::MatterAck, Self::UpdateWait, Self::UpdateAck, Self::ZigbeeDelivery, Self::Command, Self::SlotWait];
 
     fn name(self) -> &'static str {
         match self {
@@ -61,6 +66,7 @@ impl Measure {
             Self::UpdateAck => "update ack",
             Self::ZigbeeDelivery => "Zigbee delivery",
             Self::Command => "command",
+            Self::SlotWait => "send slot wait",
         }
     }
 
@@ -69,7 +75,7 @@ impl Measure {
             Self::MatterAck | Self::UpdateAck => "not acknowledged",
             Self::UpdateWait => "failed",
             Self::ZigbeeDelivery => "not delivered",
-            Self::Command => "failed",
+            Self::Command | Self::SlotWait => "failed",
         }
     }
 }
@@ -81,6 +87,8 @@ pub enum Subject {
     Controller { fabric: u8, node: u64 },
     /// A Zigbee device, by IEEE address.
     Device(u64),
+    /// The coordinator radio as a whole.
+    Radio,
 }
 
 /// A spread of latencies, in microseconds.
@@ -275,6 +283,7 @@ fn label(names: &BTreeMap<u64, String>, subject: Subject) -> String {
             Some(name) => format!("{name} ({ieee:016x})"),
             None => format!("{ieee:016x}"),
         },
+        Subject::Radio => "radio".to_owned(),
     }
 }
 
@@ -358,6 +367,21 @@ pub fn command(endpoint: u16, operation: &dyn std::fmt::Debug, queued: Duration,
             if ok { "done" } else { "failed" },
             show(us),
             show(micros(queued)),
+        )
+    });
+}
+
+/// A frame to a Zigbee device took a send slot after `waited` in the queue,
+/// leaving `on_air` of `limit` slots taken and `waiting` sends behind it.
+#[allow(clippy::too_many_arguments)]
+pub fn slot_wait(ieee: u64, endpoint: u8, cluster: u16, waited: Duration, on_air: usize, limit: usize, waiting: usize, resends: u8) {
+    let us = micros(waited);
+    record(Subject::Radio, Measure::SlotWait, us, false, |names| {
+        format!(
+            "frame to {} ep {endpoint:#04x} cluster {cluster:#06x}: waited {} for a send slot, {on_air} of {limit} on air, {waiting} waiting{}",
+            label(names, Subject::Device(ieee)),
+            show(us),
+            if resends > 0 { " (resend)" } else { "" }
         )
     });
 }
@@ -577,6 +601,20 @@ mod tests {
     fn measure(hour: &mut Hour, subject: Subject, us: u64, failed: bool, secs: u64) {
         hour.start.get_or_insert(at(0));
         hour.record(subject, Measure::ZigbeeDelivery, Measurement { micros: us, failed, at: at(secs), detail: format!("{us}") });
+    }
+
+    #[test]
+    fn slot_waits_are_counted_for_the_radio() {
+        let mut s = State::default();
+        s.hour.start = Some(at(0));
+        s.hour.record(
+            Subject::Radio,
+            Measure::SlotWait,
+            Measurement { micros: 250_000, failed: false, at: at(5), detail: "32 of 32 on air".into() },
+        );
+        let digest = close(&mut s, at(3600)).unwrap();
+        assert_eq!((digest.rows[0].subject.as_str(), digest.rows[0].measure.as_str()), ("radio", "send slot wait"));
+        assert_eq!(digest.worst[0].detail, "32 of 32 on air");
     }
 
     #[test]
