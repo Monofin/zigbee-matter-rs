@@ -708,12 +708,33 @@ async fn main() -> Result<()> {
         // After a live inventory change: its endpoints, and startup reads the
         // previous pass had not made yet.
         let mut reloaded: Option<Reloaded> = None;
+        // Devices with a pipelined command in flight, and requests waiting for them:
+        // a device sees its commands in the order they arrived.
+        let mut busy = std::collections::BTreeSet::<u64>::new();
+        // A request answered when it was queued carries the sender that reports its read-back.
+        let mut deferred = std::collections::VecDeque::<(matter_frontend::Request, Option<tokio::sync::oneshot::Sender<u64>>)>::new();
+        // Pipelined state reads due for a busy device: (key, reconciliation). Each
+        // is queued again once its device's work in flight has finished.
+        let mut held_reads = Vec::<(refresh::Key, bool)>::new();
+        // One live pairing session at a time, and who asked for it.
+        let mut pairing: Option<(interview::live::LivePairing, pairing::Request)> = None;
+        let mut pair_asked: Option<pairing::Request> = None;
+        let mut mesh_asked: Option<pairing::Request> = None;
+        // Router table questions: one on air at a time, then waiting for its answer.
+        let mut mesh_on_air: Option<MeshAsk> = None;
+        let mut mesh_waiting: std::collections::VecDeque<MeshAsk> = std::collections::VecDeque::new();
+        // Further pages and routing tables of a router already being answered come first.
+        let mut crawl_told_waiting = false;
+        let mut mesh_follow: std::collections::VecDeque<(u64, u16, u8)> = std::collections::VecDeque::new();
+        let mut crawl: Option<(pairing::Request, std::collections::BTreeSet<u64>)> = None;
+        // Refreshes to drop for devices that left, and meter values to read.
+        let retired_refresh = std::cell::RefCell::new(std::collections::BTreeSet::<u16>::new());
+        let pending_meters = std::cell::RefCell::new(std::collections::BTreeSet::new());
         // Device settings heard and writes in progress, across live inventory changes.
         let parameter_values = parameters::Shared::default();
         let result = loop {
         let pass: Result<Option<Next>> = async {
         let (sources, routes) = (&current.0, &current.1);
-        let pending_meters = std::cell::RefCell::new(std::collections::BTreeSet::new());
         let mut peer_endpoints = std::collections::BTreeMap::<u64, std::collections::BTreeSet<u16>>::new();
         for source in sources {
             peer_endpoints.entry(u64::from_str_radix(&source.ieee, 16)?).or_default().insert(source.matter_endpoint);
@@ -884,7 +905,6 @@ async fn main() -> Result<()> {
             }
             at
         };
-        let retired_refresh = std::cell::RefCell::new(std::collections::BTreeSet::<u16>::new());
         let retire = || {
             let changes = {
                 let mut receiver = lifecycle.borrow_mut();
@@ -1060,26 +1080,8 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-            // Devices with a pipelined command in flight, and requests waiting for them:
-            // a device sees its commands in the order they arrived.
-            let mut busy = std::collections::BTreeSet::<u64>::new();
-            // A request answered when it was queued carries the sender that reports its read-back.
-            let mut deferred = std::collections::VecDeque::<(matter_frontend::Request, Option<tokio::sync::oneshot::Sender<u64>>)>::new();
-            // Pipelined state reads due for a busy device: (key, reconciliation). Each
-            // is queued again once its device's work in flight has finished.
-            let mut held_reads = Vec::<(refresh::Key, bool)>::new();
-            // One live pairing session at a time, and who asked for it.
-            let mut pairing: Option<(interview::live::LivePairing, pairing::Request)> = None;
-            let mut pair_asked: Option<pairing::Request> = None;
-            let mut mesh_asked: Option<pairing::Request> = None;
-            // Router table questions: one on air at a time, then waiting for its answer.
-            let mut mesh_on_air: Option<MeshAsk> = None;
-            let mut mesh_waiting: std::collections::VecDeque<MeshAsk> = std::collections::VecDeque::new();
-            // Further pages and routing tables of a router already being answered come first.
-            let mut crawl_told_waiting = false;
-            let mut mesh_follow: std::collections::VecDeque<(u64, u16, u8)> = std::collections::VecDeque::new();
-            let mut crawl: Option<(pairing::Request, std::collections::BTreeSet<u64>)> = None;
-            // An inventory request; one applying a plan waits for the radio to be idle.
+            // An inventory request; one applying a plan waits for the devices it takes
+            // endpoints from, and for nothing else.
             let mut inventory_asked: Option<pairing::Request> = None;
             let mut inventory_told = false;
             loop {
@@ -1171,35 +1173,40 @@ async fn main() -> Result<()> {
                             Ok(text) => text.lines().for_each(|line| asker.say(line)),
                             Err(e) => asker.say(format!("FAILED {e:#}")),
                         }
-                    } else if busy.is_empty()
-                        && deferred.is_empty()
-                        && pairing.is_none()
-                        && pair_asked.is_none()
-                        && mesh_asked.is_none()
-                        && mesh_on_air.is_none()
-                        && mesh_waiting.is_empty()
-                        && mesh_follow.is_empty()
-                        && crawl.is_none()
-                    {
-                        inventory_told = false;
-                        match apply_live(&dir, &asker, &update_tx).await {
-                            Ok((validated, plan)) => {
-                                let replaced = plan.replaced();
-                                return Ok(Some(Next {
-                                    startup: startup.filter(|k| !replaced.contains(&k.0)).collect(),
-                                    fresh: plan.changed().into_iter().chain(validated.routes.kinds.keys().copied().filter(|ep| !routes.kinds.contains_key(ep))).collect(),
-                                    replaced,
-                                    validated,
-                                }));
-                            }
-                            Err(e) => asker.say(format!("FAILED {e:#}")),
-                        }
                     } else {
-                        if !inventory_told {
-                            asker.say("Waiting for device commands, pairing and mesh questions in progress to finish");
-                            inventory_told = true;
+                        // Commands in flight, router questions and a pairing session all
+                        // carry on into the next pass. Only a device about to lose an
+                        // endpoint finishes its commands first: their outcome belongs to
+                        // the endpoint as it is now.
+                        let replaced = inventory::Plan::parse(&asker.2).map(|plan| plan.replaced()).unwrap_or_default();
+                        let unfinished = inventory::unfinished(&replaced, &endpoint_peers, &busy, deferred.iter().map(|(q, _)| q.endpoint));
+                        if unfinished.is_empty() {
+                            inventory_told = false;
+                            match apply_live(&dir, &asker, &update_tx).await {
+                                Ok((validated, plan)) => {
+                                    let replaced = plan.replaced();
+                                    return Ok(Some(Next {
+                                        startup: startup.filter(|k| !replaced.contains(&k.0)).collect(),
+                                        fresh: plan.changed().into_iter().chain(validated.routes.kinds.keys().copied().filter(|ep| !routes.kinds.contains_key(ep))).collect(),
+                                        replaced,
+                                        validated,
+                                    }));
+                                }
+                                Err(e) => asker.say(format!("FAILED {e:#}")),
+                            }
+                        } else {
+                            // A command with no deadline gives way, as it does to a newer
+                            // command: a device that is gone would hold its own removal up.
+                            for &ieee in &unfinished {
+                                pipeline::supersede(ieee);
+                            }
+                            if !inventory_told {
+                                let names: Vec<_> = unfinished.iter().map(|&ieee| directory.mesh().device(ieee)).collect();
+                                asker.say(format!("Waiting for commands in progress to finish on {}", names.join(", ")));
+                                inventory_told = true;
+                            }
+                            inventory_asked = Some(asker);
                         }
-                        inventory_asked = Some(asker);
                     }
                 }
                 let pair_deadline = pairing.as_ref().and_then(|(session, _)| session.deadline());
@@ -2382,6 +2389,9 @@ async fn main() -> Result<()> {
                 transitions.retain(|(ep, _), _| !next.replaced.contains(ep));
                 pending_reads.retain(|(ep, _)| !next.replaced.contains(ep));
                 meter_due.retain(|(ep, _, _), _| !next.replaced.contains(ep));
+                pending_meters.borrow_mut().retain(|(ep, _, _)| !next.replaced.contains(ep));
+                held_reads.retain(|((ep, _), _)| !next.replaced.contains(ep));
+                retired_refresh.borrow_mut().retain(|ep| !next.replaced.contains(ep));
                 let Validated { sources, mut routes, .. } = next.validated;
                 // A new or changed endpoint starts with what is known of its
                 // device: not answering, or else reachable, as every bridged

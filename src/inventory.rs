@@ -51,6 +51,21 @@ impl Plan {
     }
 }
 
+/// The devices that must finish what they were told before a plan can take
+/// the endpoints in `replaced` from them. `busy` devices have a command or a
+/// read in flight; `waiting` are the endpoints of commands queued behind one.
+/// A plan that takes nothing away, such as adding a device, waits for none.
+pub fn unfinished(
+    replaced: &BTreeSet<u16>,
+    peers: &BTreeMap<u16, u64>,
+    busy: &BTreeSet<u64>,
+    waiting: impl IntoIterator<Item = u16>,
+) -> BTreeSet<u64> {
+    let losing: BTreeSet<u64> = replaced.iter().filter_map(|ep| peers.get(ep).copied()).collect();
+    let queued: BTreeSet<u64> = waiting.into_iter().filter_map(|ep| peers.get(&ep).copied()).collect();
+    losing.into_iter().filter(|ieee| busy.contains(ieee) || queued.contains(ieee)).collect()
+}
+
 /// A new name for an active endpoint.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -575,6 +590,28 @@ mod tests {
                 Ok((entry.file_name(), fs::read(entry.path())?))
             })
             .collect()
+    }
+
+    #[test]
+    fn only_a_device_losing_an_endpoint_finishes_its_commands_first() {
+        let wait = |plan: Value, busy: &[u64], waiting: &[u16]| {
+            let plan = Plan::parse(&serde_json::to_vec(&plan).unwrap()).unwrap();
+            // Endpoints 2 and 3 are one device, 4 another.
+            let peers = BTreeMap::from([(2, 0xa), (3, 0xa), (4, 0xb)]);
+            unfinished(&plan.replaced(), &peers, &busy.iter().copied().collect(), waiting.iter().copied())
+        };
+        let everything = (&[0xa, 0xb][..], &[2, 3, 4][..]);
+        let add = json!({"version":1,"add":[{"name":"New","sources":[]}]});
+        assert!(wait(add, everything.0, everything.1).is_empty());
+        let rename = json!({"version":1,"rename":[{"endpoint":2,"name":"New"}]});
+        assert!(wait(rename, everything.0, everything.1).is_empty());
+        let remove = json!({"version":1,"remove":[2]});
+        assert!(wait(remove.clone(), &[], &[]).is_empty());
+        assert!(wait(remove.clone(), &[0xb], &[4]).is_empty(), "another device's commands");
+        assert_eq!(wait(remove.clone(), &[0xa], &[]), BTreeSet::from([0xa]));
+        assert_eq!(wait(remove, &[], &[3]), BTreeSet::from([0xa]), "queued, not yet sent");
+        let change = json!({"version":1,"change":[{"endpoint":4,"sources":[]}]});
+        assert_eq!(wait(change, everything.0, &[]), BTreeSet::from([0xb]));
     }
 
     #[test]

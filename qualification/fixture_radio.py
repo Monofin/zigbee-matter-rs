@@ -20,6 +20,8 @@ class Peers:
         self.fades = {}
         self.reject = None
         self.drop_reply = None
+        # Routers that take a table question and never answer it.
+        self.silent_tables = set()
 
     def attribute(self, short, ep, cluster, attr):
         if (short,cluster) in ((27,0x201),(28,0x202)):
@@ -108,6 +110,14 @@ class Peers:
             # receiver stays on when idle (MAC capability 0x8e).
             descriptor = bytes([1, 0x40, 0x8e, 0x02, 0x10, 0x52, 0x80, 0, 0x2c, 0x80, 0, 0, 0])
             return [incoming(short, 0, 0x8002, bytes([payload[0], 0]) + payload[1:3] + descriptor, 0, 0)]
+        if int.from_bytes(args[3:5], "little") == 0 and cluster in (0x0031, 0x0032):
+            # Mgmt_Lqi_req and Mgmt_Rtg_req: delivered, then an empty table.
+            with (self.directory / "tables.jsonl").open("a") as ledger:
+                print(json.dumps(dict(short=short, cluster=cluster)), file=ledger)
+            delivered = bytes([0, 0x90, 1, 0x3f, 0]) + args[:15] + bytes([0, 0])
+            if short in self.silent_tables:
+                return [delivered]
+            return [delivered, incoming(short, 0, cluster | 0x8000, bytes([payload[0], 0, 0, payload[1], 0]), 0, 0)]
         control, seq, cmd = payload[:3]
         body = payload[3:]
         with (self.directory / "unicast.jsonl").open("a") as ledger:

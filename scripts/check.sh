@@ -8,6 +8,9 @@
 # container image, which rarely fail on their own and take much longer.
 #
 # Needs cargo, python3, git and cargo-deny (`cargo install --locked cargo-deny`).
+# tests/live_inventory.rs runs the bridge itself, uncommissioned, on the
+# interface of the default route, which needs an IPv6 address. In a container,
+# use a network with IPv6 (`docker network create --ipv6 NAME`).
 # Keep this in step with ci.yml when a job changes.
 set -euo pipefail
 
