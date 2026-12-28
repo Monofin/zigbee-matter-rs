@@ -45,6 +45,16 @@ pub enum Activity<T> {
     Wake(T),
 }
 
+/// The network was asked for a device's address and nobody answered in time.
+#[derive(Debug)]
+pub struct Unlocated;
+impl std::fmt::Display for Unlocated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("address discovery expired")
+    }
+}
+impl std::error::Error for Unlocated {}
+
 /// Only on-air or adapter-verified assignments from the current serial session.
 pub struct Directory {
     members: RefCell<BTreeMap<u64, Member>>,
@@ -624,6 +634,8 @@ impl Directory {
     /// Resolve `ieee` to a current member, discovering its address on the
     /// network if neither the directory nor the adapter knows it. Reports that
     /// arrive meanwhile go to `other`.
+    ///
+    /// Fails with [`Unlocated`] when the network was asked and nobody answered.
     pub async fn resolve(
         &self,
         radio: &mut Ezsp<'_>,
@@ -649,16 +661,13 @@ impl Directory {
                 }
                 Err(oneshot::error::TryRecvError::Empty) => {}
             }
-            anyhow::ensure!(
-                std::time::Instant::now() < until,
-                "address discovery expired"
-            );
+            anyhow::ensure!(std::time::Instant::now() < until, Unlocated);
             let (activity, source) = radio
                 .input_or(tokio::time::sleep_until(until.into()))
                 .await
                 .map_err(|e| anyhow::anyhow!("radio callback: {e:?}"))?;
             let Next::Callback(cb) = activity else {
-                anyhow::bail!("address discovery expired")
+                anyhow::bail!(Unlocated)
             };
             if let Some(r) = decode(radio, cb, source, self, |_, _| true).await? {
                 other(&r)?

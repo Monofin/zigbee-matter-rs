@@ -21,6 +21,8 @@ policies = {}
 # 0x03 APS unicast message count and 0x2b broadcast table size are read at startup.
 radio_config = {0x19: 2, 0x11: 32, 0x03: 128, 0x2b: 30}
 tx_power = 0
+# Devices that are not on the network: no address, and no answer.
+absent = set()
 extended = bytes(range(1, 9))
 pan = b"\x34\x12"
 rx = tx = 0
@@ -87,7 +89,11 @@ def command(request):
         value = (100).to_bytes(4,"little")
         ready = True
     elif ident == 0x60:
-        value = args[:2] if int.from_bytes(args, "little") >> 16 == 0x112233445566 else b"\xff\xff"
+        known = int.from_bytes(args, "little") >> 16 == 0x112233445566 and args[0] not in absent
+        value = args[:2] if known else b"\xff\xff"
+    elif ident == 0x36:
+        # A network address request: nobody answers for an absent device.
+        value += bytes([seq])
     elif ident == 0x34:
         value += bytes([seq])
         after.extend(peers.accept(args))
@@ -120,7 +126,7 @@ with os.fdopen(os.open(control, os.O_RDWR), "rb", buffering=0) as commands:
         readable, _, _ = select.select([master, commands], [], [])
         if commands in readable:
             fields = commands.readline().decode("ascii").split()
-            assert ready
+            assert ready or fields[0] == "absent"
             if fields[0] == "member":
                 _, short, update, decision = fields
                 short = int(short,0)
@@ -135,6 +141,9 @@ with os.fdopen(os.open(control, os.O_RDWR), "rb", buffering=0) as commands:
                     + b"".join(relay.to_bytes(2,"little") for relay in relays))
             elif fields[0] == "silence-tables":
                 peers.silent_tables = {int(word, 0) for word in fields[1:]}
+            elif fields[0] == "absent":
+                absent.clear()
+                absent.update(int(word, 0) for word in fields[1:])
             elif fields[0] == "refuse":
                 peers.reject = tuple(int(word, 0) for word in fields[1:])
             elif fields[0] == "climate-report":

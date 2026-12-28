@@ -3,6 +3,13 @@
 //! that a frame to it was not delivered (no APS acknowledgement). Any later
 //! frame from it is newer evidence and brings it back.
 //!
+//! A frame needs an address. A device that is missing when the bridge starts
+//! has none, and the network is asked for it. A device that listens answers
+//! that question itself, so one that leaves it unanswered twice in a row, a
+//! [`CHECK_AFTER`] apart, is unreachable too. The question is a broadcast,
+//! which nothing acknowledges, so one alone settles nothing. Which devices
+//! listen is remembered across a restart for this; it is asked again all the same.
+//!
 //! Whether a peer's receiver stays on comes from its own MAC capability
 //! "receiver on when idle", never from its power source: a DC powered device
 //! can still sleep. The bridge reads it from the peer's Node Descriptor, or
@@ -64,9 +71,16 @@ pub struct Alive {
     /// A describe was not delivered: ask again after the next frame.
     awaiting_frame: BTreeSet<u64>,
     pinging: BTreeMap<u64, Sent>,
-    /// Peers that missed a ping, with when that ping was sent.
+    /// Peers that missed a question, with when it was asked.
     down: BTreeMap<u64, Instant>,
     acknowledged: BTreeSet<u64>,
+    /// Peers that kept their receiver on when the bridge last ran, until they
+    /// say so again.
+    remembered: BTreeSet<u64>,
+    /// Peers nobody gave an address for, since when, and not heard since.
+    unlocated: BTreeMap<u64, Instant>,
+    /// Peers found missing since the last `settle`.
+    missing: Vec<(u64, Instant)>,
 }
 
 impl Alive {
@@ -89,7 +103,45 @@ impl Alive {
         self.pinging.retain(|ieee, _| kept(ieee));
         self.down.retain(|ieee, _| kept(ieee));
         self.acknowledged.retain(kept);
+        self.unlocated.retain(|ieee, _| kept(ieee));
+        self.missing.retain(|(ieee, _)| kept(ieee));
         self.endpoints = endpoints;
+    }
+    /// What the bridge knew when it last stopped: the peers whose receiver
+    /// stays on, and those that were unreachable, with since when.
+    pub fn restore(&mut self, listening: BTreeSet<u64>, down: BTreeMap<u64, Instant>) {
+        self.remembered = listening;
+        self.down = down;
+    }
+    /// Peers whose receiver stays on when idle, as far as is known.
+    pub fn listening(&self) -> BTreeSet<u64> {
+        self.endpoints.keys().copied().filter(|&ieee| self.listens(ieee)).collect()
+    }
+    fn listens(&self, ieee: u64) -> bool {
+        match self.receiver.get(&ieee) {
+            Some(receiver) => matches!(receiver, Receiver::On),
+            None => self.remembered.contains(&ieee),
+        }
+    }
+    fn lost(&mut self, ieee: u64, at: Instant, why: &str) -> Outcome {
+        eprintln!("Peer {ieee:016x} {why}; unreachable until it is heard again");
+        self.down.insert(ieee, at);
+        Outcome::Lost(ieee, at)
+    }
+    /// The network was asked at `at` where the peer is and nobody answered.
+    /// `last_frame` is when the peer last sent a frame of any kind.
+    pub fn unlocated(&mut self, ieee: u64, at: Instant, last_frame: Option<Instant>) {
+        let heard = self.heard.get(&ieee).copied().max(last_frame);
+        match self.unlocated.get(&ieee) {
+            Some(&since) if heard.is_none_or(|seen| seen <= since) => {
+                if self.listens(ieee) && !self.is_down(ieee) {
+                    self.missing.push((ieee, at));
+                }
+            }
+            _ => {
+                self.unlocated.insert(ieee, at);
+            }
+        }
     }
     pub fn peers(&self) -> impl Iterator<Item = u64> + '_ {
         self.endpoints.keys().copied()
@@ -105,6 +157,7 @@ impl Alive {
             .and_modify(|old| *old = (*old).max(at))
             .or_insert(at);
         self.awaiting_frame.remove(&ieee);
+        self.unlocated.remove(&ieee);
         self.down.remove(&ieee).is_some()
     }
     /// What to do for a peer now, and when to look at it again.
@@ -112,7 +165,7 @@ impl Alive {
         match self.receiver.get(&ieee) {
             Some(Receiver::Sleeps) => Step::Never,
             None if self.unanswered.contains(&ieee) => Step::Never,
-            None if self.awaiting_frame.contains(&ieee) => Step::Later(now + CHECK_AFTER),
+            None if self.awaiting_frame.contains(&ieee) && !self.listens(ieee) => Step::Later(now + CHECK_AFTER),
             None if self.describing.contains_key(&ieee) => Step::Later(now + CHECK_AFTER),
             None => Step::Describe,
             Some(Receiver::On) if self.pinging.contains_key(&ieee) => {
@@ -144,6 +197,9 @@ impl Alive {
     /// Record outcomes the network has reported since the last call.
     pub fn settle(&mut self, directory: &Directory) -> Vec<Outcome> {
         let mut outcomes = self.heard_again(|ieee| directory.heard(ieee));
+        for (ieee, at) in std::mem::take(&mut self.missing) {
+            outcomes.push(self.lost(ieee, at, "has no address on the network"));
+        }
         let described: Vec<_> = self.describing.iter().map(|(&i, &s)| (i, s)).collect();
         for (ieee, sent) in described {
             if let Some(body) = directory.zdo_reply(sent.short, NODE_DESC_RSP, sent.tag, sent.at) {
@@ -162,6 +218,9 @@ impl Alive {
                         self.down.remove(&ieee);
                         outcomes.push(Outcome::Alive(ieee, sent.at));
                     }
+                    None if self.listens(ieee) => {
+                        self.receiver.insert(ieee, Receiver::On);
+                    }
                     None => {
                         self.unanswered.insert(ieee);
                     }
@@ -171,7 +230,12 @@ impl Alive {
             {
                 // Ask again the next time the peer is heard.
                 self.describing.remove(&ieee);
-                if self.awaiting_frame.insert(ieee) {
+                if self.listens(ieee) {
+                    // As good as a missed ping, and asked again as often.
+                    if self.heard.get(&ieee).copied().max(directory.heard(ieee)).is_none_or(|seen| seen <= sent.at) {
+                        outcomes.push(self.lost(ieee, sent.at, "did not acknowledge a Node Descriptor request"));
+                    }
+                } else if self.awaiting_frame.insert(ieee) {
                     eprintln!(
                         "Peer {ieee:016x}: Node Descriptor request not delivered; asking again after its next frame"
                     );
@@ -190,21 +254,24 @@ impl Alive {
                     }
                     outcomes.push(Outcome::Alive(ieee, sent.at));
                 } else if self.heard.get(&ieee).is_none_or(|&seen| seen <= sent.at) {
-                    self.down.insert(ieee, sent.at);
-                    outcomes.push(Outcome::Lost(ieee, sent.at));
+                    outcomes.push(self.lost(ieee, sent.at, "did not acknowledge a ping"));
                 }
             }
         }
         outcomes
     }
     /// A delivered describe that the peer has not answered by the time it
-    /// is due again: stop asking it this run.
+    /// is due again: stop asking it this run, and go by what it said before.
     pub fn give_up_describe(&mut self, ieee: u64, directory: &Directory) {
         if let Some(sent) = self.describing.get(&ieee)
             && directory.delivery(sent.short, sent.tag, sent.at) == Some(true)
         {
             self.describing.remove(&ieee);
-            self.unanswered.insert(ieee);
+            if self.listens(ieee) {
+                self.receiver.insert(ieee, Receiver::On);
+            } else {
+                self.unanswered.insert(ieee);
+            }
         }
     }
     /// Whether the peer's radio stays on when idle, once the network has said.
@@ -234,8 +301,9 @@ impl Alive {
     pub fn retired(&mut self, ieee: u64) {
         self.describing.remove(&ieee);
         self.pinging.remove(&ieee);
+        self.unlocated.remove(&ieee);
     }
-    /// The peer did not acknowledge its last ping and has not been heard since.
+    /// The peer missed its last question and has not been heard since.
     pub fn is_down(&self, ieee: u64) -> bool {
         self.down.contains_key(&ieee)
     }
@@ -244,9 +312,11 @@ impl Alive {
     }
     pub fn describing(&mut self, ieee: u64, sent: Sent) {
         self.awaiting_frame.remove(&ieee);
+        self.unlocated.remove(&ieee);
         self.describing.insert(ieee, sent);
     }
     pub fn pinging(&mut self, ieee: u64, sent: Sent) {
+        self.unlocated.remove(&ieee);
         self.pinging.insert(ieee, sent);
     }
 }
@@ -374,6 +444,44 @@ mod tests {
         // Devices the bridge does not serve are ignored.
         alive.from_parent(9, false, "Hall Light");
         assert!(!alive.receiver.contains_key(&9));
+    }
+
+    #[test]
+    fn a_listening_peer_nobody_can_locate_twice_is_lost() {
+        let start = Instant::now();
+        let again = start + CHECK_AFTER;
+        let mut alive = Alive::new([(1, 1), (2, 1), (3, 1), (4, 1)].into());
+        // 1 and 4 listened when the bridge last ran; 2 sleeps; 3 is not known.
+        alive.restore([1, 4].into(), BTreeMap::new());
+        alive.receiver.insert(2, Receiver::Sleeps);
+        for ieee in 1..=4 {
+            alive.unlocated(ieee, start, None);
+        }
+        assert!(alive.missing.is_empty(), "one unanswered broadcast settles nothing");
+        for ieee in 1..=3 {
+            alive.unlocated(ieee, again, None);
+        }
+        alive.unlocated(4, again, Some(start + Duration::from_secs(1)));
+        assert_eq!(alive.missing, [(1, again)], "4 was heard in between");
+        assert_eq!(alive.listening(), [1, 4].into());
+        // Any frame starts the count afresh.
+        alive.missing.clear();
+        alive.heard(1, again);
+        alive.unlocated(1, again + CHECK_AFTER, None);
+        assert!(alive.missing.is_empty());
+    }
+
+    #[test]
+    fn a_peer_lost_before_a_restart_is_still_lost_and_still_asked() {
+        let now = Instant::now();
+        let mut alive = Alive::new([(1, 1)].into());
+        alive.restore([1].into(), [(1, now)].into());
+        assert!(alive.is_down(1));
+        assert!(matches!(alive.next(1, now), Step::Describe));
+        alive.awaiting_frame.insert(1);
+        assert!(matches!(alive.next(1, now), Step::Describe), "a listening peer is asked again");
+        let back = alive.heard_again(|_| Some(now + Duration::from_secs(1)));
+        assert!(matches!(back[..], [Outcome::Alive(1, _)]));
     }
 
     #[test]
