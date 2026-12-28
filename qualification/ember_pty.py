@@ -127,6 +127,14 @@ with os.fdopen(os.open(control, os.O_RDWR), "rb", buffering=0) as commands:
                 ieee = 0x1122334455660000 + short
                 queue.append(bytes([0,0x90,1,0x24,0]) + short.to_bytes(2,"little")
                     + ieee.to_bytes(8,"little") + bytes([int(update,0),int(decision,0),0,0]))
+            elif fields[0] == "route":
+                # incomingRouteRecordHandler: SHORT's relays, nearest it first.
+                short, *relays = (int(word, 0) for word in fields[1:])
+                queue.append(bytes([0,0x90,1,0x59,0]) + short.to_bytes(2,"little")
+                    + (0x1122334455660000 + short).to_bytes(8,"little") + bytes([200,0,len(relays)])
+                    + b"".join(relay.to_bytes(2,"little") for relay in relays))
+            elif fields[0] == "silence-tables":
+                peers.silent_tables = {int(word, 0) for word in fields[1:]}
             elif fields[0] == "refuse":
                 peers.reject = tuple(int(word, 0) for word in fields[1:])
             elif fields[0] == "climate-report":
