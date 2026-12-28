@@ -44,7 +44,7 @@ use std::{
     pin::Pin,
     rc::Rc,
     task::{Context, Poll, Waker},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
 
@@ -71,11 +71,17 @@ pub(crate) enum Op {
         reply: oneshot::Sender<Result<Reply<Vec<u8>>>>,
         /// Resends already made after MAC no-acknowledgement.
         resends: u8,
+        /// When this attempt was queued, for the wait for a send slot.
+        queued_at: Instant,
     },
 }
 
-/// Unicasts on the air at once unless the settings say otherwise.
-pub(crate) const DEFAULT_WINDOW: usize = 8;
+/// Unicasts on the air at once unless the settings say otherwise. Eight
+/// held big scenes back: Apple sends one command per answer, and with
+/// deliveries near a second each, answers waited for a slot. 32 matches
+/// bellows on EmberZNet radios. 96, most of the adapter's table, lost
+/// frames to MAC no-acknowledgements (0x40) on 11 Dec, hence a window at all.
+pub(crate) const DEFAULT_WINDOW: usize = 32;
 
 /// How many more times a frame the first hop never acknowledged is sent.
 pub(crate) const MAC_RETRIES: u8 = 2;
@@ -200,6 +206,8 @@ struct Hub {
     done: VecDeque<Finished>,
     /// State reads started and not yet taken back by the radio loop.
     reads: usize,
+    /// Since when every send slot has been taken with sends still waiting.
+    full_since: Option<Instant>,
     waker: Option<Waker>,
 }
 
@@ -553,6 +561,7 @@ impl Route {
             delivered: self.delivered,
             reply: self.reply,
             resends,
+            queued_at: Instant::now(),
         }
     }
 }
@@ -771,7 +780,10 @@ pub(crate) async fn serve(radio: &mut Ezsp<'_>, directory: &Directory, seq: &mut
             hub.ops.remove(i)
         });
         match op {
-            None => return,
+            None => {
+                note_full_window();
+                return;
+            }
             Some(Op::Resolve { ieee, until, reply }) => {
                 if reply.is_closed() {
                     continue;
@@ -811,6 +823,7 @@ pub(crate) async fn serve(radio: &mut Ezsp<'_>, directory: &Directory, seq: &mut
                 delivered,
                 reply,
                 resends,
+                queued_at,
             }) => {
                 if reply.is_closed() {
                     continue;
@@ -840,6 +853,7 @@ pub(crate) async fn serve(radio: &mut Ezsp<'_>, directory: &Directory, seq: &mut
                                 resends,
                             })
                         });
+                        note_slot(peer, cluster, sent_at.saturating_duration_since(queued_at), resends);
                         if let Some(sent) = sent {
                             let _ = sent.send(());
                         }
@@ -850,6 +864,57 @@ pub(crate) async fn serve(radio: &mut Ezsp<'_>, directory: &Directory, seq: &mut
                 }
             }
         }
+    }
+}
+
+/// Sends waiting in the queue, and frames holding a send slot.
+fn occupancy(hub: &Hub) -> (usize, usize) {
+    let waiting = hub.ops.iter().filter(|op| matches!(op, Op::Send { .. })).count();
+    let on_air = hub.routes.iter().filter(|route| route.on_air).count();
+    (waiting, on_air)
+}
+
+/// A frame took a send slot after waiting `waited` in the queue.
+fn note_slot(peer: (u64, u8), cluster: u16, waited: Duration, resends: u8) {
+    let (waiting, on_air, limit, full_for) = with(|hub| {
+        let (waiting, on_air) = occupancy(hub);
+        let full_for = (on_air < hub.limits.sends || waiting == 0)
+            .then(|| hub.full_since.take())
+            .flatten()
+            .map(|since| since.elapsed());
+        (waiting, on_air, hub.limits.sends, full_for)
+    });
+    if let Some(full_for) = full_for {
+        log::info!(target: "latency", "send window full for {} us", full_for.as_micros());
+    }
+    crate::stats::slot_wait(peer.0, peer.1, cluster, waited, on_air, limit, waiting, resends);
+    log::info!(
+        target: "latency",
+        "frame to {:016x} ep {:#04x} cluster {:#06x}: sent after {} us in the queue, {on_air} of {limit} slots on air, {waiting} sends waiting{}",
+        peer.0,
+        peer.1,
+        cluster,
+        waited.as_micros(),
+        if resends > 0 { " (resend)" } else { "" }
+    );
+}
+
+/// The queue was served as far as the limits allow: note when sends start
+/// waiting because every slot is taken.
+fn note_full_window() {
+    let started = with(|hub| {
+        let (waiting, on_air) = occupancy(hub);
+        if waiting == 0 || on_air < hub.limits.sends {
+            return None;
+        }
+        if hub.full_since.is_some() {
+            return None;
+        }
+        hub.full_since = Some(Instant::now());
+        Some((waiting, on_air))
+    });
+    if let Some((waiting, on_air)) = started {
+        log::info!(target: "latency", "send window full: {on_air} slots on air, {waiting} sends waiting");
     }
 }
 
@@ -913,6 +978,7 @@ impl Link for Pipelined {
             delivered: Some(delivered),
             reply,
             resends: 0,
+            queued_at: Instant::now(),
         });
         if let Ok(Ok(())) = within(until, accepted).await {
             sent();
@@ -962,6 +1028,7 @@ async fn transact(
         delivered: None,
         reply,
         resends: 0,
+        queued_at: Instant::now(),
     });
     // A frame the loop drops or fails to send closes `accepted`; the answer
     // then carries the reason.
@@ -1203,6 +1270,18 @@ mod tests {
             hub.in_flight.clear();
             hub.reads = 0;
         });
+    }
+
+    #[test]
+    fn the_house_adapter_gets_32_sends_and_16_reads() {
+        let l = Limits::of(
+            Capacity {
+                unicasts: 128,
+                broadcasts: 64,
+            },
+            DEFAULT_WINDOW,
+        );
+        assert_eq!((l.sends, read_limit(l)), (32, 16));
     }
 
     #[test]
