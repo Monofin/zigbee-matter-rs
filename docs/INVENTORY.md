@@ -13,9 +13,10 @@ once: controllers see endpoints appear, change or go without a restart and
 without losing their sessions. Device commands, a pairing session and
 questions to routers in progress carry on through the change and do not hold
 it up, with one exception: a device that the plan takes an endpoint from, by
-`remove` or `change`, first finishes the commands it has been given. One of
-those that has no deadline and is still waiting for the device's answer gives
-way, as it does to a newer command, so a device that is gone can be removed.
+`remove` or `change`, first finishes the commands it has been given, and any
+that arrive while it does. One of those that has no deadline and is still
+waiting for the device's answer gives way, as it does to a newer command, so a
+device that is gone can be removed.
 The bridge commits the plan exactly as an offline apply does, then has the
 Matter server take the new composition. If the Matter server refuses it, the
 bridge puts the previous `bench.json` back and nothing changes; endpoint IDs it
