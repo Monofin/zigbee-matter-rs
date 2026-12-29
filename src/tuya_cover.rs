@@ -110,6 +110,36 @@ fn positions(frame: Frame<'_>) -> Result<Vec<(u8, u8)>> {
     Ok(values)
 }
 
+/// Whether the motor says in DP 1 that it has stopped. It says so after its
+/// arrival, and after a stop, without saying where it stands.
+fn stopped(device: Device, frame: Frame<'_>) -> Result<bool> {
+    let stop = request(device, CoverCommand::Stop, 0)?;
+    let records = zigbee_devices::tuya::decode(
+        frame
+            .payload
+            .get(2..)
+            .ok_or_else(|| anyhow::anyhow!("missing Tuya transaction"))?,
+    )?;
+    Ok(records
+        .iter()
+        .rev()
+        .find(|dp| dp.id == 1)
+        .is_some_and(|dp| dp.kind == 4 && Some(dp.bytes) == stop.last_chunk::<1>().map(|b| &b[..])))
+}
+
+/// Standing still, at a position that is not known. The position from before
+/// the move is the one place the motor is known to have left.
+fn stopped_somewhere(at: Instant) -> Vec<Observation> {
+    [(8, None), (14, None), (11, None), (10, Some(0))]
+        .map(|(attr, value)| Observation {
+            cluster: MATTER,
+            attr,
+            value,
+            received: at,
+        })
+        .into()
+}
+
 /// The complete stationary tuple at `closed` (percent100ths closed), stamped
 /// together. Controllers keep a cover's position only while its status says
 /// stationary at the same instant as the position (validity::retained), so a
@@ -167,6 +197,13 @@ impl Reports {
         // Validate the whole DP batch before changing state or publishing anything.
         let positions = positions(frame)?;
         let mut result = Vec::new();
+        // The arrival comes just before the motor says it stopped. Without one
+        // since the last move began, that report was lost, and is not sent again.
+        if positions.is_empty() && self.arrival.is_none() && stopped(device, frame)? {
+            self.moving = None;
+            self.received = Some(at);
+            return Ok(stopped_somewhere(at));
+        }
         for (dp, percent_open) in positions {
             let closed = u16::from(100 - percent_open) * 100;
             if dp == 3 {
@@ -919,6 +956,45 @@ mod tests {
             )
             .unwrap();
         assert!(reports.accepted(CoverCommand::Mode(1), receipt).is_empty());
+    }
+    #[test]
+    fn a_stop_without_an_arrival_leaves_the_position_unknown() {
+        // 2026-12-28: a close whose arrival was lost showed as closing until
+        // the next move, although the motor had said that it stopped.
+        for (maker, stop, close) in [("_TZE200_rddyvrci", 0, 1), ("_TZE200_cowvfni3", 1, 0)] {
+            let d = device(maker);
+            let state = |value: u8| vec![0x09, 7, 2, 0, 0, 1, 4, 0, 1, value];
+            let now = Instant::now();
+            let t = |s| now + Duration::from_secs(s);
+            let mut reports = Reports::default();
+            let mut see = |r: &mut Reports, body: &[u8], at| values(&r.observe(d, Frame::decode(body).unwrap(), at).unwrap());
+            // The usual end of a move: it arrives, then says that it stopped.
+            assert_eq!(see(&mut reports, &frame(3, 100), t(0)).len(), 4);
+            assert!(see(&mut reports, &state(stop), t(1)).is_empty());
+            reports.accepted(CoverCommand::Close, Acceptance { sent: t(10), received: t(11) });
+            // Its echo of the command is no stop.
+            assert!(see(&mut reports, &state(close), t(12)).is_empty());
+            let lost = see(&mut reports, &state(stop), t(28));
+            assert_eq!(lost, vec![(8, None), (14, None), (11, None), (10, Some(0))]);
+            // The next move ends with a position again.
+            reports.accepted(CoverCommand::Open, Acceptance { sent: t(40), received: t(41) });
+            assert_eq!(
+                see(&mut reports, &frame(3, 100), t(58)),
+                vec![(8, Some(0)), (14, Some(0)), (11, Some(0)), (10, Some(0))]
+            );
+            // Nor is it known where a cover stands that was moving when the
+            // bridge started.
+            assert_eq!(see(&mut Reports::default(), &state(stop), t(60)), lost);
+        }
+    }
+    #[test]
+    fn an_unknown_position_is_not_a_stationary_origin() {
+        let now = Instant::now();
+        let mut samples = matter_frontend::Samples::new();
+        for o in stopped_somewhere(now) {
+            samples.insert((67, MATTER, o.attr), matter_frontend::Sample { value: o.value, received: o.received });
+        }
+        assert_eq!(published_stationary(&samples, 67), None);
     }
     #[test]
     fn a_message_without_a_position_says_why() {
