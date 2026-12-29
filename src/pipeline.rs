@@ -26,8 +26,14 @@
 //!
 //! A frame the first hop never acknowledged did not reach the network, so an
 //! idempotent command sends it again, a counted number of times
-//! ([`MAC_RETRIES`]). A failed end-to-end delivery has already been retried by
-//! the stack and fails the command.
+//! ([`MAC_RETRIES`]). A failed end-to-end delivery (no route found, or no
+//! acknowledgement from the device) has already been retried by the stack,
+//! but the failure report is itself the news that the route has gone: an
+//! idempotent command is sent once more, so the stack discovers a new route
+//! for it ([`REROUTES`]). Anything else, and a second failure, fails the
+//! command. Only idempotent commands, because a frame reported undelivered
+//! may still have landed. A newer command for the device waits for this one
+//! to end, so it always lands after the resend.
 //!
 //! The bridge runs on one thread, so the queue is thread-local state.
 use crate::controls::{Handed, Link, answers};
@@ -85,6 +91,10 @@ pub(crate) const DEFAULT_WINDOW: usize = 32;
 
 /// How many more times a frame the first hop never acknowledged is sent.
 pub(crate) const MAC_RETRIES: u8 = 2;
+
+/// How many more times a frame whose end-to-end delivery failed is sent, as
+/// long as nothing has been resent for it yet.
+pub(crate) const REROUTES: u8 = 1;
 
 /// A frame sent, waiting for its delivery verdict and then its response.
 struct Route {
@@ -650,6 +660,17 @@ fn settle(directory: &Directory) {
             match status {
                 None => i += 1,
                 Some(0) => {
+                    if route.resends > 0 {
+                        eprintln!(
+                            "Delivery to {:016x} ep {:#04x} cluster {:#06x} command {}: resend {} delivered after {} us",
+                            route.peer.0,
+                            route.peer.1,
+                            route.cluster,
+                            command_id(&route.frame).map_or_else(|| "?".to_owned(), |c| format!("{c:#04x}")),
+                            route.resends,
+                            route.sent_at.elapsed().as_micros()
+                        );
+                    }
                     crate::stats::zigbee_delivery(route.peer.0, route.peer.1, route.cluster, route.sent_at.elapsed(), 0);
                     log::info!(
                         target: "latency",
@@ -669,9 +690,7 @@ fn settle(directory: &Directory) {
                 }
                 Some(status) => {
                     let route = hub.routes.swap_remove(i);
-                    let again = status == ember_coordinator::ash::MAC_NO_ACK_RECEIVED
-                        && route.resends < MAC_RETRIES
-                        && repeatable(route.cluster, &route.frame);
+                    let again = sends_again(status, route.resends) && repeatable(route.cluster, &route.frame);
                     if !again {
                         crate::stats::zigbee_delivery(route.peer.0, route.peer.1, route.cluster, route.sent_at.elapsed(), status);
                     }
@@ -743,6 +762,16 @@ fn repeatable(cluster: u16, frame: &[u8]) -> bool {
     }
 }
 
+/// Whether a frame that failed with `status` after `resends` resends is sent
+/// again, if its command is idempotent.
+fn sends_again(status: u8, resends: u8) -> bool {
+    if status == ember_coordinator::ash::MAC_NO_ACK_RECEIVED {
+        resends < MAC_RETRIES
+    } else {
+        resends < REROUTES
+    }
+}
+
 fn log_failure(route: &Route, status: u8, again: bool) {
     let reason = if status == ember_coordinator::ash::MAC_NO_ACK_RECEIVED {
         "MAC no-ack"
@@ -751,21 +780,19 @@ fn log_failure(route: &Route, status: u8, again: bool) {
     };
     let next = if again {
         "sending again"
-    } else if status == ember_coordinator::ash::MAC_NO_ACK_RECEIVED
-        && route.resends < MAC_RETRIES
-    {
+    } else if sends_again(status, route.resends) {
         "not repeatable, giving up"
     } else {
         "giving up"
     };
     eprintln!(
-        "Delivery to {:016x} ep {:#04x} cluster {:#06x} command {}: {reason} (status {status:#04x}), attempt {} of {}, {next}",
+        "Delivery to {:016x} ep {:#04x} cluster {:#06x} command {}: {reason} (status {status:#04x}) after {} us, attempt {}, {next}",
         route.peer.0,
         route.peer.1,
         route.cluster,
         command_id(&route.frame).map_or_else(|| "?".to_owned(), |c| format!("{c:#04x}")),
+        route.sent_at.elapsed().as_micros(),
         route.resends + 1,
-        MAC_RETRIES + 1,
     );
 }
 
@@ -1270,6 +1297,21 @@ mod tests {
             hub.in_flight.clear();
             hub.reads = 0;
         });
+    }
+
+    #[test]
+    fn a_failed_delivery_is_sent_once_more_and_a_mac_no_ack_twice() {
+        let no_ack = ember_coordinator::ash::MAC_NO_ACK_RECEIVED;
+        assert!(sends_again(0xff, 0), "no route or no APS ack: once more");
+        assert!(!sends_again(0xff, 1), "and only once");
+        assert!(!sends_again(0xff, 1) && !sends_again(0xff, MAC_RETRIES), "not after a MAC resend either");
+        assert!(sends_again(no_ack, 0) && sends_again(no_ack, 1));
+        assert!(!sends_again(no_ack, MAC_RETRIES));
+        // A frame reported undelivered may have landed: toggles and steps
+        // are never sent again, whatever the failure.
+        assert!(!repeatable(0x0006, &[0x01, 7, 0x02]), "Toggle");
+        assert!(!repeatable(0x0008, &[0x01, 7, 0x02]), "Step");
+        assert!(repeatable(0x0006, &[0x01, 7, 0x00]), "Off");
     }
 
     #[test]
