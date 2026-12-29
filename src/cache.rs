@@ -2,7 +2,8 @@
 //!
 //! On start the bridge puts saved values back with their original observation
 //! times, so a controller sees the last state and the endpoint stays reachable
-//! until its normal freshness timeout, as if the bridge had never stopped.
+//! until its normal freshness timeout, as if the bridge had never stopped. An
+//! endpoint that was unreachable stays so until its device is heard again.
 //! Entries are keyed by Matter endpoint and the device's IEEE address, so a
 //! renumbered or replaced endpoint never inherits another device's state.
 //!
@@ -19,7 +20,7 @@ use anyhow::{Context, Result, ensure};
 use matter_frontend::{Sample, Samples};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::Write,
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
@@ -56,6 +57,22 @@ struct Snapshot {
     written_unix_ms: u64,
     values: Vec<Value>,
     active: Vec<Active>,
+    /// Endpoints whose device missed a frame and was not heard since, and when.
+    #[serde(default)]
+    unreachable: Vec<Active>,
+    /// Devices known to keep their receiver on when idle.
+    #[serde(default)]
+    listening: Vec<String>,
+}
+
+/// What a restart put back.
+#[derive(Debug, Default, PartialEq)]
+pub struct Restored {
+    pub values: usize,
+    /// The copy it came from.
+    pub from: Option<PathBuf>,
+    /// Devices known to keep their receiver on when idle.
+    pub listening: BTreeSet<u64>,
 }
 
 /// One instant on both clocks, used to translate between them.
@@ -107,7 +124,7 @@ pub fn save(
     owners: &BTreeMap<u16, u64>,
     clock: Clock,
 ) -> Result<()> {
-    save_file(&dir.join(FILE), samples, owners, clock, true)
+    save_file(&dir.join(FILE), samples, &BTreeSet::new(), owners, clock, true)
 }
 
 /// Write the snapshot to `path` through a staged file and a rename, so a reader
@@ -116,10 +133,18 @@ pub fn save(
 pub fn save_file(
     path: &Path,
     samples: &Samples,
+    listening: &BTreeSet<u64>,
     owners: &BTreeMap<u16, u64>,
     clock: Clock,
     durable: bool,
 ) -> Result<()> {
+    let sighting = |(endpoint, at)| {
+        Some(Active {
+            ieee: format!("{:016x}", owners.get(&endpoint)?),
+            endpoint,
+            unix_ms: clock.unix_ms(at),
+        })
+    };
     let snapshot = Snapshot {
         version: VERSION,
         written_unix_ms: clock.unix_ms,
@@ -137,16 +162,9 @@ pub fn save_file(
                 })
             })
             .collect(),
-        active: samples
-            .activity()
-            .filter_map(|(endpoint, at)| {
-                Some(Active {
-                    ieee: format!("{:016x}", owners.get(&endpoint)?),
-                    endpoint,
-                    unix_ms: clock.unix_ms(at),
-                })
-            })
-            .collect(),
+        active: samples.activity().filter_map(sighting).collect(),
+        unreachable: samples.unreachable().filter_map(sighting).collect(),
+        listening: listening.iter().map(|ieee| format!("{ieee:016x}")).collect(),
     };
     let dir = path.parent().context("cache path has no directory")?;
     let mut staged = path.as_os_str().to_owned();
@@ -185,7 +203,7 @@ pub fn restore(
     owners: &BTreeMap<u16, u64>,
     clock: Clock,
 ) -> usize {
-    restore_newest(&[dir.join(FILE)], samples, owners, clock).0
+    restore_newest(&[dir.join(FILE)], samples, owners, clock).values
 }
 
 /// Restore from the most recently written readable copy among `paths`, and
@@ -195,7 +213,7 @@ pub fn restore_newest(
     samples: &mut Samples,
     owners: &BTreeMap<u16, u64>,
     clock: Clock,
-) -> (usize, Option<PathBuf>) {
+) -> Restored {
     let newest = paths
         .iter()
         .filter_map(|path| {
@@ -217,8 +235,12 @@ pub fn restore_newest(
         })
         .max_by_key(|(snapshot, _)| snapshot.written_unix_ms);
     match newest {
-        Some((snapshot, path)) => (apply(snapshot, samples, owners, clock), Some(path.clone())),
-        None => (0, None),
+        Some((snapshot, path)) => Restored {
+            listening: snapshot.listening.iter().filter_map(|i| u64::from_str_radix(i, 16).ok()).collect(),
+            values: apply(snapshot, samples, owners, clock),
+            from: Some(path.clone()),
+        },
+        None => Restored::default(),
     }
 }
 
@@ -233,7 +255,7 @@ pub struct Places {
 
 #[derive(Default)]
 struct Pending {
-    samples: Option<Samples>,
+    samples: Option<(Samples, BTreeSet<u64>)>,
     durable: bool,
     stop: bool,
 }
@@ -278,19 +300,20 @@ impl Writer {
     }
 
     /// Hand over a snapshot, replacing any not yet written. `durable` also
-    /// asks for the synced copy; the request sticks until written.
-    pub fn offer(&self, samples: Samples, durable: bool) {
+    /// asks for the synced copy; the request sticks until written. `listening`
+    /// is the devices known to keep their receiver on when idle.
+    pub fn offer(&self, samples: Samples, listening: BTreeSet<u64>, durable: bool) {
         let mut pending = lock(&self.shared.pending);
-        pending.samples = Some(samples);
+        pending.samples = Some((samples, listening));
         pending.durable |= durable;
         self.shared.wake.notify_one();
     }
 
     /// Write a final synced copy and wait for the thread to finish.
-    pub fn finish(mut self, samples: Samples) {
+    pub fn finish(mut self, samples: Samples, listening: BTreeSet<u64>) {
         {
             let mut pending = lock(&self.shared.pending);
-            pending.samples = Some(samples);
+            pending.samples = Some((samples, listening));
             pending.durable = true;
             pending.stop = true;
             self.shared.wake.notify_one();
@@ -324,16 +347,16 @@ fn run(shared: &Shared, places: &Places, owners: &BTreeMap<u16, u64>) {
             let durable = std::mem::take(&mut pending.durable);
             (pending.samples.take(), durable, pending.stop)
         };
-        if let Some(samples) = samples {
+        if let Some((samples, listening)) = samples {
             match Clock::current() {
                 Ok(clock) => {
                     if let Some(path) = &places.volatile
-                        && let Err(e) = save_file(path, &samples, owners, clock, false)
+                        && let Err(e) = save_file(path, &samples, &listening, owners, clock, false)
                     {
                         eprintln!("State cache copy to {} failed: {e:#}", path.display());
                     }
                     if durable
-                        && let Err(e) = save_file(&places.durable, &samples, owners, clock, true)
+                        && let Err(e) = save_file(&places.durable, &samples, &listening, owners, clock, true)
                     {
                         eprintln!(
                             "State cache flush to {} failed: {e:#}",
@@ -430,6 +453,13 @@ fn apply(
             && let Some(at) = clock.instant(a.unix_ms)
         {
             samples.mark_active(a.endpoint, at);
+        }
+    }
+    for a in snapshot.unreachable {
+        if owned(&a.ieee, a.endpoint)
+            && let Some(at) = clock.instant(a.unix_ms)
+        {
+            samples.mark_unreachable(a.endpoint, at);
         }
     }
     restored
@@ -547,6 +577,8 @@ mod tests {
                 },
             ],
             active: vec![],
+            unreachable: vec![],
+            listening: vec![],
         };
         let mut samples = Samples::new();
         assert_eq!(apply(snapshot, &mut samples, &owners, c), 1);
@@ -581,6 +613,35 @@ mod tests {
             "55 minutes after the sighting"
         );
         assert!(!restored.reachable(5, after.now + Duration::from_secs(6 * 60), hour));
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreachable_endpoint_stays_so_until_it_is_heard_again() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let before = clock();
+        let owners = BTreeMap::from([(5, 7), (6, 8), (7, 9)]);
+        let mut samples = Samples::new();
+        let ago = |seconds| before.now - Duration::from_secs(seconds);
+        for ep in 5..=7 {
+            samples.mark_active(ep, ago(3000));
+            samples.mark_unreachable(ep, ago(1000));
+        }
+        samples.mark_active(6, ago(500));
+        let path = dir.path().join(FILE);
+        save_file(&path, &samples, &[7, 8].into(), &owners, before, true)?;
+        let mut restored = Samples::new();
+        restored.set_quiet(5..=7);
+        // Endpoint 7 is another device now.
+        let owners = BTreeMap::from([(5, 7), (6, 8), (7, 10)]);
+        let found = restore_newest(&[path], &mut restored, &owners, before);
+        assert_eq!(found.listening, [7, 8].into());
+        assert_eq!(restored.unreachable().map(|(ep, _)| ep).collect::<Vec<_>>(), [5]);
+        restored.mark_active(7, before.now);
+        let reachable = |s: &Samples, ep| s.reachable(ep, before.now, Duration::from_secs(3600));
+        assert!(!reachable(&restored, 5) && reachable(&restored, 6) && reachable(&restored, 7));
+        restored.mark_active(5, before.now);
+        assert!(reachable(&restored, 5));
         Ok(())
     }
 
@@ -623,7 +684,7 @@ mod tests {
         let owners = BTreeMap::from([(5, 7)]);
         let c = clock();
         let (durable, volatile) = (flash.path().join(FILE), ram.path().join("copy.json"));
-        save_file(&durable, &one_value(c.now), &owners, c, true)?;
+        save_file(&durable, &one_value(c.now), &BTreeSet::new(), &owners, c, true)?;
         let later = Clock {
             now: c.now + Duration::from_secs(60),
             unix_ms: c.unix_ms + 60_000,
@@ -636,19 +697,19 @@ mod tests {
                 received: later.now,
             },
         );
-        save_file(&volatile, &newer, &owners, later, false)?;
+        save_file(&volatile, &newer, &BTreeSet::new(), &owners, later, false)?;
         let paths = [durable.clone(), volatile.clone()];
         let mut restored = Samples::new();
         assert_eq!(
             restore_newest(&paths, &mut restored, &owners, later),
-            (2, Some(volatile.clone()))
+            Restored { values: 2, from: Some(volatile.clone()), listening: BTreeSet::new() }
         );
         // After a reboot the RAM copy is gone and the flushed copy is used.
         std::fs::remove_file(&volatile)?;
         let mut restored = Samples::new();
         assert_eq!(
             restore_newest(&paths, &mut restored, &owners, later),
-            (1, Some(durable.clone()))
+            Restored { values: 1, from: Some(durable.clone()), listening: BTreeSet::new() }
         );
         // Files written before copies carried a time still restore.
         std::fs::write(
@@ -656,7 +717,7 @@ mod tests {
             br#"{"version":1,"values":[{"ieee":"0000000000000007","endpoint":5,"cluster":1026,"attribute":0,"value":1,"unix_ms":1999999999000}],"active":[]}"#,
         )?;
         let mut restored = Samples::new();
-        assert_eq!(restore_newest(&paths, &mut restored, &owners, c).0, 1);
+        assert_eq!(restore_newest(&paths, &mut restored, &owners, c).values, 1);
         Ok(())
     }
 
@@ -672,14 +733,14 @@ mod tests {
         let owners = BTreeMap::from([(5, 7)]);
         let writer = Writer::spawn(places, owners)?;
         assert!(writer.has_volatile());
-        writer.offer(one_value(Instant::now()), false);
+        writer.offer(one_value(Instant::now()), BTreeSet::new(), false);
         let deadline = Instant::now() + Duration::from_secs(5);
         while !volatile.exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(volatile.exists(), "RAM copy written");
         assert!(!durable.exists(), "no flush without a request");
-        writer.finish(one_value(Instant::now()));
+        writer.finish(one_value(Instant::now()), BTreeSet::new());
         assert!(durable.exists(), "flushed on stop");
         Ok(())
     }

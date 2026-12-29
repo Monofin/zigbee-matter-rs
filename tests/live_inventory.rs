@@ -37,7 +37,7 @@ fn until<T>(what: &str, mut ready: impl FnMut() -> Result<Option<T>>) -> Result<
 }
 
 struct Bench {
-    _bridge: Process,
+    bridge: Process,
     _radio: Process,
     dir: tempfile::TempDir,
 }
@@ -46,6 +46,12 @@ impl Bench {
     /// Two temperature sensors on endpoints 2 and 3, and the interview record
     /// of a third that is not bridged yet.
     fn start() -> Result<Self> {
+        Self::start_with(None)
+    }
+
+    /// `start`, with what the bridge saved when it last stopped and the
+    /// devices that have since gone.
+    fn start_with(saved: Option<(Value, &str)>) -> Result<Self> {
         let dir = tempfile::tempdir()?;
         let suite = Path::new(env!("CARGO_MANIFEST_DIR")).join("qualification/ember_pty.py");
         let radio = Process(
@@ -81,6 +87,10 @@ impl Bench {
             json!({"unix_ms":0,"event":"finished"}),
         ];
         fs::write(state.join("new.jsonl"), interview.map(|row| format!("{row}\n")).concat())?;
+        if let Some((cache, absent)) = saved {
+            fs::write(state.join("state-cache.json"), serde_json::to_vec(&cache)?)?;
+            writeln!(fs::OpenOptions::new().write(true).open(dir.path().join("reports"))?, "absent {absent}")?;
+        }
         let bridge = Process(
             Command::new(env!("CARGO_BIN_EXE_zigbee-matter"))
                 .arg(&state)
@@ -88,7 +98,7 @@ impl Bench {
                 .stderr(fs::File::create(dir.path().join("bridge.log"))?)
                 .spawn()?,
         );
-        let bench = Self { _bridge: bridge, _radio: radio, dir };
+        let bench = Self { bridge, _radio: radio, dir };
         bench.logged("Live pairing:")?;
         Ok(bench)
     }
@@ -107,6 +117,13 @@ impl Bench {
 
     fn logged(&self, text: &str) -> Result<()> {
         self.until(text, || Ok(fs::read_to_string(self.path("bridge.log"))?.contains(text).then_some(())))
+    }
+
+    /// Stop the bridge in an orderly way and return what it saved.
+    fn stop(&mut self) -> Result<Value> {
+        ensure!(Command::new("kill").arg(self.bridge.0.id().to_string()).status()?.success());
+        until("the bridge to stop", || Ok(self.bridge.0.try_wait()?))?;
+        Ok(serde_json::from_slice(&fs::read(self.path("state/state-cache.json"))?)?)
     }
 
     /// Have the coordinator double do something: see its command list.
@@ -175,4 +192,34 @@ fn a_device_is_added_while_a_router_question_is_unanswered() -> Result<()> {
     bench.until("the next router's tables", || {
         Ok((bench.questions()? == [(1, 0x31), (2, 0x31), (2, 0x32)]).then_some(()))
     })
+}
+
+/// A device that was unreachable when the bridge stopped and is still gone
+/// when it starts has no address to ask it at. It stays unreachable, and
+/// comes back with its first frame.
+#[test]
+fn a_device_missing_at_the_start_stays_unreachable_until_it_is_heard() -> Result<()> {
+    let now: u64 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis().try_into()?;
+    let lost = json!([{"ieee":"1122334455660002","endpoint":3,"unix_ms":now - 60_000}]);
+    let saved = json!({
+        "version":1, "written_unix_ms":now - 1000,
+        "values":[{"ieee":"1122334455660002","endpoint":3,"cluster":0x402,"attribute":0,"value":2100,"unix_ms":now - 600_000}],
+        "active":[{"ieee":"1122334455660002","endpoint":3,"unix_ms":now - 600_000}],
+        "unreachable":lost, "listening":["1122334455660002"],
+    });
+    let gone = |saved: &Value| saved["unreachable"].as_array().map(|all| all.iter().map(|e| e["endpoint"].clone()).collect::<Vec<_>>());
+    let mut bench = Bench::start_with(Some((saved.clone(), "2")))?;
+    bench.logged("Peer 1122334455660002 was unreachable before the restart")?;
+    bench.logged("Peer 1122334455660001: receiver on when idle")?;
+    let after = bench.stop()?;
+    ensure!(gone(&after) == Some(vec![json!(3)]), "{after}");
+    ensure!(after["listening"] == json!(["1122334455660001", "1122334455660002"]), "{after}");
+
+    let mut bench = Bench::start_with(Some((saved, "2")))?;
+    bench.radio("absent")?;
+    bench.radio("2 2200")?;
+    bench.until("the reading", || Ok(fs::read_to_string(bench.path("bridge.log"))?.contains("1122334455660002: receiver on").then_some(())))?;
+    let after = bench.stop()?;
+    ensure!(gone(&after) == Some(vec![]), "{after}");
+    Ok(())
 }

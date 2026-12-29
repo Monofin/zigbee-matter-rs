@@ -27,6 +27,7 @@ The bridge keeps each device's last value and sighting, so after a restart a con
 - Every 30 seconds while values change, the thread refreshes a copy in `volatile_dir` without syncing it. Point this at RAM-backed storage, for example `/run/zigbee-matter`. That copy survives a bridge restart or upgrade but not a reboot.
 - Only every `state_flush_minutes`, and on an orderly stop, does it write `state-cache.json` in the state directory and sync it.
 - On start the newer copy wins. After a reboot or power cut, the bridge restores the last flushed copy. Values older than the freshness timeout show as unknown until the device reports again.
+- A device that was unreachable when the bridge stopped is still unreachable when it starts, until it is heard again. A device that goes missing while the bridge is stopped has no address to ping. If it is known to keep its receiver on, it becomes unreachable once two requests for its address, 10 minutes apart, go unanswered.
 
 | Field | What to enter |
 | --- | --- |

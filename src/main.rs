@@ -742,23 +742,32 @@ async fn main() -> Result<()> {
         let endpoint_peers: std::collections::BTreeMap<_,_> = peer_endpoints.iter().flat_map(|(&ieee, eps)| eps.iter().map(move |&ep| (ep,ieee))).collect();
         if reloaded.is_none() {
             let clock = cache::Clock::current()?;
-            let mut cached = (0, None);
+            let mut cached = cache::Restored::default();
             let candidates: Vec<_> = std::iter::once(cache_places.durable.clone()).chain(cache_places.volatile.clone()).collect();
             tx.send_modify(|s| cached = cache::restore_newest(&candidates, s, &endpoint_peers, clock));
-            if let (n @ 1.., Some(from)) = &cached.clone() {
+            if let cache::Restored { values: n @ 1.., from: Some(from), .. } = &cached {
                 eprintln!("Restored {n} last-known values from {}", from.display());
             }
+            let down: std::collections::BTreeMap<u64, Instant> =
+                tx.borrow().unreachable().filter_map(|(ep, at)| Some((*endpoint_peers.get(&ep)?, at))).collect();
+            for ieee in down.keys() {
+                eprintln!("Peer {ieee:016x} was unreachable before the restart, and stays so until it is heard again");
+            }
+            alive.borrow_mut().restore(cached.listening, down);
         }
         // Zigbee devices report on change, and a configured report is a request,
         // not a promise: silence is not an outage. Every bridged endpoint stays
-        // reachable until a membership event (leave or retirement).
+        // reachable until a membership event (leave or retirement) or a frame
+        // to its device that was not delivered.
         // That holds from the start: an endpoint nothing was restored for has
-        // not been heard to leave either.
+        // not been heard to leave either. One that was unreachable when the
+        // bridge stopped has not been heard to come back.
         tx.send_modify(|s| {
             s.set_quiet(routes.kinds.keys().copied());
             let now = Instant::now();
+            let lost: std::collections::BTreeSet<u16> = s.unreachable().map(|(ep, _)| ep).collect();
             for &ep in routes.kinds.keys() {
-                if !s.reachable(ep, now, Duration::ZERO) {
+                if !lost.contains(&ep) && !s.reachable(ep, now, Duration::ZERO) {
                     s.mark_active(ep, now);
                 }
             }
@@ -1356,11 +1365,6 @@ async fn main() -> Result<()> {
                             }
                         }
                     });
-                    for outcome in &outcomes {
-                        if let alive::Outcome::Lost(ieee, _) = outcome {
-                            eprintln!("Peer {ieee:016x} did not acknowledge a ping; unreachable until it is heard again");
-                        }
-                    }
                 }
                 // After the settle pass above, so a page it queued goes out now.
                 let mesh_ready = mesh_on_air.is_none() && (!mesh_follow.is_empty() || directory.mesh().has_wanted());
@@ -2157,17 +2161,21 @@ async fn main() -> Result<()> {
                             alive::Step::Never => {}
                             alive::Step::Later(at) => { transitions.insert(key, at); }
                             alive::Step::Describe => {
-                                if let Ok(sent) = alive::describe(ieee, &mut radio, &mut directory, &mut sequence, until, &mut handle).await {
-                                    alive.borrow_mut().describing(ieee, sent);
+                                match alive::describe(ieee, &mut radio, &mut directory, &mut sequence, until, &mut handle).await {
+                                    Ok(sent) => alive.borrow_mut().describing(ieee, sent),
+                                    Err(e) if e.is::<device_reports::Unlocated>() => alive.borrow_mut().unlocated(ieee, now, directory.heard(ieee)),
+                                    Err(_) => {}
                                 }
                                 transitions.insert(key, now + alive::CHECK_AFTER);
                             }
                             alive::Step::Ping => {
                                 let endpoint = alive.borrow().endpoint(ieee);
-                                if let Some(endpoint) = endpoint
-                                    && let Ok(sent) = alive::ping(ieee, endpoint, &mut radio, &mut directory, &mut sequence, until, &mut handle).await
-                                {
-                                    alive.borrow_mut().pinging(ieee, sent);
+                                if let Some(endpoint) = endpoint {
+                                    match alive::ping(ieee, endpoint, &mut radio, &mut directory, &mut sequence, until, &mut handle).await {
+                                        Ok(sent) => alive.borrow_mut().pinging(ieee, sent),
+                                        Err(e) if e.is::<device_reports::Unlocated>() => alive.borrow_mut().unlocated(ieee, now, directory.heard(ieee)),
+                                        Err(_) => {}
+                                    }
                                 }
                                 transitions.insert(key, now + alive::CHECK_AFTER);
                             }
@@ -2360,7 +2368,7 @@ async fn main() -> Result<()> {
                 if !flush && (revision == copied || !state_writer.has_volatile()) {
                     continue;
                 }
-                state_writer.offer(tx.borrow().clone(), flush);
+                state_writer.offer(tx.borrow().clone(), alive.borrow().listening(), flush);
                 copied = revision;
                 if flush {
                     (flushed, last_flush) = (revision, Instant::now());
@@ -2377,7 +2385,7 @@ async fn main() -> Result<()> {
             _=term.recv()=>Ok(None),
             result=tokio::signal::ctrl_c()=>result.map(|()| None).map_err(Into::into),
         };
-        state_writer.finish(tx.borrow().clone());
+        state_writer.finish(tx.borrow().clone(), alive.borrow().listening());
         pass
         }.await;
         match pass {

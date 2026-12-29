@@ -190,6 +190,14 @@ impl Samples {
             .checked_add(1)
             .expect("observation revision exhausted");
     }
+    /// Endpoints whose peer missed a frame and has not been heard since, with
+    /// when that was.
+    pub fn unreachable(&self) -> impl Iterator<Item = (u16, Instant)> + '_ {
+        self.unreachable
+            .iter()
+            .map(|(&ep, &at)| (ep, at))
+            .filter(|&(ep, at)| !self.heard_since(ep, at))
+    }
     fn heard_since(&self, endpoint: u16, at: Instant) -> bool {
         self.activity.get(&endpoint).is_some_and(|&seen| seen > at)
             || self
