@@ -494,6 +494,43 @@ impl Routes {
     pub fn interested(&self, ep: u8, cl: u16) -> bool {
         cl == CLUSTER && self.0.values().flatten().any(|p| p.peer.1 == ep)
     }
+    /// What a cover sent that says nothing of its position, for the log: a
+    /// motor reports its arrival once, so when that is lost, whatever did
+    /// come from it is the only trace of why. `None` for any other device.
+    pub fn unused_cover(&self, r: &Report) -> Option<(u16, String)> {
+        let (&id, p) = self.0.iter().find_map(|(id, ports)| {
+            ports
+                .iter()
+                .find(|p| p.cover.is_some() && p.peer.0 == r.ieee)
+                .map(|p| (id, p))
+        })?;
+        let why = if r.cluster != CLUSTER {
+            "not a datapoint message".to_owned()
+        } else if r.endpoint != p.peer.1 || r.profile != 0x104 || r.destination != 1 {
+            "not addressed as this motor's reports are".to_owned()
+        } else {
+            match Frame::decode(&r.body) {
+                Err(e) => format!("malformed: {e}"),
+                Ok(frame) if !p.device.accepts(frame) => "not a datapoint report".to_owned(),
+                Ok(frame) => match crate::tuya_cover::arrived(frame) {
+                    Err(e) => format!("rejected: {e:#}"),
+                    Ok(None) => "no position in it".to_owned(),
+                    Ok(Some(open)) => {
+                        format!("{open}% open, but older than what is already known")
+                    }
+                },
+            }
+        };
+        let body: String = r.body.iter().take(64).map(|b| format!("{b:02x}")).collect();
+        let cut = if r.body.len() > 64 { "..." } else { "" };
+        Some((
+            id,
+            format!(
+                "{why} (profile {:#06x}, cluster {:#06x}, endpoint {} to {}): {body}{cut}",
+                r.profile, r.cluster, r.endpoint, r.destination
+            ),
+        ))
+    }
     pub fn observe(&self, r: &Report) -> Vec<(u16, Observation)> {
         if r.cluster != CLUSTER || r.profile != 0x104 || r.destination != 1 {
             return vec![];

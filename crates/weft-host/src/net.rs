@@ -209,8 +209,6 @@ struct Bridge {
     /// device is next heard from.
     startup: BTreeSet<u16>,
     instance_id: String,
-    /// When the bridge started serving: older values are from before.
-    started: Instant,
 }
 
 impl Bridge {
@@ -268,7 +266,7 @@ impl Bridge {
                 continue;
             }
             let value = match path {
-                (_, 0x0102, 0x000B | 0x000C) => cover_target(samples, path, self.started),
+                (_, 0x0102, 0x000B | 0x000C) => cover_target(samples, path),
                 _ => sample.value,
             };
             if self.given.get(&path) == Some(&value) {
@@ -622,7 +620,7 @@ fn unchanged(old: (Kind, &EndpointFeatures), new: (Kind, &EndpointFeatures)) -> 
 /// the device says it stands still. From then on it is where the device
 /// stands, which need not be exactly where it was sent, or where it was sent
 /// at all when it was moved by hand or by its own remote.
-fn cover_target(samples: &Samples, path: AttributePath, started: Instant) -> Option<i64> {
+fn cover_target(samples: &Samples, path: AttributePath) -> Option<i64> {
     let (ep, cluster, attribute) = path;
     let get = |a| samples.get(&(ep, cluster, a));
     let (position, shift) = if attribute == 0x000B { (0x000E, 2) } else { (0x000F, 4) };
@@ -642,8 +640,10 @@ fn cover_target(samples: &Samples, path: AttributePath, started: Instant) -> Opt
         };
         return target.value.filter(|_| !away);
     }
-    // A move under way when the bridge stopped may have ended unheard.
-    target.value.filter(|_| target.received >= started)
+    // Sent there, and no word since. That holds across a restart of the bridge
+    // too: where the device stood before the move is the one place it is known
+    // to have been sent away from, so it must not be served as standing there.
+    target.value
 }
 
 fn value(path: AttributePath, v: Option<i64>, received: Instant, now: Instant) -> Option<Value> {
@@ -770,7 +770,6 @@ pub async fn serve(
         jobs: Vec::new(),
         startup: BTreeSet::new(),
         instance_id: settings.instance_id.to_string(),
-        started: Instant::now(),
     };
     let mut numbers = Vec::new();
     for (&ep, &kind) in kinds {
@@ -982,8 +981,8 @@ mod tests {
     #[test]
     fn a_covering_heads_for_its_target_until_the_device_says_it_stands() {
         let t = |s| Instant::now() + Duration::from_secs(s);
-        let (start, moved, sent, later) = (t(0), t(10), t(20), t(40));
-        let lift = |v: &[_]| cover_target(&samples(v), (1, 0x0102, 11), start);
+        let (moved, sent, later) = (t(10), t(20), t(40));
+        let lift = |v: &[_]| cover_target(&samples(v), (1, 0x0102, 11));
         // Open and still; then the motor acknowledges a close.
         assert_eq!(lift(&[(14, Some(0), moved), (11, Some(0), moved), (10, Some(0), moved)]), Some(0));
         assert_eq!(lift(&[(14, Some(0), moved), (11, Some(10000), sent), (10, None, sent)]), Some(10000));
@@ -998,15 +997,11 @@ mod tests {
         assert_eq!(lift(&[(14, Some(9000), later), (11, Some(10000), sent), (10, Some(5), later)]), None);
         // Stopped, or a command that may have been lost.
         assert_eq!(lift(&[(14, Some(5000), sent), (11, None, sent), (10, None, sent)]), None);
-        // The bridge restarted during the move: it may have ended unheard.
-        let before = [(14, Some(0), moved), (11, Some(10000), sent), (10, None, sent)];
-        assert_eq!(cover_target(&samples(&before), (1, 0x0102, 11), later), None);
-        // Still at rest after a restart: the target is where it stands.
-        let rest = [(14, Some(10000), sent), (11, Some(10000), sent), (10, Some(0), sent)];
-        assert_eq!(cover_target(&samples(&rest), (1, 0x0102, 11), later), Some(10000));
+        // At rest: the target is where it stands.
+        assert_eq!(lift(&[(14, Some(10000), sent), (11, Some(10000), sent), (10, Some(0), sent)]), Some(10000));
         // A blind that also tilts: each axis has its own position.
         let both = [(14, Some(100), moved), (15, Some(700), moved), (12, Some(900), sent), (10, Some(0), later)];
-        assert_eq!(cover_target(&samples(&both), (1, 0x0102, 12), start), Some(700));
+        assert_eq!(cover_target(&samples(&both), (1, 0x0102, 12)), Some(700));
     }
 
     /// The node takes the target of every kind of covering, and is given no
@@ -1039,7 +1034,6 @@ mod tests {
             jobs: Vec::new(),
             startup: BTreeSet::new(),
             instance_id: settings.instance_id.to_string(),
-            started: Instant::now(),
         };
         let kinds = [
             (2, Kind::PositionAwareCover(matter_api::CoverType::Drapery)),
@@ -1117,7 +1111,6 @@ mod tests {
                 jobs: Vec::new(),
                 startup: BTreeSet::new(),
                 instance_id: settings.instance_id.to_string(),
-                started: Instant::now(),
             };
             bridge.apply(&mut node, &update(kinds)).unwrap();
             (node, bridge)
