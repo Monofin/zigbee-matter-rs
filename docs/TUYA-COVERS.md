@@ -26,6 +26,13 @@ these reports. The converter's three-second stopped-state fallback is not used.
 | Quiet interval | A complete stationary arrival remains known for the current membership; moving/uncertain observations expire independently; no fabricated stop |
 | Uncertain write after submission | Retire the earlier target/direction inference; preserve physical reports received since admission; never resend the mutation |
 
+A move whose arrival has not been heard stays unfinished, also across a restart
+of the bridge: the target is kept, and the position from before the move is not
+served as where the motor stands. The motors report an arrival once, and a lost
+one is not repeated, so the bridge logs every message from a cover that gives
+no position ("Cover: ... sent a message that gives no position"), with the
+reason and its bytes.
+
 Percentages are inverted from the device's percent-open convention to Matter's
 percent-closed convention. Requests are rounded to the device's whole-percent
 resolution, and the reported target reflects that actual representable value.

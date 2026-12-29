@@ -980,7 +980,14 @@ async fn main() -> Result<()> {
                     }
                 }
             }
+            let unused_cover = || {
+                if let Some((ep, what)) = routes.tuya.unused_cover(report) {
+                    let name = routes.features.labels.get(&ep).map_or(String::new(), |l| format!("{l} "));
+                    eprintln!("Cover: {name}({:016x}) sent a message that gives no position: {what}", report.ieee);
+                }
+            };
             if !routes.accepts(report) {
+                unused_cover();
                 return Ok(());
             }
             for key in routes.meter_report(report) {
@@ -1009,7 +1016,9 @@ async fn main() -> Result<()> {
                 tx.send_modify(|s| { for ep in active { s.mark_active(ep, report.received); } });
             }
             let datapoints = routes.tuya.observe(report);
-            if !datapoints.is_empty() {
+            if datapoints.is_empty() {
+                unused_cover();
+            } else {
                 tx.send_modify(|s| {
                     let mut latest = latest.borrow_mut();
                     for (ep, observation) in datapoints {

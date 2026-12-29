@@ -921,6 +921,44 @@ mod tests {
         assert!(reports.accepted(CoverCommand::Mode(1), receipt).is_empty());
     }
     #[test]
+    fn a_message_without_a_position_says_why() {
+        use crate::tuya::{Binding, Projection, Routes};
+        use matter_frontend::{CoverType, Kind};
+        let mut routes = Routes::default();
+        let endpoint = zigbee_devices::Endpoint { id: 1, profile: 0x104, servers: &[CLUSTER], clients: &[] };
+        let binding = Binding { property: "position".into(), radar_hold_time_default: None };
+        let kind = Kind::PositionAwareCover(CoverType::Drapery);
+        let p = Projection::new((1, 1), &endpoint, "_TZE200_rddyvrci", "TS0601", &binding, kind).unwrap();
+        routes.insert(160, p).unwrap();
+        let now = Instant::now();
+        let report = |ieee, cluster, body: Vec<u8>, received| Report {
+            received,
+            ieee,
+            profile: 0x104,
+            destination: 1,
+            endpoint: 1,
+            cluster,
+            body,
+        };
+        let why = |r: &Report| {
+            assert!(routes.observe(r).is_empty());
+            routes.unused_cover(r).map(|(ep, why)| (ep, why.split(" (").next().unwrap().to_owned()))
+        };
+        // Another datapoint, a position out of range, and another cluster.
+        let other = report(1, CLUSTER, frame(7, 1), now);
+        assert_eq!(why(&other), Some((160, "no position in it".into())));
+        assert!(routes.unused_cover(&other).unwrap().1.ends_with(": 19010200010702000400000001"));
+        assert_eq!(why(&report(1, CLUSTER, frame(3, 101), now)), Some((160, "rejected: invalid cover position".into())));
+        assert_eq!(why(&report(1, 10, vec![0, 1, 0, 0, 0], now)), Some((160, "not a datapoint message".into())));
+        assert_eq!(why(&report(1, CLUSTER, vec![0x19], now)).unwrap().0, 160);
+        // An arrival is used; one received before it is not.
+        assert!(!routes.observe(&report(1, CLUSTER, frame(3, 0), now + Duration::from_secs(1))).is_empty());
+        let late = why(&report(1, CLUSTER, frame(3, 100), now)).unwrap().1;
+        assert_eq!(late, "100% open, but older than what is already known");
+        // Not a cover.
+        assert_eq!(why(&report(2, CLUSTER, frame(7, 1), now)), None);
+    }
+    #[test]
     fn accepted_move_retires_old_stopped_status_but_keeps_new_radio_evidence() {
         let d = device("_TZE200_rddyvrci");
         let now = Instant::now();
