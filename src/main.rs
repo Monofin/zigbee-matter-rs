@@ -1019,6 +1019,10 @@ async fn main() -> Result<()> {
             if datapoints.is_empty() {
                 unused_cover();
             } else {
+                if let Some(&(ep, _)) = datapoints.iter().find(|(_, o)| (o.cluster, o.attr, o.value) == (0x0102, 14, None)) {
+                    let name = routes.features.labels.get(&ep).map_or(String::new(), |l| format!("{l} "));
+                    eprintln!("Cover: {name}({:016x}) says it stopped, and no arrival was heard: its position is unknown until its next one", report.ieee);
+                }
                 tx.send_modify(|s| {
                     let mut latest = latest.borrow_mut();
                     for (ep, observation) in datapoints {

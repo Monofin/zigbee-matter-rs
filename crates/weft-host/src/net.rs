@@ -995,6 +995,8 @@ mod tests {
         assert_eq!(lift(&[(14, Some(2900), later), (11, Some(3000), sent), (10, Some(0), later)]), Some(2900));
         // Closed earlier, now opening by its own remote: not known where to.
         assert_eq!(lift(&[(14, Some(9000), later), (11, Some(10000), sent), (10, Some(5), later)]), None);
+        // Stopped, it does not say where.
+        assert_eq!(lift(&[(14, None, later), (11, None, later), (10, Some(0), later)]), None);
         // Stopped, or a command that may have been lost.
         assert_eq!(lift(&[(14, Some(5000), sent), (11, None, sent), (10, None, sent)]), None);
         // At rest: the target is where it stands.
@@ -1057,6 +1059,7 @@ mod tests {
             &[(11, Some(10000)), (10, None)],
             &[(8, Some(100)), (14, Some(10000)), (11, Some(10000)), (10, Some(0))],
             &[(11, None), (10, None)],
+            &[(8, None), (14, None), (11, None), (10, Some(0))],
         ] {
             for &(attribute, value) in steps {
                 put(&mut samples, attribute, value);
@@ -1067,6 +1070,10 @@ mod tests {
             for path in [(2, 0x0102, 11), (3, 0x0102, 11), (3, 0x0102, 12)] {
                 assert_eq!(bridge.given.get(&path), Some(&target), "{path:?}");
             }
+        }
+        // The last step left the position unknown.
+        for path in [(2, 0x0102, 8), (2, 0x0102, 14), (3, 0x0102, 14), (3, 0x0102, 15)] {
+            assert_eq!(bridge.given.get(&path), Some(&None), "{path:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

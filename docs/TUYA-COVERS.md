@@ -23,12 +23,15 @@ these reports. The converter's three-second stopped-state fallback is not used.
 | DP 2 without a known origin, or a changed target during unobserved travel | Target; direction is unknown |
 | Open, close or position command accepted | Requested target; consume the earlier stationary origin; no invented current position or motion |
 | Stop command accepted without a fresh arrival | Target and motion become unknown until another physical report |
+| DP 1 stop, and no arrival since the last move began | Stopped; current and target position null, as the motor does not say where it stands |
 | Quiet interval | A complete stationary arrival remains known for the current membership; moving/uncertain observations expire independently; no fabricated stop |
 | Uncertain write after submission | Retire the earlier target/direction inference; preserve physical reports received since admission; never resend the mutation |
 
 A move whose arrival has not been heard stays unfinished, also across a restart
 of the bridge: the target is kept, and the position from before the move is not
-served as where the motor stands. The motors report an arrival once, and a lost
+served as where the motor stands. The motor says that it stopped just after its
+arrival; when only that is heard, the move is over and the position is unknown
+until the next arrival. The next move from there shows no direction. The motors report an arrival once, and a lost
 one is not repeated, so the bridge logs every message from a cover that gives
 no position ("Cover: ... sent a message that gives no position"), with the
 reason and its bytes.
