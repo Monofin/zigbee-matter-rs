@@ -381,6 +381,53 @@ fn local_endpoint(source: &Descriptor, cluster: u16) -> Option<u8> {
         .map(|ep| ep.id)
 }
 
+/// ZDO Bind_req: a device adds one row to its own binding table.
+pub const BIND_REQ: u16 = 0x0021;
+/// ZDO Mgmt_Bind_req: a device's binding table, paged.
+pub const MGMT_BIND_REQ: u16 = 0x0033;
+
+/// The coordinator endpoint that takes reports of the server cluster `cluster`.
+pub fn report_endpoint(cluster: u16) -> Option<u8> {
+    crate::interview::endpoints::ENDPOINTS
+        .iter()
+        .find(|ep| ep.clients.contains(&cluster))
+        .map(|ep| ep.id)
+}
+
+/// The body of a Bind_req for `binding`, without its sequence byte.
+pub fn bind_request(binding: &Binding) -> Vec<u8> {
+    wire::binding_payload(binding)
+}
+
+/// A Bind_rsp's status.
+pub fn bind_status(body: &[u8]) -> Result<u8> {
+    let [_, status] = body else {
+        anyhow::bail!("malformed Bind response");
+    };
+    Ok(*status)
+}
+
+/// One page of a binding table, from a Mgmt_Bind_rsp: how many rows the whole
+/// table has, and the rows from `start` on. The inner error is the ZDO status
+/// of a device that does not give its table.
+pub fn bindings_page(
+    body: &[u8],
+    start: u8,
+) -> Result<std::result::Result<(u8, Vec<Binding>), u8>> {
+    match body {
+        [_, status, ..] if *status != 0 => Ok(Err(*status)),
+        _ => wire::parse_bindings(body, start).map(Ok),
+    }
+}
+
+/// The adapter's own IEEE address, the destination of a binding to the bridge.
+pub async fn coordinator_ieee(radio: &mut Ezsp<'_>) -> Result<u64> {
+    let raw = crate::coordinator::request(radio, 0x26, &[]).await?;
+    let ieee = u64::from_le_bytes(raw.as_slice().try_into()?);
+    ensure!(ieee != 0 && ieee != u64::MAX, "invalid coordinator IEEE");
+    Ok(ieee)
+}
+
 /// The caller owns the radio and decides how to retain unrelated application
 /// reports. One operation is bounded; mutations are never blindly retransmitted.
 pub async fn execute(

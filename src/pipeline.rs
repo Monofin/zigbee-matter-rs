@@ -80,6 +80,16 @@ pub(crate) enum Op {
         /// When this attempt was queued, for the wait for a send slot.
         queued_at: Instant,
     },
+    /// A ZDO request: `payload` without its sequence byte. Never sent twice.
+    Zdo {
+        member: Member,
+        ieee: u64,
+        cluster: u16,
+        payload: Vec<u8>,
+        reply: oneshot::Sender<Result<Vec<u8>>>,
+    },
+    /// The adapter's own IEEE address.
+    CoordinatorIeee { reply: oneshot::Sender<Result<u64>> },
 }
 
 /// Unicasts on the air at once unless the settings say otherwise. Eight
@@ -119,6 +129,20 @@ struct Route {
     delivered_at: Option<Instant>,
     /// Resends already made after MAC no-acknowledgement.
     resends: u8,
+}
+
+/// A ZDO request sent, waiting for its delivery verdict and then its answer.
+/// There is no deadline: a failed delivery, the device's answer, its leaving or
+/// rejoining, or a newer request of the same kind to it ends the wait.
+struct ZdoRoute {
+    member: Member,
+    ieee: u64,
+    cluster: u16,
+    tag: u8,
+    sent_at: Instant,
+    /// Still waiting for the stack's delivery verdict, so holding a slot.
+    on_air: bool,
+    reply: oneshot::Sender<Result<Vec<u8>>>,
 }
 
 /// How many frames pipelined commands may have waiting on the adapter at once.
@@ -210,6 +234,7 @@ struct Hub {
     limits: Limits,
     ops: VecDeque<Op>,
     routes: Vec<Route>,
+    zdo: Vec<ZdoRoute>,
     /// Address discoveries on the air, each with the command waiting for it.
     discovering: Vec<Discovering>,
     in_flight: Vec<Command>,
@@ -305,9 +330,8 @@ fn poll_discoveries(cx: &mut Context<'_>) {
 fn servable(hub: &Hub, op: &Op) -> bool {
     match op {
         Op::Resolve { .. } => hub.discovering.len() < hub.limits.discoveries,
-        Op::Send { .. } => {
-            hub.routes.iter().filter(|route| route.on_air).count() < hub.limits.sends
-        }
+        Op::Send { .. } | Op::Zdo { .. } => occupancy(hub).1 < hub.limits.sends,
+        Op::CoordinatorIeee { .. } => true,
     }
 }
 
@@ -625,6 +649,11 @@ fn gives_way(peer: u64, until: Option<Instant>, on_air: bool, ieee: u64) -> bool
 /// whose device rejoined, and settle frames the stack has given its verdict on.
 pub(crate) fn sweep(radio: &Ezsp<'_>, directory: &Directory) {
     settle(directory);
+    settle_zdo(
+        |member| member.current(radio),
+        |route| directory.zdo_reply(route.member.short(), route.cluster | 0x8000, route.tag, route.sent_at),
+        |route| directory.delivery_status(route.member.short(), route.tag, route.sent_at),
+    );
     with(|hub| hub.discovering.retain(|d| !d.reply.is_closed()));
     directory.sweep_discoveries(radio);
     let stale: Vec<Route> = with(|hub| {
@@ -639,6 +668,47 @@ pub(crate) fn sweep(radio: &Ezsp<'_>, directory: &Directory) {
             .reply
             .send(Err(anyhow!("device rejoined during transaction")));
     }
+}
+
+/// Hand each answered ZDO request its answer, and fail those whose delivery
+/// failed or whose device left or rejoined.
+fn settle_zdo(
+    current: impl Fn(&Member) -> bool,
+    answer: impl Fn(&ZdoRoute) -> Option<Vec<u8>>,
+    verdict: impl Fn(&ZdoRoute) -> Option<u8>,
+) {
+    let mut ended = Vec::new();
+    with(|hub| {
+        let mut i = 0;
+        while i < hub.zdo.len() {
+            let route = &mut hub.zdo[i];
+            let end = if !current(&route.member) {
+                Some(Err(anyhow!("device rejoined during transaction")))
+            } else if let Some(body) = answer(route) {
+                Some(Ok(body))
+            } else {
+                match route.on_air.then(|| verdict(route)).flatten() {
+                    Some(0) => {
+                        route.on_air = false;
+                        None
+                    }
+                    Some(status) => Some(Err(anyhow!("delivery failed with status {status:#04x}"))),
+                    None => None,
+                }
+            };
+            match end {
+                Some(end) => ended.push((hub.zdo.swap_remove(i), end)),
+                None => i += 1,
+            }
+        }
+    });
+    if ended.is_empty() {
+        return;
+    }
+    for (route, end) in ended {
+        let _ = route.reply.send(end);
+    }
+    wake();
 }
 
 /// Apply the stack's delivery verdicts to the frames on the air: a delivered
@@ -839,6 +909,22 @@ pub(crate) async fn serve(radio: &mut Ezsp<'_>, directory: &Directory, seq: &mut
                     }
                 }
             }
+            Some(Op::CoordinatorIeee { reply }) => {
+                let _ = reply.send(ember_coordinator::admin::coordinator_ieee(radio).await);
+            }
+            Some(Op::Zdo { member, ieee, cluster, payload, reply }) => {
+                if !member.current(radio) {
+                    let _ = reply.send(Err(anyhow!("device rejoined before the request was sent")));
+                    continue;
+                }
+                let sent_at = Instant::now();
+                match member.send_zdo(radio, cluster, &payload, seq).await {
+                    Ok(tag) => track_zdo(ZdoRoute { member, ieee, cluster, tag, sent_at, on_air: true, reply }),
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                    }
+                }
+            }
             Some(Op::Send {
                 member,
                 peer,
@@ -894,10 +980,32 @@ pub(crate) async fn serve(radio: &mut Ezsp<'_>, directory: &Directory, seq: &mut
     }
 }
 
+/// Wait for the answer to a ZDO request just sent. An earlier request of the
+/// same kind to the device, delivered and never answered, ends now: its answer
+/// was lost, and nothing else would end its wait.
+fn track_zdo(route: ZdoRoute) {
+    let old: Vec<ZdoRoute> = with(|hub| {
+        let (old, live) = std::mem::take(&mut hub.zdo)
+            .into_iter()
+            .partition(|r| r.ieee == route.ieee && r.cluster == route.cluster && !r.on_air);
+        hub.zdo = live;
+        hub.zdo.push(route);
+        old
+    });
+    if old.is_empty() {
+        return;
+    }
+    for route in old {
+        let _ = route.reply.send(Err(anyhow!("replaced by a newer request before the device answered")));
+    }
+    wake();
+}
+
 /// Sends waiting in the queue, and frames holding a send slot.
 fn occupancy(hub: &Hub) -> (usize, usize) {
-    let waiting = hub.ops.iter().filter(|op| matches!(op, Op::Send { .. })).count();
-    let on_air = hub.routes.iter().filter(|route| route.on_air).count();
+    let waiting = hub.ops.iter().filter(|op| matches!(op, Op::Send { .. } | Op::Zdo { .. })).count();
+    let on_air = hub.routes.iter().filter(|route| route.on_air).count()
+        + hub.zdo.iter().filter(|route| route.on_air).count();
     (waiting, on_air)
 }
 
@@ -947,6 +1055,22 @@ fn note_full_window() {
 
 /// The [`Link`] of a pipelined command.
 pub(crate) struct Pipelined;
+
+impl Pipelined {
+    /// Send one ZDO request to `ieee` at `member` and wait for its answer,
+    /// whose first byte is the sequence number.
+    pub(crate) async fn zdo(&self, member: &Member, ieee: u64, cluster: u16, payload: Vec<u8>) -> Result<Vec<u8>> {
+        let (reply, answer) = oneshot::channel();
+        push(Op::Zdo { member: member.clone(), ieee, cluster, payload, reply });
+        answer.await.unwrap_or_else(|_| Err(anyhow!("radio loop dropped the transaction")))
+    }
+    /// The adapter's own IEEE address.
+    pub(crate) async fn coordinator_ieee(&self) -> Result<u64> {
+        let (reply, answer) = oneshot::channel();
+        push(Op::CoordinatorIeee { reply });
+        answer.await.unwrap_or_else(|_| Err(anyhow!("radio loop dropped the request")))
+    }
+}
 
 impl Link for Pipelined {
     async fn resolve(&mut self, ieee: u64, until: Option<Instant>) -> Result<Member> {
@@ -1233,6 +1357,44 @@ pub(crate) mod testing {
         reply: oneshot::Sender<Result<Reply<Vec<u8>>>>,
     }
 
+    /// The coordinator's IEEE address in these tests.
+    pub(crate) const COORDINATOR: u64 = 0x00124b0000000001;
+
+    /// A ZDO request handed to the radio, waiting for the device.
+    pub(crate) struct SentZdo {
+        pub(crate) ieee: u64,
+        pub(crate) cluster: u16,
+        pub(crate) payload: Vec<u8>,
+        pub(crate) reply: oneshot::Sender<Result<Vec<u8>>>,
+    }
+
+    /// As [`run`], for work that sends only ZDO requests.
+    pub(crate) fn run_zdo() -> Vec<SentZdo> {
+        let mut sent = Vec::new();
+        loop {
+            poll();
+            let ops: Vec<Op> = with(|hub| {
+                hub.done.clear();
+                hub.ops.drain(..).collect()
+            });
+            if ops.is_empty() {
+                return sent;
+            }
+            for op in ops {
+                match op {
+                    Op::Resolve { ieee, reply, .. } => {
+                        let _ = reply.send(Ok(Member::fixture(ieee, 0x1234)));
+                    }
+                    Op::CoordinatorIeee { reply } => {
+                        let _ = reply.send(Ok(COORDINATOR));
+                    }
+                    Op::Zdo { ieee, cluster, payload, reply, .. } => sent.push(SentZdo { ieee, cluster, payload, reply }),
+                    Op::Send { .. } => panic!("a ZCL frame from ZDO work"),
+                }
+            }
+        }
+    }
+
     impl Sent {
         /// The stack's word that the frame was delivered at `at`.
         pub(crate) fn deliver(&mut self, at: Instant) {
@@ -1274,6 +1436,7 @@ pub(crate) mod testing {
                         let _ = reply.send(Ok(Member::fixture(ieee, 0x1234)));
                     }
                     Op::Send { peer, cluster, frame, delivered, reply, .. } => sent.push(Sent { peer, cluster, frame, delivered, reply }),
+                    Op::Zdo { .. } | Op::CoordinatorIeee { .. } => panic!("ZDO work where only ZCL was expected"),
                 }
             }
         }
@@ -1297,6 +1460,36 @@ mod tests {
             hub.in_flight.clear();
             hub.reads = 0;
         });
+    }
+
+    #[test]
+    fn a_zdo_request_ends_on_its_answer_a_failed_delivery_a_rejoin_or_a_newer_one() {
+        testing::reset();
+        with(|hub| hub.limits = Limits { sends: 1, discoveries: 1 });
+        let request = |tag| {
+            let (reply, answer) = oneshot::channel();
+            track_zdo(ZdoRoute { member: Member::fixture(7, 0x1234), ieee: 7, cluster: 0x33, tag, sent_at: Instant::now(), on_air: true, reply });
+            answer
+        };
+        let slot_free = || with(|hub| occupancy(hub).1 < hub.limits.sends);
+        let mut a = request(1);
+        assert!(!slot_free(), "on the air it holds a send slot");
+        settle_zdo(|_| true, |_| None, |_| None);
+        assert!(a.try_recv().is_err(), "nothing heard, still waiting");
+        settle_zdo(|_| true, |_| None, |_| Some(0));
+        assert!(slot_free() && a.try_recv().is_err(), "delivered: the slot is free, the wait goes on");
+        let mut b = request(2);
+        assert!(a.try_recv().unwrap().unwrap_err().to_string().contains("newer request"));
+        settle_zdo(|_| true, |r| (r.tag == 2).then(|| vec![2, 0]), |_| None);
+        assert_eq!(b.try_recv().unwrap().unwrap(), [2, 0]);
+        let mut c = request(3);
+        settle_zdo(|_| true, |_| None, |_| Some(0x66));
+        assert!(c.try_recv().unwrap().unwrap_err().to_string().contains("0x66"));
+        let mut d = request(4);
+        settle_zdo(|_| false, |_| None, |_| None);
+        assert!(d.try_recv().unwrap().unwrap_err().to_string().contains("rejoined"));
+        assert!(with(|hub| hub.zdo.is_empty()));
+        testing::reset();
     }
 
     #[test]

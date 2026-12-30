@@ -28,7 +28,9 @@ coordinator's endpoint 1, after any reviewed button binding. Switches, remotes
 and sensors such as the IKEA TRÅDFRI motion sensor signal input with these
 commands. Without a binding they send them wherever their own table points,
 often a group the coordinator is not in, so the input never arrives. Adoption
-does not add bindings; use `--zigbee-admin` `bind` to repair an adopted device.
+does not add bindings. To repair an adopted device whose reports never arrive,
+use `--config bind` while the bridge runs, or `--zigbee-admin` `bind` for its
+command outputs.
 
 The first unanswered setup transaction stops the whole pass; an unanswered final
 interview transaction defers setup entirely. This avoids walking the remaining

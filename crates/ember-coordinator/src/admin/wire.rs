@@ -514,9 +514,7 @@ impl Session<'_, '_> {
                     BindingTarget::Coordinator => {
                         let endpoint = local_endpoint(&d, *cluster)
                             .context("coordinator has no complementary cluster")?;
-                        let raw = crate::coordinator::request(self.radio, 0x26, &[]).await?;
-                        let ieee = u64::from_le_bytes(raw.as_slice().try_into()?);
-                        ensure!(ieee != 0 && ieee != u64::MAX, "invalid coordinator IEEE");
+                        let ieee = coordinator_ieee(self.radio).await?;
                         Destination::Device {
                             peer: Endpoint {
                                 ieee: Ieee(ieee),
@@ -672,7 +670,7 @@ fn finish(status: Mutation, readback: Result<(bool, Value)>) -> Response {
     }
 }
 
-fn binding_payload(binding: &Binding) -> Vec<u8> {
+pub(super) fn binding_payload(binding: &Binding) -> Vec<u8> {
     let mut body = binding.source.ieee.0.to_le_bytes().to_vec();
     body.push(binding.source.endpoint);
     body.extend(binding.cluster.to_le_bytes());
@@ -690,7 +688,7 @@ fn binding_payload(binding: &Binding) -> Vec<u8> {
     body
 }
 
-fn parse_bindings(body: &[u8], expected_start: u8) -> Result<(u8, Vec<Binding>)> {
+pub(super) fn parse_bindings(body: &[u8], expected_start: u8) -> Result<(u8, Vec<Binding>)> {
     let [_, 0, total, start, count, tail @ ..] = body else {
         bail!("invalid binding table header");
     };
