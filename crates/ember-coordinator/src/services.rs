@@ -194,7 +194,8 @@ impl Ezsp<'_> {
         }
         let services = self.services.as_ref().expect("enabled service");
         Ok(
-            msg.aps.cluster == zigbee_services::ota::CLUSTER && services.ota.scheduled(ieee)
+            msg.aps.cluster == zigbee_services::ota::CLUSTER
+                && (services.ota.scheduled(ieee) || services.ota.watched(ieee))
                 || services.profiles.contains_key(&(ieee, msg.aps.src))
                 || services
                     .ias
@@ -209,6 +210,11 @@ impl Ezsp<'_> {
         let services = self.services.get_or_insert_with(Default::default);
         services.ota_peers.clear();
         services.ota = server;
+    }
+
+    /// The firmware server, once the bridge serves.
+    pub fn firmware(&mut self) -> Option<&mut crate::ota::Server> {
+        self.services.as_mut().filter(|s| s.protocol.is_some()).map(|s| &mut s.ota)
     }
 
     pub fn configure_services(

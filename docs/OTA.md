@@ -5,13 +5,66 @@ cluster 0x0019. It accepts device-initiated Query Next Image, Image Block and
 Upgrade End. An instance with no catalogue answers queries with
 `NO_IMAGE_AVAILABLE`. Loading an image alone authorizes no devices.
 
+There are two ways to update a device. The commands below find, check and
+approve an image while the bridge runs. The [hand-written
+catalogue](#prepare-the-catalogue) approves images with the bridge stopped.
+
+## Update a device while the bridge runs
+
+```sh
+zigbee-matter --firmware check  DEVICE /state           # what the device runs, and what is listed for it
+zigbee-matter --firmware fetch  DEVICE [SOURCE] /state  # download, check and keep the newest listed image
+zigbee-matter --firmware update DEVICE IMAGE /state     # approve it for this one device and follow the transfer
+zigbee-matter --firmware cancel DEVICE /state           # withdraw the approval
+zigbee-matter --firmware status /state                  # approvals and how far each transfer is
+```
+
+`DEVICE` is an IEEE address or a bridge endpoint, as for `--config`. Run these
+as the instance owner, in the running container for Compose. Only `check` and
+`fetch` use the network, and only when you run them. The bridge itself never
+looks for updates, and nothing is sent to a device without `update`.
+
+`check` and `fetch` ask the device to query for its next image (Image Notify),
+which tells the bridge the exact manufacturer, image type, file version and
+hardware version to look up. The indexes are not told anything about the device:
+each is downloaded whole and searched here. A sleeping device is not told. It
+asks by itself, which can take many hours.
+
+The indexes are `firmware_sources` in `bench.json`. These three are used if it
+is absent:
+
+```json
+"firmware_sources": [
+  {"name": "Zigbee2MQTT", "format": "zigbee2mqtt",
+   "url": "https://raw.githubusercontent.com/Koenkk/zigbee-OTA/master/index.json"},
+  {"name": "ZHA", "format": "zigbee2mqtt",
+   "url": "https://raw.githubusercontent.com/zigpy/zigpy-ota/release/files/stable/z2m_v1_ota.json"},
+  {"name": "IKEA", "format": "ikea",
+   "url": "https://fw.ota.homesmart.ikea.com/check/update/prod"}
+]
+```
+
+A `url` is an `https` address or the absolute path of a local index. If the
+sources list different images as the newest, `fetch` says so and asks you to name
+one. A downloaded file is kept only if its digest is the one its index gives and
+its Zigbee header, lengths, manufacturer, image type and version agree with the
+listing. That shows the file is the one the index publishes. It does not show
+who made it. The image, its origin and its SHA-256 are kept in
+`state/firmware/`.
+
+An approval made with `update` lasts until the device has accepted the image,
+refused it, or the approval is cancelled. It survives a restart of the bridge,
+and you can stop watching without stopping the transfer. A device checks the
+image itself before it accepts it, and restarts with it. An update can fail, and
+some devices do not take an older version afterwards.
+
 ## Prepare the catalogue
 
 Place the original publisher image and a JSON catalogue beside the private
 `bench.json`. Set its top-level `ota_catalogue` to the catalogue filename.
 Obtain and check the image against the publisher's trusted release information.
 The bridge pins the bytes that pass the digest and Zigbee container checks.
-A source URL records provenance. It is never fetched, and a checksum alone
+A source URL records provenance. The bridge never fetches it, and a checksum alone
 does not authenticate the publisher.
 
 ```json
@@ -30,7 +83,7 @@ IEEE and hardware bounds. Files must be local regular files. The combined
 catalogue image budget is 128 MiB. Use `--check-config STATE_DIR` to preflight
 the catalogue without attaching a radio.
 
-## Approve or cancel one device
+## Approve or cancel one device with the bridge stopped
 
 With the coordinator stopped, run one of the following under the instance owner
 and restart normally. In Compose, pass the same arguments to the existing

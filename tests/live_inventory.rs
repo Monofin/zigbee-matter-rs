@@ -72,6 +72,7 @@ impl Bench {
             "channel": 20, "pan": 0x1234, "extended_pan": [1,2,3,4,5,6,7,8],
             "instance_id": "0123456789abcdef0123456789abcdef", "matter_port": port,
             "passcode": 20202021, "discriminator": 1234, "freshness_seconds": 30,
+            "firmware_sources": [{"name":"Own","url":dir.path().join("index.json"),"format":"zigbee2mqtt"}],
             "sources": [
                 {"ieee":"1122334455660001","endpoint":1,"matter_endpoint":2,"kind":"temperature"},
                 {"ieee":"1122334455660002","endpoint":1,"matter_endpoint":3,"kind":"temperature"}],
@@ -83,7 +84,7 @@ impl Bench {
             json!({"unix_ms":0,"event":"target","ieee":"1122334455660003","short":3,"identity_source":"device_reply"}),
             json!({"unix_ms":0,"event":"active_endpoints","sequence":1,"endpoints":[1]}),
             json!({"unix_ms":0,"event":"simple_descriptor","sequence":2,"endpoint":1,
-                "descriptor":{"profile":260,"device":770,"version":1,"servers":[0x402],"clients":[]}}),
+                "descriptor":{"profile":260,"device":770,"version":1,"servers":[0x402],"clients":[25]}}),
             json!({"unix_ms":0,"event":"finished"}),
         ];
         fs::write(state.join("new.jsonl"), interview.map(|row| format!("{row}\n")).concat())?;
@@ -153,19 +154,42 @@ impl Bench {
 
     /// Run the CLI against the running bridge and return what it answered.
     fn ask(&self, args: &[&str]) -> Result<String> {
-        let answer = self.path("answer");
-        let mut cli = Process(
+        self.answered(self.begin(args)?)
+    }
+
+    /// Start the CLI against the running bridge.
+    fn begin(&self, args: &[&str]) -> Result<Process> {
+        Ok(Process(
             Command::new(env!("CARGO_BIN_EXE_zigbee-matter"))
                 .args(args)
                 .arg(self.path("state"))
-                .stdout(fs::File::create(&answer)?)
-                .stderr(Stdio::null())
+                .stdout(fs::File::create(self.path("answer"))?)
+                .stderr(fs::File::create(self.path("complaint"))?)
                 .spawn()?,
-        );
+        ))
+    }
+
+    /// The frames of one cluster the bridge has sent device `short`.
+    fn frames(&self, short: u64, cluster: u64) -> Result<Vec<Vec<u8>>> {
+        let ledger = fs::read_to_string(self.path("unicast.jsonl")).unwrap_or_default();
+        let mut out = Vec::new();
+        for line in ledger.split_inclusive('\n').filter(|l| l.ends_with('\n')) {
+            let row: Value = serde_json::from_str(line)?;
+            if row["short"] == json!(short) && row["cluster"] == json!(cluster) {
+                let hex = row["zcl"].as_str().context("zcl")?;
+                out.push((0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16)).collect::<Result<_, _>>()?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// What `cli` printed, once it has ended well.
+    fn answered(&self, mut cli: Process) -> Result<String> {
+        let answer = self.path("answer");
         let status = self.until("the bridge's answer", || Ok(cli.0.try_wait()?));
         let answer = fs::read_to_string(answer)?;
         let status = status.with_context(|| answer.clone())?;
-        ensure!(status.success(), "the change failed: {answer}");
+        ensure!(status.success(), "the command failed: {answer}{}", fs::read_to_string(self.path("complaint"))?);
         Ok(answer)
     }
 }
@@ -189,6 +213,105 @@ fn a_binding_is_read_and_added_while_the_bridge_runs() -> Result<()> {
     let ledger = fs::read_to_string(bench.path("bindings.jsonl"))?;
     ensure!(ledger.lines().filter(|l| l.contains(r#""cluster": 33"#)).count() == 1, "{ledger}");
     ensure!(bench.ask(&["--config", "bind", "4", "0x0702"]).is_err(), "the sensor has no Metering server");
+    Ok(())
+}
+
+/// A device with an OTA client, as the coordinator double lets it speak.
+struct Client<'a> {
+    bench: &'a Bench,
+    sequence: u8,
+}
+
+impl Client<'_> {
+    const PRODUCT: [u8; 4] = [0x86, 0x12, 11, 0];
+
+    /// Wait for the bridge's Image Notify number `n`.
+    fn nudged(&self, n: usize) -> Result<()> {
+        self.bench.until("the nudge", || {
+            Ok((self.bench.frames(3, 25)?.iter().filter(|f| f[0] == 0x09 && f[2..] == [0, 0, 100]).count() >= n).then_some(()))
+        })
+    }
+    /// Send a request and return the payload of the bridge's answer.
+    fn request(&mut self, command: u8, payload: &[&[u8]]) -> Result<Vec<u8>> {
+        self.sequence = self.sequence.wrapping_add(1);
+        let frame = [&[0x01, self.sequence, command], payload.concat().as_slice()].concat();
+        let hex: String = frame.iter().map(|b| format!("{b:02x}")).collect();
+        self.bench.radio(&format!("zcl 3 25 {hex}"))?;
+        self.bench.until("the bridge's answer to the device", || {
+            Ok(self.bench.frames(3, 25)?.into_iter().find(|f| f[0] == 0x19 && f[1] == self.sequence).map(|f| f[3..].to_vec()))
+        })
+    }
+    /// Ask for the next image: the size of the one offered.
+    fn query(&mut self, version: u32) -> Result<Option<u32>> {
+        let answer = self.request(1, &[&[1], &Self::PRODUCT, &version.to_le_bytes(), &[16, 0]])?;
+        Ok(answer.get(9..13).map(|size| u32::from_le_bytes(size.try_into().unwrap())))
+    }
+}
+
+/// The whole of an update: the image is found in an index and kept, the
+/// device is told, takes every byte, and says how it ended.
+#[test]
+fn firmware_is_found_checked_and_served_while_the_bridge_runs() -> Result<()> {
+    use sha2::Digest;
+    const OLD: u32 = 0x1002;
+    const NEW: u32 = 0x2103;
+    let bench = Bench::start()?;
+    bench.apply(add_third_sensor())?;
+    // One image as Telink devices have it: a maker's element, then padding.
+    let content: Vec<u8> = (0..700_u32).map(|i| (i * 7) as u8).collect();
+    let mut image = [0x0beef11e_u32.to_le_bytes().as_slice(), &[0, 1, 56, 0, 0, 0], &Client::PRODUCT, &NEW.to_le_bytes(), &[2, 0], &[0; 32]].concat();
+    image.extend((56 + 6 + 700 + 2_u32).to_le_bytes());
+    image.extend([&[0, 0xf0], 700_u32.to_le_bytes().as_slice(), &content, &[0, 0]].concat());
+    let file = bench.path("plug-v2.1.3.ota");
+    fs::write(&file, &image)?;
+    let listed = |sha512: String| {
+        json!([{"fileName":"plug-v2.1.3.ota","fileVersion":NEW,"fileSize":image.len(),"url":file,"imageType":11,
+            "manufacturerCode":4742,"sha512":sha512,"otaHeaderString":"","releaseNotes":"Better"}])
+        .to_string()
+    };
+    let mut device = Client { bench: &bench, sequence: 0 };
+
+    // A file that is not the one listed is not kept.
+    fs::write(bench.path("index.json"), listed("00".repeat(64)))?;
+    let cli = bench.begin(&["--firmware", "fetch", "4"])?;
+    device.nudged(1)?;
+    ensure!(device.query(OLD)?.is_none(), "nothing is approved");
+    ensure!(bench.answered(cli).is_err() && !bench.path("state/firmware").exists());
+
+    let sha512: String = sha2::Sha512::digest(&image).iter().map(|b| format!("{b:02x}")).collect();
+    fs::write(bench.path("index.json"), listed(sha512))?;
+    let cli = bench.begin(&["--firmware", "fetch", "4"])?;
+    device.nudged(2)?;
+    ensure!(device.query(OLD)?.is_none(), "finding an image approves nothing");
+    let answer = bench.answered(cli)?;
+    ensure!(answer.contains("an update") && answer.contains("| Better") && answer.contains("READY plug-v2.1.3.ota"), "{answer}");
+    ensure!(device.query(OLD)?.is_none(), "nor does keeping it");
+    ensure!(bench.ask(&["--firmware", "status"])?.contains("No update is approved"));
+
+    let cli = bench.begin(&["--firmware", "update", "4", "plug-v2.1.3.ota"])?;
+    device.nudged(3)?;
+    ensure!(device.query(OLD)?.is_none(), "the bridge first makes sure of the device");
+    device.nudged(4)?;
+    ensure!(device.query(OLD)? == Some(image.len() as u32));
+    let mut got: Vec<u8> = Vec::new();
+    while got.len() < image.len() {
+        let block = device.request(3, &[&[0], &Client::PRODUCT, &NEW.to_le_bytes(), &(got.len() as u32).to_le_bytes(), &[48]])?;
+        ensure!(block[0] == 0 && usize::from(block[13]) == block.len() - 14, "{block:?}");
+        got.extend(&block[14..]);
+    }
+    ensure!(got == image, "every byte arrives as published");
+    let end = device.request(6, &[&[0], &Client::PRODUCT, &NEW.to_le_bytes()])?;
+    ensure!(end[8..] == [0; 8], "it may restart at once: {end:?}");
+    let answer = bench.answered(cli)?;
+    ensure!(answer.contains("SENDING") && answer.contains("PROGRESS 100%") && answer.contains("DONE"), "{answer}");
+    ensure!(device.query(NEW)?.is_none());
+
+    // What it runs now is what the next check hears, and there is no update.
+    let cli = bench.begin(&["--firmware", "check", "4"])?;
+    device.nudged(5)?;
+    device.query(NEW)?;
+    let answer = bench.answered(cli)?;
+    ensure!(answer.contains("runs version 0x00002103") && answer.contains("No update found"), "{answer}");
     Ok(())
 }
 

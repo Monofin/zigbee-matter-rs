@@ -8,6 +8,15 @@ The unmodified serialport dependency is MPL-2.0. Binary distributors must provid
 
 The generated three-source redb database and physical interviews are deployment inputs. The public source distribution contains neither. Track all transitive notices and corresponding sources against the final lockfile before packaging a binary release.
 
+## Firmware downloads
+
+`--firmware` downloads over TLS with ureq, rustls and ring. webpki-roots carries
+Mozilla's certificate authorities under
+[CDLA-Permissive-2.0](https://cdla.dev/permissive-2-0/). `src/ikea-root.pem` is
+IKEA's own certificate authority, as its firmware server presents it. The
+Zigbee2MQTT and ZHA firmware indexes are read from their publishers when an
+operator asks. No index or firmware image is part of this project.
+
 ## MPL-covered code in the locked build
 
 The serial transport links the unmodified serialport crate. The Matter IDL parser uses nom-supreme 0.8.0, brownstone 3.0.0 and indent_write 2.2.0 as build dependencies. Their file-scoped MPL-2.0 licences are retained. The policy exceptions name these packages individually. [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/)

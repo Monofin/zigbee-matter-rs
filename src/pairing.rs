@@ -28,6 +28,8 @@ const LOG: &str = "log";
 const DEVICES: &str = "devices";
 /// A device parameter request: the word, a space and one JSON object.
 const CONFIG: &str = "config";
+/// A firmware request: the word, a space and one JSON object.
+const FIRMWARE: &str = "firmware";
 /// The largest inventory plan the socket takes.
 const MAX_PLAN: u64 = 1 << 20;
 /// The longest request line read, newline included. A line that does not
@@ -49,6 +51,9 @@ pub enum Kind {
     Inventory(Inventory),
     /// List, read or set device parameters; the request is in the bytes.
     Config,
+    /// Ask a device about its firmware, or approve or withdraw an update; the
+    /// request is in the bytes.
+    Firmware,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,6 +129,10 @@ pub fn listen(dir: &Path) -> Result<mpsc::Receiver<Request>> {
                     config if config.starts_with(CONFIG) && config[CONFIG.len()..].starts_with(' ') => {
                         plan = config[CONFIG.len()..].trim().as_bytes().to_vec();
                         Kind::Config
+                    }
+                    line if line.starts_with(FIRMWARE) && line[FIRMWARE.len()..].starts_with(' ') => {
+                        plan = line[FIRMWARE.len()..].trim().as_bytes().to_vec();
+                        Kind::Firmware
                     }
                     REQUEST => Kind::Pair,
                     MESH => Kind::Mesh,
@@ -275,6 +284,23 @@ pub fn config_cli(args: &[std::ffi::OsString]) -> Result<bool> {
     }
     ensure!(failed.is_none(), "{}", failed.unwrap_or_default());
     Ok(true)
+}
+
+/// Send the running bridge one firmware request, and give each line it
+/// answers to `heard` until that returns false or the bridge has finished.
+pub fn firmware(dir: &Path, request: &serde_json::Value, mut heard: impl FnMut(&str) -> bool) -> Result<()> {
+    let path = dir.join(SOCKET);
+    let mut stream = std::os::unix::net::UnixStream::connect(&path)
+        .with_context(|| format!("no running bridge is listening on {}", path.display()))?;
+    stream.write_all(format!("{FIRMWARE} {request}\n").as_bytes())?;
+    for line in BufReader::new(stream).lines() {
+        let line = line?;
+        ensure!(!line.starts_with("FAILED"), "{}", line.trim_start_matches("FAILED "));
+        if !heard(&line) {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// A 16-bit number written in decimal or as 0x-prefixed hexadecimal.

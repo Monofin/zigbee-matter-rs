@@ -131,6 +131,11 @@ docker compose exec matter zigbee-matter --log rs_matter_im=default /state
 
 Cap the container's own logs with the json-file driver's `max-size` and `max-file` options; the house pilot keeps 8 files of 128 MB.
 
+## Device firmware
+
+`firmware_sources` lists the indexes that `--firmware` searches when you run it.
+See [Zigbee firmware delivery](OTA.md#update-a-device-while-the-bridge-runs).
+
 ## Upgrades and backups
 
 Stop the service before backing up the entire private state directory, including the fabric store, instance manifest, interviews and endpoint identity ledger. Preserve ownership and permissions. Back up the Zigbee coordinator separately. Build the new revision with a distinct local image tag, set `MATTER_IMAGE`, validate the saved configuration with the new image and use `docker compose up -d`. Check an existing device’s state and subscriptions from its commissioned controllers. For rollback, stop the service and restore the saved directory with the matching previous image. The identity ledger reserves retired endpoint numbers for their original devices.
