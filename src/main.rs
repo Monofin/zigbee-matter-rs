@@ -12,6 +12,7 @@ mod detectors;
 mod dimming;
 mod emulation;
 mod fan;
+mod firmware;
 mod identification;
 mod identity;
 mod inputs;
@@ -72,6 +73,9 @@ struct Settings {
     services: ember_coordinator::services::Config,
     #[serde(default)]
     ota_catalogue: Option<String>,
+    /// Where `--firmware` looks images up; the bridge itself never does.
+    #[serde(default)]
+    firmware_sources: Option<Vec<firmware::Source>>,
     #[serde(default)]
     service_interviews: Vec<String>,
     #[serde(default)]
@@ -118,7 +122,7 @@ fn default_flush_minutes() -> u32 {
 
 struct Validated {
     config: Settings,
-    firmware: Option<ember_coordinator::ota::Server>,
+    firmware: ember_coordinator::ota::Server,
     sources: Vec<Source>,
     routes: Routes,
     service_profiles: Vec<ember_coordinator::services::Profile>,
@@ -232,7 +236,10 @@ fn validate(dir: &std::path::Path, bytes: &[u8], interview_only: bool) -> Result
         // interview records. An adoption or interview run is what supplies it.
         matter_frontend::check_endpoints(&routes.kinds, &routes.features)?;
     }
-    let firmware = ota_admin::load(dir, config.ota_catalogue.as_deref())?;
+    if let Some(sources) = &config.firmware_sources {
+        firmware::check(sources)?;
+    }
+    let firmware = ota_admin::load(dir, config.ota_catalogue.as_deref())?.unwrap_or_default();
     Ok(Validated {
         config,
         firmware,
@@ -373,6 +380,11 @@ Usage: zigbee-matter STATE_DIR
        zigbee-matter --config reporting DEVICE CLUSTER ATTRIBUTE [MIN MAX CHANGE] STATE_DIR
        zigbee-matter --config bindings DEVICE STATE_DIR
        zigbee-matter --config bind DEVICE CLUSTER STATE_DIR
+       zigbee-matter --firmware check DEVICE STATE_DIR
+       zigbee-matter --firmware fetch DEVICE [SOURCE] STATE_DIR
+       zigbee-matter --firmware update DEVICE IMAGE STATE_DIR
+       zigbee-matter --firmware cancel DEVICE STATE_DIR
+       zigbee-matter --firmware status STATE_DIR
        zigbee-matter --adopt CANDIDATES STATE_DIR
        zigbee-matter --check-config STATE_DIR
        zigbee-matter --check-restore BACKUP_DIR
@@ -392,7 +404,7 @@ async fn main() -> Result<()> {
     // See `logging::DEFAULT`; RUST_LOG still overrides.
     logging::init();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if pairing::stats_cli(&args)? || pairing::config_cli(&args)? {
+    if pairing::stats_cli(&args)? || pairing::config_cli(&args)? || firmware::cli(&args)? {
         return Ok(());
     }
     if let [flag, dir] = args.as_slice()
@@ -527,9 +539,7 @@ async fn main() -> Result<()> {
         println!("Endpoint identities adopted from the verified manifest");
         return Ok(());
     }
-    if let Some(server) = firmware.as_mut() {
-        server.persist_in(&dir)?;
-    }
+    firmware.persist_in(&dir)?;
     let mut interview_log = admit.then(|| store.begin_interview()).transpose()?;
     let adoption = match adopt {
         Some((source, candidates)) => {
@@ -588,9 +598,7 @@ async fn main() -> Result<()> {
         pipeline::configure(limits);
         radio.enable_ias(enrollment, network).await?;
         radio.configure_services(&config.services, service_profiles)?;
-        if let Some(server) = firmware {
-            radio.install_ota_catalogue(server);
-        }
+        radio.install_ota_catalogue(firmware);
         eprintln!(
             "Verified EZSP {} coordinator, channel {}; Zigbee joining closed",
             radio.version.protocol, config.channel
@@ -1108,9 +1116,13 @@ async fn main() -> Result<()> {
             // endpoints from, and for nothing else.
             let mut inventory_asked: Option<pairing::Request> = None;
             let mut inventory_told = false;
+            let mut firmware_asked: Option<pairing::Request> = None;
             loop {
                 pipeline::sweep(&radio, &directory);
                 retire();
+                if let Some(asker) = firmware_asked.take() {
+                    firmware::answer(radio.firmware(), &routes.parameters, asker, &|ieee| alive.borrow().receiver_on(ieee));
+                }
                 if let Some(asker) = mesh_asked.take_if(|a| a.1 == pairing::Kind::Crawl) {
                     if crawl.is_some() {
                         asker.say("FAILED a crawl is already running");
@@ -1421,6 +1433,7 @@ async fn main() -> Result<()> {
                                 asked = pair_requests.recv(), if pair_listening && inventory_asked.is_none() => {
                                     match asked {
                                         Some(asker) if asker.1 == pairing::Kind::Config => parameters::answer(&routes.parameters, &parameter_values, asker, &|ieee| alive.borrow().receiver_on(ieee)),
+                                        Some(asker) if asker.1 == pairing::Kind::Firmware => firmware_asked = Some(asker),
                                         Some(asker) if matches!(asker.1, pairing::Kind::Inventory(_)) => inventory_asked = Some(asker),
                                         Some(asker) if asker.1 != pairing::Kind::Pair => mesh_asked = Some(asker),
                                         Some(asker) => pair_asked = Some(asker),

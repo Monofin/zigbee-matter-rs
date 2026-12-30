@@ -41,6 +41,8 @@ pub struct Peer {
     /// recorded it; a sleepy device takes a frame only just after it has sent
     /// one. What the running bridge has since learnt comes first.
     pub listening: Option<bool>,
+    /// The endpoint whose OTA client takes firmware, if the device has one.
+    pub updates: Option<u8>,
     /// The parameter table's entry, when it knows the device. Every
     /// interviewed device is listed, so its reporting can be configured.
     device: Option<Device>,
@@ -76,10 +78,17 @@ impl Peers {
                 endpoints: endpoints.into_iter().collect(),
                 matter_endpoints: BTreeSet::from([matter_endpoint]),
                 listening,
+                updates: None,
                 device,
             },
         );
         Ok(())
+    }
+    /// Endpoint `endpoint` of a recorded device takes firmware.
+    pub fn takes_firmware(&mut self, ieee: u64, endpoint: u8) {
+        if let Some(peer) = self.0.get_mut(&ieee) {
+            peer.updates = Some(endpoint);
+        }
     }
     pub fn get(&self, ieee: u64) -> Option<&Peer> {
         self.0.get(&ieee)
@@ -103,7 +112,7 @@ impl Peers {
         out
     }
     /// A device named by Matter endpoint or IEEE address.
-    fn find(&self, name: &str) -> Result<(u64, &Peer)> {
+    pub fn find(&self, name: &str) -> Result<(u64, &Peer)> {
         if let Ok(ep) = name.parse::<u16>() {
             return self
                 .0

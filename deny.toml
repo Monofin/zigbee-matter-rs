@@ -5,6 +5,8 @@ yanked = "deny"
 allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0"]
 # The covered serial library carries source-availability obligations for binary releases.
 exceptions = [
+    # Mozilla's certificate authorities as data, for firmware downloads.
+    { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
     { crate = "serialport", allow = ["MPL-2.0"] },
     # Matter IDL generator and its build-time parser helpers.
     { crate = "nom-supreme@0.8.0", allow = ["MPL-2.0"] },

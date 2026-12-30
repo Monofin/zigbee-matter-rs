@@ -14,6 +14,7 @@
 //! success consumes the schedule and leaves a receipt for duplicate Upgrade
 //! End requests. Only a later device version report establishes installation.
 mod image;
+pub mod live;
 use crate::store::open_regular;
 use anyhow::{Context, Result, ensure};
 use image::{Image, Key};
@@ -28,6 +29,9 @@ use std::{
 
 pub(crate) const NO_IMAGE: u8 = 0x98;
 pub(crate) const MALFORMED: u8 = 0x80;
+
+/// The expiry of an approval that lasts until it is used or withdrawn.
+const UNTIL_WITHDRAWN: u64 = u64::MAX;
 
 #[derive(Clone, Copy)]
 struct Query {
@@ -80,6 +84,9 @@ pub struct Server {
     offered: BTreeMap<u64, u8>,
     directory: Option<PathBuf>,
     uncertain: bool,
+    /// The operators following devices, and how far each transfer has come.
+    watchers: BTreeMap<u64, Vec<live::Watcher>>,
+    percent: BTreeMap<u64, u8>,
 }
 
 fn now() -> Result<u64> {
@@ -119,6 +126,18 @@ impl Server {
         };
         let time = now()?;
         let before = saved.len();
+        // Images approved on a running bridge come from its own library. One
+        // that cannot be read loses its approval; the bridge starts all the same.
+        for (ieee, s) in &saved {
+            if s.active(time) && !self.images.contains_key(&s.id) {
+                match image::one(&live::library(directory), &s.id) {
+                    Ok(image) => {
+                        self.images.insert(s.id.clone(), image);
+                    }
+                    Err(e) => eprintln!("Firmware: the approval of {} for {ieee:016x} is withdrawn: {e:#}", s.id),
+                }
+            }
+        }
         saved.retain(|_, s| {
             s.active(time) && self.images.get(&s.id).is_some_and(|i| i.digest == s.digest)
         });
@@ -182,6 +201,11 @@ impl Server {
         let expires = created
             .checked_add(ttl.as_secs())
             .context("OTA schedule expiry out of range")?;
+        self.approve(ieee, id, created, expires)
+    }
+
+    fn approve(&mut self, ieee: u64, id: &str, created: u64, expires: u64) -> Result<()> {
+        let image = self.images.get(id).context("unknown OTA image")?;
         let mut next = self.schedules.clone();
         next.retain(|_, s| s.active(created));
         next.insert(
@@ -195,7 +219,7 @@ impl Server {
             },
         );
         self.commit(next)?;
-        self.offered.remove(&ieee);
+        self.retire_transfer(ieee);
         Ok(())
     }
 
@@ -205,11 +229,12 @@ impl Server {
         if removed {
             self.commit(next)?;
         }
-        self.offered.remove(&ieee);
+        self.retire_transfer(ieee);
         Ok(removed)
     }
     pub(crate) fn retire_transfer(&mut self, ieee: u64) {
         self.offered.remove(&ieee);
+        self.percent.remove(&ieee);
     }
 
     fn authorized(&self, ieee: u64, time: u64) -> Option<&Image> {
@@ -221,7 +246,7 @@ impl Server {
     }
 
     fn query(&mut self, ieee: u64, query: Query, time: u64) -> Option<(Key, u32)> {
-        self.offered.remove(&ieee);
+        self.retire_transfer(ieee);
         if self.schedules.get(&ieee)?.completed_endpoint.is_some() {
             return None;
         }
@@ -243,3 +268,51 @@ impl Server {
 
 mod service;
 use zigbee_services::ota::Response;
+
+#[cfg(test)]
+mod service_tests {
+    use super::*;
+    use zigbee_zcl::cluster::Ota;
+
+    const MANUFACTURER: u16 = 4742;
+
+    /// The size offered for a query from a device of hardware 16.
+    pub fn query(server: &mut Server, ieee: u64, image_type: u16, version: u32) -> Option<u32> {
+        let request = Ota::QueryNextImageRequest {
+            field_control: 1,
+            manufacturer_id: MANUFACTURER,
+            image_type,
+            current_file_version: version,
+            hardware_version: Some(16),
+        };
+        match server.respond(ieee, 1, request).unwrap() {
+            Response::Ota(Ota::QueryNextImageResponse { image_size, .. }) => image_size,
+            _ => panic!("not an answer to a query"),
+        }
+    }
+    pub fn block(server: &mut Server, ieee: u64, offset: u32) -> Option<Vec<u8>> {
+        let request = Ota::ImageBlockRequest {
+            field_control: 0,
+            manufacturer_id: MANUFACTURER,
+            image_type: 11,
+            file_version: 0x2103,
+            file_offset: offset,
+            max_data_size: 48,
+            request_node_address: None,
+            minimum_block_period: None,
+        };
+        match server.respond(ieee, 1, request).unwrap() {
+            Response::Ota(Ota::ImageBlockResponse { image_data, .. }) => image_data.map(|d| d.0),
+            _ => panic!("not a block"),
+        }
+    }
+    pub fn end(server: &mut Server, ieee: u64, status: u8) {
+        let request = Ota::UpgradeEndRequest {
+            status,
+            manufacturer_id: MANUFACTURER,
+            image_type: 11,
+            file_version: 0x2103,
+        };
+        server.respond(ieee, 1, request).unwrap();
+    }
+}

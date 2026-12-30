@@ -29,6 +29,13 @@ zigbee-zcl.workspace = true
 zigbee-catalogue.workspace = true
 zigbee-devices.workspace = true
 
+# `--firmware`: looking up and downloading update images, on request only.
+# Firmware downloads on request, with ring as the only cryptography beside Weft's.
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+sha2 = "0.11"
+sha3 = "0.12"
+
 libc = "0.2"
 tempfile = "3"
 

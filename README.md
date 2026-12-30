@@ -43,7 +43,7 @@ Look for the verified coordinator channel and the operational fabric count. Then
 
 Original code is available under **MIT OR Apache-2.0**. See the [upstream notices](THIRD-PARTY.md), [contribution guide](CONTRIBUTING.md) and [current qualification results](docs/TUYA-QUALIFICATION.md).
 
-For Zigbee firmware updates, see the [approved-image catalogue, device approval and cancellation commands](docs/OTA.md).
+For Zigbee firmware updates, see [how to find, check and send an update](docs/OTA.md).
 
 To add a device to a Zigbee group or change its bindings, see [Zigbee group and binding administration](docs/ZIGBEE-ADMIN.md).
 

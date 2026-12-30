@@ -32,6 +32,7 @@ impl Server {
                     hardware: hardware_version,
                 };
                 let offer = self.query(ieee, query, time);
+                self.queried(ieee, query, offer.map(|(_, size)| size));
                 Response::Ota(Ota::QueryNextImageResponse {
                     status: if offer.is_some() { 0 } else { NO_IMAGE },
                     manufacturer_id: offer.map(|(k, _)| k.manufacturer),
@@ -65,8 +66,9 @@ impl Server {
                     return Ok(Response::Ota(block_abort()));
                 }
                 // Leave room for APS security and the ZCL header on a unicast.
-                let count = usize::from(max_data_size.min(32)).min(image.bytes.len() - offset);
-                Response::Ota(Ota::ImageBlockResponse {
+                let total = image.bytes.len();
+                let count = usize::from(max_data_size.min(32)).min(total - offset);
+                let reply = Response::Ota(Ota::ImageBlockResponse {
                     status: 0,
                     manufacturer_id: Some(key.manufacturer),
                     image_type: Some(key.image_type),
@@ -76,7 +78,9 @@ impl Server {
                     current_time: None,
                     request_time: None,
                     minimum_block_period: None,
-                })
+                });
+                self.sent(ieee, offset + count, total);
+                reply
             }
             Ota::UpgradeEndRequest {
                 status,
@@ -110,7 +114,8 @@ impl Server {
                                 .expect("offered schedule")
                                 .completed_endpoint = Some(endpoint);
                             self.commit(next)?;
-                            self.offered.remove(&ieee);
+                            self.retire_transfer(ieee);
+                            self.finished(ieee, status, key.version);
                         }
                         Response::Ota(Ota::UpgradeEndResponse {
                             manufacturer_id,
@@ -123,6 +128,7 @@ impl Server {
                     0x95 | 0x96 | 0x99 => {
                         if offered {
                             self.cancel(ieee)?;
+                            self.finished(ieee, status, key.version);
                         }
                         Response::Default(0)
                     }

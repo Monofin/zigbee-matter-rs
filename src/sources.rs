@@ -313,6 +313,10 @@ impl Routes {
                         _ => None,
                     }),
                 )?;
+                let ota = ember_coordinator::ota::live::CLUSTER;
+                if let Some(e) = descriptor.endpoints.iter().find(|e| e.clients.iter().flatten().any(|&c| c == ota)) {
+                    parameters.takes_firmware(ieee, e.id);
+                }
                 features
                     .names
                     .entry(s.matter_endpoint)
