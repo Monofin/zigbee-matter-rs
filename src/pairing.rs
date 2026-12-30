@@ -221,7 +221,9 @@ pub fn stats_cli(args: &[std::ffi::OsString]) -> Result<bool> {
 /// `--config list STATE_DIR`, `--config get DEVICE [NAME] STATE_DIR`,
 /// `--config read DEVICE [NAME] STATE_DIR`, `--config set DEVICE NAME VALUE
 /// STATE_DIR` and `--config reporting DEVICE CLUSTER ATTRIBUTE [MIN MAX
-/// CHANGE] STATE_DIR` (CHANGE `-` for a non-numeric attribute): ask the running bridge about device parameters. DEVICE is a
+/// CHANGE] STATE_DIR` (CHANGE `-` for a non-numeric attribute), `--config
+/// bindings DEVICE STATE_DIR` and `--config bind DEVICE CLUSTER STATE_DIR`:
+/// ask the running bridge about device parameters and reports. DEVICE is a
 /// Matter endpoint or an IEEE address. VALUE is JSON (`4.5`, `true`,
 /// `"high"`); a bare word is taken as a string. Prints the bridge's lines and
 /// waits for the device's answer; returns false for any other arguments.
@@ -232,6 +234,10 @@ pub fn config_cli(args: &[std::ffi::OsString]) -> Result<bool> {
         ["--config", op @ ("get" | "read"), device, dir] => (serde_json::json!({"op": op, "device": device}), dir),
         ["--config", op @ ("get" | "read"), device, name, dir] => {
             (serde_json::json!({"op": op, "device": device, "name": name}), dir)
+        }
+        ["--config", "bindings", device, dir] => (serde_json::json!({"op": "bindings", "device": device}), dir),
+        ["--config", "bind", device, cluster, dir] => {
+            (serde_json::json!({"op": "bind", "device": device, "cluster": number(cluster)?}), dir)
         }
         ["--config", "reporting", device, cluster, attribute, dir] => (
             serde_json::json!({"op": "reporting", "device": device, "cluster": number(cluster)?, "attribute": number(attribute)?}),

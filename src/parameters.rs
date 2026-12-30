@@ -125,6 +125,14 @@ impl Peer {
     fn parameter(&self, name: &str) -> Option<&'static Parameter> {
         self.device.as_ref()?.parameter(name)
     }
+    /// The first endpoint with the server cluster `cluster`.
+    fn server(&self, cluster: u16) -> Result<u8> {
+        self.endpoints
+            .iter()
+            .find(|(_, s)| s.contains(&cluster))
+            .map(|(&e, _)| e)
+            .with_context(|| format!("the device has no {cluster:#06x} server"))
+    }
     /// The endpoint a parameter lives on: its own, if the device has it, else
     /// the first with the cluster.
     fn endpoint_for(&self, p: &Parameter) -> Option<u8> {
@@ -189,8 +197,8 @@ pub struct Live {
     next_write: u64,
     /// Reads asked for sleepy devices, run when the device is next heard.
     held_reads: BTreeMap<u64, Vec<(Option<String>, Option<UnboundedSender<String>>)>>,
-    /// Reporting reads and changes asked for sleepy devices.
-    held_reporting: BTreeMap<u64, Vec<(Reporting, Option<UnboundedSender<String>>)>>,
+    /// Reporting and binding reads and changes asked for sleepy devices.
+    held_reporting: BTreeMap<u64, Vec<(Errand, Option<UnboundedSender<String>>)>>,
 }
 
 pub type Shared = Rc<RefCell<Live>>;
@@ -224,6 +232,29 @@ pub enum Ask {
         #[serde(default)]
         change: Option<f64>,
     },
+    /// Read where the device sends its reports: its whole binding table.
+    Bindings { device: String },
+    /// Have the device send its reports of a server cluster to the bridge.
+    Bind { device: String, cluster: u16 },
+}
+
+/// Work on how a device reports, sent when the device listens.
+#[derive(Clone, Debug, PartialEq)]
+enum Errand {
+    Reporting(Reporting),
+    /// Read the binding table, first binding `(endpoint, cluster)` to the
+    /// coordinator when asked to and the table lacks it.
+    Bindings(Option<(u8, u16)>),
+}
+
+impl Errand {
+    fn bind(peer: &Peer, cluster: u16) -> Result<Self> {
+        ensure!(
+            ember_coordinator::admin::report_endpoint(cluster).is_some(),
+            "the bridge takes no reports of cluster {cluster:#06x}"
+        );
+        Ok(Self::Bindings(Some((peer.server(cluster)?, cluster))))
+    }
 }
 
 /// One reporting request, checked and encoded before anything is sent.
@@ -261,12 +292,7 @@ fn change_bytes(ty: u8, change: Option<f64>) -> Result<Option<Vec<u8>>> {
 
 impl Reporting {
     fn new(peer: &Peer, cluster: u16, attribute: u16, minimum: Option<u16>, maximum: Option<u16>, change: Option<f64>) -> Result<Self> {
-        let endpoint = peer
-            .endpoints
-            .iter()
-            .find(|(_, s)| s.contains(&cluster))
-            .map(|(&e, _)| e)
-            .with_context(|| format!("the device has no {cluster:#06x} server"))?;
+        let endpoint = peer.server(cluster)?;
         let configure = match (minimum, maximum) {
             (None, None) => {
                 ensure!(change.is_none(), "a reportable change needs a minimum and maximum interval");
@@ -366,6 +392,18 @@ pub fn ask(peers: &Rc<Peers>, live: &Shared, ask: Ask, asker: UnboundedSender<St
     let failed = |e: anyhow::Error| {
         let _ = asker.send(format!("FAILED {e:#}"));
     };
+    // Send an errand now, or once a sleeping device is next heard.
+    let run = |device: &str, errand: &dyn Fn(&Peer) -> Result<Errand>| {
+        let asked = peers.find(device).and_then(|(ieee, peer)| Ok((ieee, errand(peer)?, listening(ieee, peer))));
+        match asked {
+            Ok((ieee, job, true)) => start_errand(ieee, job, Some(asker.clone())),
+            Ok((ieee, job, false)) => {
+                let _ = asker.send("HELD the device sleeps; the reporting request goes out when the device is next heard".to_owned());
+                live.borrow_mut().held_reporting.entry(ieee).or_default().push((job, Some(asker.clone())));
+            }
+            Err(e) => failed(e),
+        }
+    };
     match ask {
         Ask::List => {
             for (ieee, p) in &peers.0 {
@@ -394,28 +432,103 @@ pub fn ask(peers: &Rc<Peers>, live: &Shared, ask: Ask, asker: UnboundedSender<St
             }
         }
         Ask::Reporting { device, cluster, attribute, minimum, maximum, change } => {
-            let asked = peers.find(&device).and_then(|(ieee, peer)| {
-                let job = Reporting::new(peer, cluster, attribute, minimum, maximum, change)?;
-                Ok((ieee, job, listening(ieee, peer)))
-            });
-            match asked {
-                Ok((ieee, job, true)) => start_reporting(ieee, job, Some(asker.clone())),
-                Ok((ieee, job, false)) => {
-                    let _ = asker.send("HELD the device sleeps; the reporting request goes out when the device is next heard".to_owned());
-                    live.borrow_mut().held_reporting.entry(ieee).or_default().push((job, Some(asker.clone())));
-                }
-                Err(e) => failed(e),
-            }
+            run(&device, &|peer| Reporting::new(peer, cluster, attribute, minimum, maximum, change).map(Errand::Reporting));
         }
+        Ask::Bindings { device } => run(&device, &|_| Ok(Errand::Bindings(None))),
+        Ask::Bind { device, cluster } => run(&device, &|peer| Errand::bind(peer, cluster)),
     }
 }
 
-fn start_reporting(ieee: u64, job: Reporting, asker: Option<UnboundedSender<String>>) {
+fn start_errand(ieee: u64, job: Errand, asker: Option<UnboundedSender<String>>) {
     crate::pipeline::start_task(async move {
-        if let Err(e) = reporting_once(ieee, &job, &asker).await {
+        let done = match &job {
+            Errand::Reporting(job) => reporting_once(ieee, job, &asker).await,
+            Errand::Bindings(bind) => bindings_once(ieee, *bind, &asker).await,
+        };
+        if let Err(e) = done {
             say(&asker, format!("FAILED {e:#}. A change was sent at most once; read the configuration before trying again"));
         }
     });
+}
+
+/// Read the binding table. With `bind`, add the missing row that sends the
+/// cluster's reports to the coordinator, once, and read the table again.
+async fn bindings_once(ieee: u64, bind: Option<(u8, u16)>, asker: &Option<UnboundedSender<String>>) -> Result<()> {
+    use ember_coordinator::admin::{self, Binding, Destination, Endpoint, Ieee};
+    let member = Pipelined.resolve(ieee, Some(unbounded())).await?;
+    let coordinator = Pipelined.coordinator_ieee().await?;
+    let rows = binding_table(&member, ieee).await?;
+    let print = |rows: &[Binding]| {
+        for row in rows {
+            say(asker, binding_line(row, coordinator).to_string());
+        }
+        say(asker, format!("TABLE {} binding(s)", rows.len()));
+    };
+    print(&rows);
+    let Some((endpoint, cluster)) = bind else { return Ok(()) };
+    let wanted = Binding {
+        source: Endpoint { ieee: Ieee(ieee), endpoint },
+        cluster,
+        destination: Destination::Device {
+            peer: Endpoint {
+                ieee: Ieee(coordinator),
+                endpoint: admin::report_endpoint(cluster).context("the bridge takes no reports of the cluster")?,
+            },
+        },
+    };
+    if rows.contains(&wanted) {
+        say(asker, format!("CONFIRMED the device already sends its {cluster:#06x} reports to the bridge; nothing was changed"));
+        return Ok(());
+    }
+    let status = admin::bind_status(&Pipelined.zdo(&member, ieee, admin::BIND_REQ, admin::bind_request(&wanted)).await?)?;
+    ensure!(status == 0, "the device refused the binding with ZDO status {status:#04x}");
+    say(asker, "ACCEPTED the device accepted the binding; reading its table back");
+    let rows = binding_table(&member, ieee).await?;
+    print(&rows);
+    ensure!(rows.contains(&wanted), "the device accepted the binding but its table does not show it");
+    say(asker, format!("CONFIRMED the device's table sends its {cluster:#06x} reports to the bridge"));
+    Ok(())
+}
+
+/// A device's whole binding table, page by page.
+async fn binding_table(
+    member: &ember_coordinator::device_reports::Member,
+    ieee: u64,
+) -> Result<Vec<ember_coordinator::admin::Binding>> {
+    use ember_coordinator::admin;
+    let mut rows = Vec::new();
+    let mut size = None;
+    loop {
+        let start = u8::try_from(rows.len())?;
+        let body = Pipelined.zdo(member, ieee, admin::MGMT_BIND_REQ, vec![start]).await?;
+        let (total, page) = match admin::bindings_page(&body, start)? {
+            Ok(page) => page,
+            Err(status) => bail!("the device does not give its binding table (ZDO status {status:#04x})"),
+        };
+        ensure!(size.is_none_or(|s| s == total), "the binding table changed while it was read");
+        size = Some(total);
+        let last = page.is_empty();
+        rows.extend(page);
+        if rows.len() == usize::from(total) {
+            return Ok(rows);
+        }
+        ensure!(!last, "the device stopped after {} of {total} bindings", rows.len());
+    }
+}
+
+/// A binding as one JSON line.
+fn binding_line(row: &ember_coordinator::admin::Binding, coordinator: u64) -> Json {
+    use ember_coordinator::admin::Destination;
+    let mut line = json!({"endpoint": row.source.endpoint, "cluster": row.cluster});
+    match row.destination {
+        Destination::Group { group } => line["group"] = json!(group),
+        Destination::Device { peer } => {
+            line["to"] = json!(format!("{:016x}", peer.ieee.0));
+            line["to_endpoint"] = json!(peer.endpoint);
+            line["bridge"] = json!(peer.ieee.0 == coordinator);
+        }
+    }
+    line
 }
 
 /// Configure Reporting once, if asked, then Read Reporting Configuration.
@@ -730,7 +843,7 @@ pub fn heard(peers: &Rc<Peers>, live: &Shared, r: &Report) {
     }
     if let Some(jobs) = live.borrow_mut().held_reporting.remove(&r.ieee) {
         for (job, asker) in jobs {
-            start_reporting(r.ieee, job, asker);
+            start_errand(r.ieee, job, asker);
         }
     }
     if r.profile != 0x0104 || !r.local_destination() {
@@ -963,6 +1076,105 @@ mod tests {
         assert!(Reporting::new(peer, 0x0402, 0x7777, Some(10), Some(3600), Some(20.0)).is_err(), "unknown attribute type");
         let a: Ask = serde_json::from_str(r#"{"op":"reporting","device":"2","cluster":1026,"attribute":0,"minimum":10,"maximum":3600,"change":20}"#).unwrap();
         assert_eq!(a, Ask::Reporting { device: "2".into(), cluster: 1026, attribute: 0, minimum: Some(10), maximum: Some(3600), change: Some(20.0) });
+    }
+
+    /// A Mgmt_Bind_rsp page: `rows` are (cluster, destination IEEE, endpoint).
+    fn table(total: u8, start: u8, rows: &[(u16, u64, u8)]) -> Vec<u8> {
+        let mut body = vec![9, 0, total, start, rows.len() as u8];
+        for (cluster, to, ep) in rows {
+            body.extend(0x9035eafffe0d85a2_u64.to_le_bytes());
+            body.push(1);
+            body.extend(cluster.to_le_bytes());
+            body.push(3);
+            body.extend(to.to_le_bytes());
+            body.push(*ep);
+        }
+        body
+    }
+    fn lines(rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> Vec<String> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+    /// Ask about the thermometer while it listens, and take the first request.
+    fn asked(ask_it: Ask) -> (tokio::sync::mpsc::UnboundedReceiver<String>, crate::pipeline::testing::SentZdo) {
+        crate::pipeline::testing::reset();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        ask(&Rc::new(thermometer()), &Shared::default(), ask_it, tx, &|_| Some(true));
+        let sent = zdo().expect("a table read");
+        assert_eq!((sent.ieee, sent.cluster, sent.payload.as_slice()), (0x9035eafffe0d85a2, 0x33, &[0][..]));
+        (rx, sent)
+    }
+    fn zdo() -> Option<crate::pipeline::testing::SentZdo> {
+        let mut sent = crate::pipeline::testing::run_zdo();
+        assert!(sent.len() <= 1, "one request at a time");
+        sent.pop()
+    }
+
+    #[tokio::test]
+    async fn a_binding_table_is_read_page_by_page_and_changes_nothing() {
+        use crate::pipeline::testing::COORDINATOR;
+        let (mut rx, first) = asked(Ask::Bindings { device: "2".into() });
+        first.reply.send(Ok(table(2, 0, &[(0x0402, COORDINATOR, 1)]))).unwrap();
+        let next = zdo().unwrap();
+        assert_eq!((next.cluster, next.payload.as_slice()), (0x33, &[1][..]));
+        next.reply.send(Ok(table(2, 1, &[(0x0405, 0x1122, 1)]))).unwrap();
+        assert!(zdo().is_none());
+        let said = lines(&mut rx);
+        assert_eq!(said.len(), 3, "{said:?}");
+        assert_eq!(serde_json::from_str::<Json>(&said[0]).unwrap()["bridge"], json!(true));
+        let other: Json = serde_json::from_str(&said[1]).unwrap();
+        assert_eq!((&other["bridge"], &other["to"]), (&json!(false), &json!("0000000000001122")));
+        assert_eq!(said[2], "TABLE 2 binding(s)");
+    }
+
+    #[tokio::test]
+    async fn a_missing_binding_is_added_once_and_read_back() {
+        use crate::pipeline::testing::COORDINATOR;
+        let (mut rx, first) = asked(Ask::Bind { device: "2".into(), cluster: 0x0402 });
+        first.reply.send(Ok(table(0, 0, &[]))).unwrap();
+        let bind = zdo().unwrap();
+        let mut body = 0x9035eafffe0d85a2_u64.to_le_bytes().to_vec();
+        body.extend([1, 0x02, 0x04, 3]);
+        body.extend(COORDINATOR.to_le_bytes());
+        body.push(ember_coordinator::admin::report_endpoint(0x0402).unwrap());
+        assert_eq!((bind.cluster, bind.payload), (0x21, body));
+        bind.reply.send(Ok(vec![9, 0])).unwrap();
+        let ep = ember_coordinator::admin::report_endpoint(0x0402).unwrap();
+        zdo().unwrap().reply.send(Ok(table(1, 0, &[(0x0402, COORDINATOR, ep)]))).unwrap();
+        assert!(zdo().is_none());
+        assert!(lines(&mut rx).last().unwrap().starts_with("CONFIRMED"));
+    }
+
+    #[tokio::test]
+    async fn a_binding_already_there_is_left_alone_and_a_refusal_fails() {
+        use crate::pipeline::testing::COORDINATOR;
+        let ep = ember_coordinator::admin::report_endpoint(0x0402).unwrap();
+        let (mut rx, first) = asked(Ask::Bind { device: "2".into(), cluster: 0x0402 });
+        first.reply.send(Ok(table(1, 0, &[(0x0402, COORDINATOR, ep)]))).unwrap();
+        assert!(zdo().is_none(), "nothing to change");
+        assert!(lines(&mut rx).last().unwrap().contains("nothing was changed"));
+        let (mut rx, first) = asked(Ask::Bind { device: "2".into(), cluster: 0x0402 });
+        first.reply.send(Ok(table(0, 0, &[]))).unwrap();
+        zdo().unwrap().reply.send(Ok(vec![9, 0x8c])).unwrap();
+        assert!(zdo().is_none(), "never sent again");
+        assert!(lines(&mut rx).last().unwrap().starts_with("FAILED the device refused the binding with ZDO status 0x8c"));
+        let (mut rx, first) = asked(Ask::Bindings { device: "2".into() });
+        first.reply.send(Ok(vec![9, 0x84])).unwrap();
+        assert!(zdo().is_none());
+        assert!(lines(&mut rx).last().unwrap().contains("ZDO status 0x84"));
+    }
+
+    #[test]
+    fn a_binding_needs_a_server_cluster_the_bridge_listens_to() {
+        let peers = thermometer();
+        let (_, peer) = peers.find("2").unwrap();
+        assert_eq!(Errand::bind(peer, 0x0402).unwrap(), Errand::Bindings(Some((1, 0x0402))));
+        assert!(Errand::bind(peer, 0x0b04).is_err(), "no such server on the device");
+        assert!(Errand::bind(peer, 0xfeed).is_err());
+        for metering in [0x0702, 0x0b04] {
+            assert!(ember_coordinator::admin::report_endpoint(metering).is_some());
+        }
+        let a: Ask = serde_json::from_str(r#"{"op":"bind","device":"86","cluster":2820}"#).unwrap();
+        assert_eq!(a, Ask::Bind { device: "86".into(), cluster: 0x0b04 });
     }
 
     #[test]

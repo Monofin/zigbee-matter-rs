@@ -371,6 +371,8 @@ Usage: zigbee-matter STATE_DIR
        zigbee-matter --config get|read DEVICE [NAME] STATE_DIR   (DEVICE: Matter endpoint or IEEE)
        zigbee-matter --config set DEVICE NAME VALUE STATE_DIR
        zigbee-matter --config reporting DEVICE CLUSTER ATTRIBUTE [MIN MAX CHANGE] STATE_DIR
+       zigbee-matter --config bindings DEVICE STATE_DIR
+       zigbee-matter --config bind DEVICE CLUSTER STATE_DIR
        zigbee-matter --adopt CANDIDATES STATE_DIR
        zigbee-matter --check-config STATE_DIR
        zigbee-matter --check-restore BACKUP_DIR

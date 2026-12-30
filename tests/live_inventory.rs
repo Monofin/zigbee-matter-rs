@@ -147,17 +147,22 @@ impl Bench {
     /// Apply `plan` through the running bridge and return what it answered.
     fn apply(&self, plan: Value) -> Result<String> {
         fs::write(self.path("plan.json"), serde_json::to_vec(&plan)?)?;
+        let plan = self.path("plan.json");
+        self.ask(&["--inventory-apply", plan.to_str().context("path")?])
+    }
+
+    /// Run the CLI against the running bridge and return what it answered.
+    fn ask(&self, args: &[&str]) -> Result<String> {
         let answer = self.path("answer");
         let mut cli = Process(
             Command::new(env!("CARGO_BIN_EXE_zigbee-matter"))
-                .arg("--inventory-apply")
-                .arg(self.path("plan.json"))
+                .args(args)
                 .arg(self.path("state"))
                 .stdout(fs::File::create(&answer)?)
                 .stderr(Stdio::null())
                 .spawn()?,
         );
-        let status = self.until("the inventory change", || Ok(cli.0.try_wait()?));
+        let status = self.until("the bridge's answer", || Ok(cli.0.try_wait()?));
         let answer = fs::read_to_string(answer)?;
         let status = status.with_context(|| answer.clone())?;
         ensure!(status.success(), "the change failed: {answer}");
@@ -168,6 +173,23 @@ impl Bench {
 fn add_third_sensor() -> Value {
     json!({"version":1,"add":[{"name":"New sensor","sources":[
         {"ieee":"1122334455660003","endpoint":1,"kind":"temperature","interview":"new.jsonl"}]}]})
+}
+
+/// The running bridge reads a device's binding table and adds the row that
+/// sends it the device's reports, once: asking again changes nothing.
+#[test]
+fn a_binding_is_read_and_added_while_the_bridge_runs() -> Result<()> {
+    let bench = Bench::start()?;
+    bench.apply(add_third_sensor())?;
+    ensure!(bench.ask(&["--config", "bindings", "4"])?.trim() == "TABLE 0 binding(s)");
+    let answer = bench.ask(&["--config", "bind", "4", "0x0402"])?;
+    ensure!(answer.contains("ACCEPTED") && answer.contains(r#""bridge":true"#) && answer.contains("CONFIRMED"), "{answer}");
+    let answer = bench.ask(&["--config", "bind", "1122334455660003", "1026"])?;
+    ensure!(answer.contains("nothing was changed"), "{answer}");
+    let ledger = fs::read_to_string(bench.path("bindings.jsonl"))?;
+    ensure!(ledger.lines().filter(|l| l.contains(r#""cluster": 33"#)).count() == 1, "{ledger}");
+    ensure!(bench.ask(&["--config", "bind", "4", "0x0702"]).is_err(), "the sensor has no Metering server");
+    Ok(())
 }
 
 /// Router 1 takes a table question and its answer never comes. The bridge

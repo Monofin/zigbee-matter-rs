@@ -43,6 +43,8 @@ zigbee-matter --config get DEVICE [NAME] STATE_DIR
 zigbee-matter --config read DEVICE [NAME] STATE_DIR
 zigbee-matter --config set DEVICE NAME VALUE STATE_DIR
 zigbee-matter --config reporting DEVICE CLUSTER ATTRIBUTE [MIN MAX CHANGE] STATE_DIR
+zigbee-matter --config bindings DEVICE STATE_DIR
+zigbee-matter --config bind DEVICE CLUSTER STATE_DIR
 ```
 
 Every answer is one JSON object or one status word per line. The command
@@ -72,9 +74,23 @@ exits with an error if any line starts with `FAILED`.
   Measurement `MeasuredValue`; give `-` for an attribute that is not
   numeric. Only standard attributes, whose type the bridge knows, can be
   changed. Reports reach the bridge only while the device's cluster is
-  bound to the coordinator, which the interview sets up. The answer is one JSON line, `status` `0x8b` meaning the device has no
+  bound to the coordinator, which the interview sets up and adoption does
+  not: check it with `bindings`. The answer is one JSON line, `status` `0x8b` meaning the device has no
   configuration of its own for it, then `ACCEPTED` and `CONFIRMED` when the
   readback matches, or `FAILED`.
+
+- `bindings` reads the device's whole binding table (Mgmt_Bind_req): one
+  JSON line per row with the device's `endpoint` and `cluster`, where its
+  reports go (`to` and `to_endpoint`, or `group`), and `bridge` true when
+  that is this bridge, then `TABLE` with the number of rows. It changes
+  nothing.
+- `bind` has the device send its reports of the server cluster `CLUSTER` to
+  the bridge. It reads the table first and changes nothing when the row is
+  there. Otherwise it sends one Bind_req, never repeated, and reads the table
+  back: `ACCEPTED`, the new table, then `CONFIRMED`, or `FAILED`. The bridge
+  stays up throughout. Removing a binding, and bindings to other devices or
+  groups, are left to `--zigbee-admin` ([Administration](ZIGBEE-ADMIN.md)),
+  which needs the bridge stopped.
 
 ## How a write ends
 

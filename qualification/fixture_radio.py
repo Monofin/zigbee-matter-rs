@@ -22,6 +22,8 @@ class Peers:
         self.drop_reply = None
         # Routers that take a table question and never answer it.
         self.silent_tables = set()
+        # Binding rows by peer, as they stand on the wire.
+        self.bindings = {}
 
     def attribute(self, short, ep, cluster, attr):
         if (short,cluster) in ((27,0x201),(28,0x202)):
@@ -118,6 +120,19 @@ class Peers:
             if short in self.silent_tables:
                 return [delivered]
             return [delivered, incoming(short, 0, cluster | 0x8000, bytes([payload[0], 0, 0, payload[1], 0]), 0, 0)]
+        if int.from_bytes(args[3:5], "little") == 0 and cluster in (0x0021, 0x0033):
+            # Bind_req, and Mgmt_Bind_req answered one row to a page.
+            with (self.directory / "bindings.jsonl").open("a") as ledger:
+                print(json.dumps(dict(short=short, cluster=cluster, payload=payload[1:].hex())), file=ledger)
+            delivered = bytes([0, 0x90, 1, 0x3f, 0]) + args[:15] + bytes([0, 0])
+            rows = self.bindings.setdefault(short, [])
+            if cluster == 0x0021:
+                rows.append(bytes(payload[1:]))
+                answer = bytes([payload[0], 0])
+            else:
+                page = rows[payload[1]:payload[1] + 1]
+                answer = bytes([payload[0], 0, len(rows), payload[1], len(page)]) + b"".join(page)
+            return [delivered, incoming(short, 0, cluster | 0x8000, answer, 0, 0)]
         control, seq, cmd = payload[:3]
         body = payload[3:]
         with (self.directory / "unicast.jsonl").open("a") as ledger:
