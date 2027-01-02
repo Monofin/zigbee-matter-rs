@@ -306,6 +306,16 @@ impl Bridge {
             }
             self.give(node, path, value, sample.received, now);
             heard.insert(path.0);
+            // A setpoint beyond the limits the node had is within these.
+            if path.1 == 0x0201 && matches!(path.2, 0x15..=0x18) {
+                for a in 0x11..=0x14 {
+                    let setpoint = (path.0, 0x0201, a);
+                    if let Some(&v @ Some(_)) = self.given.get(&setpoint) {
+                        self.refused.remove(&setpoint);
+                        self.give(node, setpoint, v, sample.received, now);
+                    }
+                }
+            }
         }
         let due: Vec<u16> = self.startup.intersection(&heard).copied().collect();
         for ep in due {
@@ -1201,6 +1211,59 @@ mod tests {
             bridge.sync(&mut node, &samples, settings.freshness);
             assert_eq!(bridge.refused, absent, "{value:?}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A thermostat whose limits and setpoint both changed reports them
+    /// apart: a setpoint refused by the old limits is given again under the
+    /// new ones.
+    #[test]
+    fn a_setpoint_follows_its_limits() {
+        let dir = std::env::temp_dir().join(format!("weft-host-limits-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = Instance {
+            instance_id: "0123456789abcdef0123456789abcdef",
+            passcode: 20202021,
+            discriminator: 3840,
+            matter_port: 5540,
+            freshness: Duration::from_secs(3600),
+            bridge_name: "Test bridge",
+        };
+        let factory = endpoints::factory(&settings, &dir).unwrap();
+        let mut node = Node::new(factory, endpoints::config("lo"), FileStore::new(dir.join("state.tlv")), None, Instant::now()).unwrap();
+        let aggregator = Endpoint { device_types: vec![AGGREGATOR], full_family: true, ..Default::default() };
+        let aggregator = node.expose(AGGREGATOR_KEY, aggregator, Instant::now()).unwrap();
+        let (requests, _) = mpsc::channel(1);
+        let mut bridge = Bridge {
+            aggregator,
+            served: BTreeMap::new(),
+            given: BTreeMap::new(),
+            refused: BTreeSet::new(),
+            numbers: BTreeMap::new(),
+            commands: Commands::new(requests),
+            jobs: Vec::new(),
+            startup: BTreeSet::new(),
+            instance_id: settings.instance_id.to_string(),
+        };
+        let heat = matter_api::HeatLimits { minimum: 500, maximum: 3000 };
+        let update = matter_api::Update {
+            kinds: [(2, Kind::HeatThermostat(heat))].into(),
+            features: EndpointFeatures::default(),
+            same_id_reshape: false,
+        };
+        bridge.apply(&mut node, &update).unwrap();
+        let (setpoint, maximum) = ((2, 0x0201, 0x12), (2, 0x0201, 0x16));
+        let mut samples = Samples::default();
+        let mut say = |bridge: &mut Bridge, path, v| {
+            samples.insert(path, matter_api::Sample { value: Some(v), received: Instant::now() });
+            bridge.sync(&mut node, &samples, settings.freshness);
+        };
+        say(&mut bridge, maximum, 1800);
+        say(&mut bridge, setpoint, 2500);
+        assert_eq!(bridge.refused, [setpoint].into());
+        say(&mut bridge, maximum, 2800);
+        assert!(bridge.refused.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
