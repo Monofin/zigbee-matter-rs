@@ -20,6 +20,7 @@ use weft_tlv::{Tag, Value};
 const ON_OFF: u32 = 0x0006;
 const LEVEL: u32 = 0x0008;
 const COLOR: u32 = 0x0300;
+const THERMOSTAT: u32 = 0x0201;
 const CONFIGURATION: u32 = configuration::CLUSTER_ID;
 
 /// A command's fields, by context tag.
@@ -82,9 +83,20 @@ pub fn command(kind: Kind, cluster: u32, command: u32, fields: &Value) -> Result
             kind.color().ok_or(Status::UNSUPPORTED_CLUSTER)?;
             color(command, &f).map(Operation::Color)
         }
+        THERMOSTAT => raise_lower(command, &f).map(Operation::Heat),
         CONFIGURATION => set_field(kind, command, &f),
         _ => Err(Status::UNSUPPORTED_COMMAND),
     }
+}
+
+/// SetpointRaiseLower, in tenths of a degree: the thermostat moves the
+/// setpoint it holds now, which its own controls may have changed since it
+/// last reported.
+fn raise_lower(command: u32, f: &Fields) -> Result<HeatCommand, Status> {
+    if command != 0 {
+        return Err(Status::UNSUPPORTED_COMMAND);
+    }
+    Ok(HeatCommand::RaiseMode { mode: f.unsigned(0)?, amount: f.signed(1)? })
 }
 
 /// SetField: a field the device has and takes. Its range is the reviewed
@@ -622,7 +634,7 @@ pub fn written(cluster: u32, attribute: u32, value: &Value) -> Option<Operation>
 /// Whether a command of `cluster` comes with its fields to carry out, not
 /// as effects.
 pub fn by_fields(cluster: u32) -> bool {
-    matches!(cluster, ON_OFF | LEVEL | COLOR | CONFIGURATION)
+    matches!(cluster, ON_OFF | LEVEL | COLOR | THERMOSTAT | CONFIGURATION)
 }
 
 #[cfg(test)]
@@ -698,6 +710,19 @@ mod tests {
             set(Kind::OnOffLight, 4, Value::Signed(0)).err(),
             Some(Status::UNSUPPORTED_CLUSTER)
         );
+    }
+
+    /// A relative change goes to the thermostat as one: an absolute value
+    /// worked out here could undo a turn of its knob not yet reported.
+    #[test]
+    fn a_setpoint_is_raised_by_the_thermostat() {
+        let heat = Kind::HeatThermostat(matter_api::HeatLimits { minimum: 500, maximum: 3000 });
+        let f = fields(&[(0, Value::Unsigned(0)), (1, Value::Signed(-5))]);
+        assert!(by_fields(THERMOSTAT));
+        assert!(matches!(
+            command(heat, THERMOSTAT, 0, &f),
+            Ok(Operation::Heat(HeatCommand::RaiseMode { mode: 0, amount: -5 }))
+        ));
     }
 
     #[test]
