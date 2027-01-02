@@ -8,13 +8,11 @@
 //! translates both, and applies the views again whenever the fabric table
 //! changes: a fabric commissioned later gets its view as it arrives.
 use crate::endpoints::key;
+use crate::net::N;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::time::Instant;
 use tokio::sync::{Notify, oneshot};
-use weft_node::runtime::{FileStore, Node};
-
-type N = Node<FileStore>;
 
 /// Bridge endpoints to hide, by the Compressed Fabric Identifier of the
 /// fabric they are hidden from.
