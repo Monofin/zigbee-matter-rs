@@ -91,3 +91,61 @@ jobs:
             "$MATTER_IMAGE" --check-config /state
           export ZIGBEE_RADIO=/dev/null RADIO_GID="$(stat -Lc %g /dev/null)"
           docker compose config --quiet
+      # A real multi-block firmware download from the image, over a synthetic
+      # radio, including restarts.
+      - name: Firmware delivery trial
+        run: BRIDGE_IMAGE=zigbee-matter:ci python3 qualification/ota_trial.py
+      - run: docker save zigbee-matter:ci | zstd -q -o "$RUNNER_TEMP/image.tar.zst"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image
+          path: ${{ runner.temp }}/image.tar.zst
+          retention-days: 1
+          compression-level: 0
+
+  two-fabric:
+    name: Two-fabric suite
+    needs: packaging
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+          path: ${{ runner.temp }}/image
+      - run: zstd -dc "$RUNNER_TEMP/image/image.tar.zst" | docker load
+      # Project CHIP's Python controller, and the public attestation root its
+      # test certificates chain to. Both are pinned by hash.
+      - name: Install the Matter controllers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-venv
+          python3 -m venv "$RUNNER_TEMP/controller"
+          "$RUNNER_TEMP/controller/bin/pip" install --no-deps --only-binary :all: --require-hashes \
+            -r qualification/requirements-controller.txt
+          mkdir "$RUNNER_TEMP/paa"
+          cd "$RUNNER_TEMP/paa"
+          curl -fsSLO https://raw.githubusercontent.com/project-chip/connectedhomeip/395bb1fdeb90139cf82b82af6e78430ab21be018/credentials/development/paa-root-certs/Chip-Test-PAA-FFF1-Cert.der
+          echo "369eef40616645e5bd3e1bc9db70815d6cf93e9a611973ac20c9cd14c8d60c37  Chip-Test-PAA-FFF1-Cert.der" | sha256sum --check
+      # The controllers run in a container that borrows the runner's /usr, so
+      # it is the runner's own release.
+      - run: docker pull ubuntu:24.04
+      - name: Run the suite
+        env:
+          BRIDGE_IMAGE: zigbee-matter:ci
+          CONTROLLER_BASE: ubuntu:24.04
+        run: |
+          export CONTROLLER_VENV="$RUNNER_TEMP/controller" PAA_DIR="$RUNNER_TEMP/paa" TRIAL_PARENT="$RUNNER_TEMP"
+          qualification/runtime_trial.sh all
+      # The trial's keys belong to a throwaway instance.
+      - name: Show what failed
+        if: failure()
+        run: |
+          cd "$RUNNER_TEMP"/runtime-trial.*
+          for log in commission.log restore.log; do
+            if [ -f "$log" ]; then grep -v "CHIP:" "$log" | tail -n 200; fi
+          done
+          if [ -f bridge.log ]; then tail -n 100 bridge.log; fi
