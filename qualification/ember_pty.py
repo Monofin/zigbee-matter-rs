@@ -144,6 +144,12 @@ with os.fdopen(os.open(control, os.O_RDWR), "rb", buffering=0) as commands:
             elif fields[0] == "absent":
                 absent.clear()
                 absent.update(int(word, 0) for word in fields[1:])
+            elif fields[0] == "asleep":
+                peers.asleep = {int(word, 0) for word in fields[1:]}
+            elif fields[0] == "value":
+                # What the device answers a read of one attribute with.
+                _, short, endpoint, cluster, attr, ty, value = fields
+                peers.values[int(short,0),int(endpoint,0),int(cluster,0),int(attr,0)] = (int(ty,0), bytes.fromhex(value))
             elif fields[0] == "refuse":
                 peers.reject = tuple(int(word, 0) for word in fields[1:])
             elif fields[0] == "climate-report":

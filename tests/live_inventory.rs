@@ -368,3 +368,49 @@ fn a_device_missing_at_the_start_stays_unreachable_until_it_is_heard() -> Result
     ensure!(gone(&after) == Some(vec![]), "{after}");
     Ok(())
 }
+
+/// A battery contact sensor is added while it sleeps. Adding it waits for
+/// nothing. A question put to it asleep comes back undelivered and leaves it
+/// reachable. The next frame it sends, here a battery level, shows it awake,
+/// and the bridge asks for the state it has not reported, until it has it.
+#[test]
+fn a_sleeping_sensor_is_added_at_once_and_asked_for_its_state_when_it_wakes() -> Result<()> {
+    let mut bench = Bench::start()?;
+    let interview = [
+        json!({"unix_ms":0,"event":"target","ieee":"1122334455660003","short":3,"identity_source":"announcement"}),
+        json!({"unix_ms":0,"event":"active_endpoints","sequence":1,"endpoints":[1]}),
+        json!({"unix_ms":0,"event":"simple_descriptor","sequence":2,"endpoint":1,
+            "descriptor":{"profile":260,"device":1026,"version":0,"servers":[1,0x500],"clients":[]}}),
+        json!({"unix_ms":0,"event":"attribute","sequence":3,"endpoint":1,"cluster":0x500,"attribute":1,
+            "result":"value","data_type":0x31,"bytes":[0x15,0]}),
+        json!({"unix_ms":0,"event":"finished"}),
+    ];
+    fs::write(bench.path("state/door.jsonl"), interview.map(|row| format!("{row}\n")).concat())?;
+    bench.radio("asleep 3")?;
+    let answer = bench.apply(json!({"version":1,"add":[{"name":"Door","sources":[
+        {"ieee":"1122334455660003","endpoint":1,"kind":"contact","interview":"door.jsonl"}]}]}))?;
+    ensure!(answer.contains("APPLIED live: added [4]"), "{answer}");
+    ensure!(bench.frames(3, 0x500)?.is_empty(), "nothing is sent to a sensor that has not been heard");
+
+    // The door is closed: no alarm.
+    bench.radio("value 3 1 0x500 2 0x19 0000")?;
+    bench.radio("zcl 3 1 18010a210020c8")?;
+    bench.until("the question", || Ok((!bench.frames(3, 0x500)?.is_empty()).then_some(())))?;
+    let lost = bench.frames(3, 0x500)?.len();
+    bench.radio("asleep")?;
+    bench.until("the question asked again", || {
+        bench.radio("zcl 3 1 18010a210020c8")?;
+        Ok((bench.frames(3, 0x500)?.len() > lost).then_some(()))
+    })?;
+    // Once the answer is in, its next frames bring no more questions.
+    bench.radio("value 3 1 0x500 2 0x19 0100")?;
+    bench.radio("zcl 3 1 18020a210020c7")?;
+    bench.radio("2 2200")?;
+    bench.until("a later frame", || Ok(fs::read_to_string(bench.path("bridge.log"))?.contains("1122334455660002: receiver on").then_some(())))?;
+    let after = bench.stop()?;
+    ensure!(bench.frames(3, 0x500)?.iter().all(|f| f[2..] == [0, 2, 0]));
+    let state = after["values"].as_array().context("values")?.iter().find(|v| v["endpoint"] == json!(4) && v["cluster"] == json!(0x45));
+    ensure!(state.is_some_and(|v| v["value"] == json!(1)), "{after}");
+    ensure!(after["unreachable"] == json!([]), "{after}");
+    Ok(())
+}

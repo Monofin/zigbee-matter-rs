@@ -153,6 +153,16 @@ answer, as every bridged endpoint is until a membership event: a battery
 button need not be pressed first. Home skipped the details of one that was
 not.
 
+A contact, leak, motion, smoke or carbon monoxide sensor is added at once,
+asleep or not. Until the bridge has its state a controller reads the idle one.
+Sleeping sensors listen just after they send, so on the first frame of any
+kind from a sensor whose state it lacks, the bridge reads the state and
+reports the answer. A sensor the mesh has already heard is also asked when its
+endpoint is added. Nothing waits for the answer. A question that was not
+delivered is asked again on the next frame; a sensor that received it and gave
+no state is not asked again until it leaves or rejoins. Motion sensors that
+only send pulses have no state to read and are not asked.
+
 A running bridge refuses a `change` that would give the endpoint other Matter
 clusters or another device type, and an offline apply leaves the same change
 for the next start, where the bridge serves it under the same ID and bumps

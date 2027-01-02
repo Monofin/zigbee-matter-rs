@@ -22,6 +22,8 @@ class Peers:
         self.drop_reply = None
         # Routers that take a table question and never answer it.
         self.silent_tables = set()
+        # Devices that take no frames: each comes back undelivered.
+        self.asleep = set()
         # Binding rows by peer, as they stand on the wire.
         self.bindings = {}
 
@@ -142,6 +144,8 @@ class Peers:
             line = json.dumps(dict(short=short, endpoint=ep, cluster=cluster, zcl=payload.hex()))
             room = 4096 - (ledger.tell() + len(line) + 1) % 4096
             print(line + " " * (room if room < 1024 else 0), file=ledger)
+        if short in self.asleep:
+            return [bytes([0, 0x90, 1, 0x3f, 0]) + args[:15] + bytes([0x66, 0])]
         if short==30 and cluster==0x0b04 and control & 3==0 and cmd==0:
             from dc_meter_fixtures import read
             return read(self,short,ep,cluster,seq,body)
