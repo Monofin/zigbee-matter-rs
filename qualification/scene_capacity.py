@@ -13,6 +13,12 @@ async def verify(controllers, node, phase):
     before = await members(independent_endpoint)
     source = await members(full_endpoint)
     initial = set(source.sceneList)
+    for endpoint, held in ((independent_endpoint, before), (full_endpoint, source)):
+        table = scenes.Attributes.SceneTableSize
+        size = (await controller.ReadAttribute(node, [(endpoint, table)]))[endpoint][scenes][table]
+        assert size == 128, size
+        # One fabric may use less than half of the table (App 1.4.6).
+        assert held.capacity + len(held.sceneList) == 63, held
     created = []
     try:
         for identifier in range(40, 255):
