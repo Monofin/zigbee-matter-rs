@@ -251,16 +251,9 @@ impl Bridge {
             .expose(&k, e, Instant::now())
             .map_err(|e| anyhow!("endpoint {ep}: {e:?}"))?;
         self.numbers.insert(n, ep);
-        let power = match (features.batteries.get(&ep), features.wired.get(&ep)) {
-            (Some(&b), _) => endpoints::battery_values(b),
-            (None, Some(&ac)) => endpoints::wired_values(ac),
-            _ => Vec::new(),
-        };
-        {
-            for (attribute, value) in power {
-                node.set_power_source(&k, attribute, value, Instant::now())
-                    .map_err(|e| anyhow!("endpoint {ep}: power source {attribute:#06x}: {e:?}"))?;
-            }
+        for (attribute, value) in endpoints::power_values(features, ep, n) {
+            node.set_power_source(&k, attribute, value, Instant::now())
+                .map_err(|e| anyhow!("endpoint {ep}: power source {attribute:#06x}: {e:?}"))?;
         }
         if features.lighting.contains(&ep) {
             self.startup.insert(ep);
@@ -715,6 +708,8 @@ fn value(path: AttributePath, v: Option<i64>, received: Instant, now: Instant) -
         (0x0200, 0x13) => Value::Signed(v),
         // Door Lock ActuatorEnabled.
         (0x0101, 2) => Value::Bool(v != 0),
+        // Power Source BatReplacementNeeded.
+        (0x002F, 0x0F) => Value::Bool(v != 0),
         // Smoke CO Alarm TestInProgress and HardwareFaultAlert.
         (0x005C, 5 | 6) => Value::Bool(v != 0),
         // Electrical Power Measurement readings are signed.
@@ -1035,6 +1030,7 @@ mod tests {
         assert!(matches!(v((1, 0x0201, 0x0010), -5), Some(Value::Signed(-5))));
         assert!(v((1, 0x0201, 0x0007), 40).is_none());
         assert!(matches!(v((1, 0x0204, 1), 3), Some(Value::Unsigned(3))));
+        assert!(matches!(v((1, 0x002F, 0x0F), 1), Some(Value::Bool(true))));
     }
 
     fn samples(values: &[(u32, Option<i64>, Instant)]) -> Samples {
