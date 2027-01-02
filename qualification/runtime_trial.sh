@@ -1,5 +1,6 @@
 #!/bin/sh
 # Isolated Linux qualification. Requires a native CHIP controller venv and its test PAA.
+# ONLY="fan_fixtures scene_fixtures" runs just those checks.
 set -eu
 umask 077
 : "${BRIDGE_IMAGE:?Set a locally built image tag}"
@@ -17,6 +18,8 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 1' TERM INT
+# The scale run adds sensors, so the bridge serves more than a large house.
+if [ "${1:-all}" = scale ]; then export ZMR_SCALE_ENDPOINTS="${ZMR_SCALE_ENDPOINTS:-100}"; fi
 python3 "$suite/runtime_fixtures.py" state
 python3 -u "$suite/ember_pty.py" "$PWD" > fixture.log 2>&1 &
 fixture_pid=$!
@@ -32,7 +35,7 @@ if [ "${RECORD_GOLDEN:-0}" = 1 ]; then : >record-golden; fi
 cp -R "$PAA_DIR/." paa/
 run_controller() {
     docker run --pull=never --rm --network "container:$(cat container.id)" --cap-drop ALL --security-opt no-new-privileges \
-        --user "$(id -u):$(id -g)" --read-only --tmpfs /tmp --tmpfs /run -e HOME="$PWD" \
+        --user "$(id -u):$(id -g)" --read-only --tmpfs /tmp --tmpfs /run -e HOME="$PWD" -e ONLY \
         -v "$PWD/controller-data:/data" -v /usr:/usr:ro -v "$CONTROLLER_VENV:$CONTROLLER_VENV:ro" \
         -v "$PWD:$PWD" -v "$suite:/suite:ro" -w "$PWD" "${CONTROLLER_BASE:-rust:1.96.0-bookworm}" \
         "$CONTROLLER_VENV/bin/python" /suite/controllers.py "$1" >"$2" 2>&1
@@ -81,47 +84,41 @@ if [ "${1:-all}" = scale ]; then
     exit 0
 fi
 
-# Exercise both writes made by CommissioningComplete on a real third CASE fabric.
+# The node saves its whole state in one file before it answers. A save that
+# fails must end the process, unanswered, with the old record intact: here
+# while a third fabric commissions, then for each kind of group and scene edit.
 # These paths belong to the disposable instance created at the top of this script.
-for key in 0111 0003; do
-    pending="$PWD/state/fabrics/k_${key}.pending"
-    mkdir "$pending"
-    if ! run_controller fault-commission "fault-$key.log"; then
-        echo "Commissioning fault test failed for key $key" >&2
-        exit 1
-    fi
+stopped_on_storage() {
     id=$(cat container.id)
     for attempt in $(seq 1 50); do
         test "$(docker inspect -f '{{.State.Running}}' "$id")" = false && break
         sleep .1
     done
-    test "$(docker inspect -f '{{.State.ExitCode}}' "$id")" != 0
+    test "$(docker inspect -f '{{.State.Running}} {{.State.ExitCode}}' "$id")" = "false 1"
     started=$(docker inspect -f '{{.State.StartedAt}}' "$id")
     docker logs --since "$started" "$id" >fault-bridge.log 2>&1
-    grep -q 'Matter storage write failed; reopen the saved instance' fault-bridge.log
-    test ! -e state/fabrics/k_0003
-    rmdir "$pending"
-    docker start "$id" >/dev/null
-    run_controller fault-recovered "recovered-$key.log"
-    grep '^PASS' "recovered-$key.log"
-done
+    grep -q 'Matter storage write failed' fault-bridge.log
+}
+if ! run_controller fault-commission fault-commission.log; then
+    echo "Commissioning fault test failed. Private diagnostics in $PWD" >&2
+    exit 1
+fi
+stopped_on_storage
+chmod 700 state/fabrics/weft
+docker start "$id" >/dev/null
+run_controller fault-recovered fault-recovered.log
+grep '^PASS' fault-recovered.log
 
-# Groups and Scenes share this store. A failed commit retires the runtime, so
-# inspect the last durable state from fresh CASE sessions after each rejection.
 run_controller storage-prepare storage-prepare.log
 for operation in rename remove-group clear-groups remove-scene clear-scenes copy store; do
-    chmod 500 state/fabrics
+    chmod 500 state/fabrics/weft
     if ! run_controller "storage-$operation" "$operation.log"; then
-        chmod 700 state/fabrics
-        echo "Failed to exercise $operation" >&2
+        chmod 700 state/fabrics/weft
+        echo "Failed to exercise $operation. Private diagnostics in $PWD" >&2
         exit 1
     fi
-    chmod 700 state/fabrics
-    id=$(cat container.id)
-    test "$(docker inspect -f '{{.State.ExitCode}}' "$id")" != 0
-    started=$(docker inspect -f '{{.State.StartedAt}}' "$id")
-    docker logs --since "$started" "$id" >storage-bridge.log 2>&1
-    grep -q 'Matter storage write failed; reopen the saved instance' storage-bridge.log
+    stopped_on_storage
+    chmod 700 state/fabrics/weft
     docker start "$id" >/dev/null
     run_controller storage-check "$operation-recovered.log"
     echo "PASS rejected $operation and recovered original state on both fabrics"

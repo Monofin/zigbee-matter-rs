@@ -95,7 +95,6 @@ def command(peers, short, endpoint, seq, cmd, body):
 
 async def verify(controllers, node, root, phase):
     from chip.clusters import Objects as C
-    from chip.clusters.Attribute import ValueDecodeFailure
     from chip.clusters.Types import NullValue
     from chip.interaction_model import InteractionModelError
     cover = C.WindowCovering
@@ -106,9 +105,12 @@ async def verify(controllers, node, root, phase):
         return (await ctrl.ReadAttribute(node, [(EP, attr)]))[EP][cover][attr]
     async def both(attr, expected):
         for ctrl in controllers:
-            async with asyncio.timeout(5):
-                while await read(ctrl, attr) != expected:
-                    await asyncio.sleep(.025)
+            try:
+                async with asyncio.timeout(5):
+                    while (value := await read(ctrl, attr)) != expected:
+                        await asyncio.sleep(.025)
+            except TimeoutError:
+                raise AssertionError((attr.__name__, value, expected)) from None
     def physical(**updates):
         state = store(root, **updates)
         position = bytes([0x18, 0x73, 10, 8, 0, 0x20, state["lift"], 9, 0, 0x20, state["tilt"]])
@@ -159,14 +161,13 @@ async def verify(controllers, node, root, phase):
         assert mutations()[before:] == [wire]
         await both(target, value)
         await both(other, unchanged)
-    # Global adjusting/direction cannot identify two motors. It must not become
-    # a fabricated Stopped, opening-both or closing-both bitmap.
+    # Global adjusting/direction cannot identify two motors, and must not
+    # become an opening-both bitmap: the node works each axis out from its
+    # target and position. The lift closes to 74 and the tilt opens to 21;
+    # the overall motion is the lift's (App 5.3.5.3.1).
     physical(lift=34, tilt=70, status=7)
     await both(lift, 3400)
-    for ctrl in controllers:
-        async with asyncio.timeout(4):
-            while not isinstance(await read(ctrl, attrs.OperationalStatus), ValueDecodeFailure):
-                await asyncio.sleep(.025)
+    await both(attrs.OperationalStatus, 2 | 2 << 2 | 1 << 4)
     physical(lift=35, tilt=71, status=1)
     await both(lift, 3500)
     await both(attrs.OperationalStatus, 0)
@@ -192,11 +193,13 @@ async def verify(controllers, node, root, phase):
     # retain their orientation; the bridge must not invert them a second time.
     result = await controllers[0].WriteAttribute(node, [(EP, attrs.Mode(1))])
     assert all(int(r.Status) == 0 for r in result), result
+    await both(attrs.Mode, 1)  # answered at once, and in the motor after that
     before = len(mutations())
     await controllers[1].SendCommand(node, EP, cover.Commands.GoToTiltPercentage(tiltPercent100thsValue=4600))
     assert mutations()[before:] == [bytes([8, 46])]
     result = await controllers[0].WriteAttribute(node, [(EP, attrs.Mode(0))])
     assert all(int(r.Status) == 0 for r in result), result
+    await both(attrs.Mode, 0)  # answered at once, and in the motor after that
 
     for cmd in (cover.Commands.GoToLiftPercentage(liftPercent100thsValue=10001),
                 cover.Commands.GoToTiltPercentage(tiltPercent100thsValue=10001)):

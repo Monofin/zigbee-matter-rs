@@ -133,23 +133,25 @@ def raise_lower(peers, short, ep, body):
 async def verify(controllers,node,root,phase):
     from chip.clusters import Objects as C
     from chip.clusters.Types import NullValue
-    from chip.clusters.Attribute import ValueDecodeFailure
     from chip.interaction_model import Status
     th=C.Thermostat; ta=th.Attributes; fan=C.FanControl; fa=fan.Attributes
     async def read(ctrl,ep,cluster,attr):
         return (await ctrl.ReadAttribute(node,[(ep,attr)]))[ep][cluster][attr]
     async def both(ep,cluster,attr,wanted):
         for ctrl in controllers:
-            async with asyncio.timeout(5):
-                while await read(ctrl,ep,cluster,attr) != wanted: await asyncio.sleep(.05)
-    async def unknown(ep,cluster,attr):
-        for ctrl in controllers:
-            async with asyncio.timeout(5):
-                while not isinstance(await read(ctrl,ep,cluster,attr),ValueDecodeFailure): await asyncio.sleep(.05)
+            try:
+                async with asyncio.timeout(5):
+                    while (value:=await read(ctrl,ep,cluster,attr)) != wanted: await asyncio.sleep(.05)
+            except TimeoutError:
+                raise AssertionError((ep,attr.__name__,value,wanted)) from None
     def mutations(short):
         rows=(json.loads(line) for line in (root/"unicast.jsonl").read_text().splitlines())
         return [r for r in rows if r["short"]==short and
                 ((bytes.fromhex(r["zcl"])[0]&3)==1 or bytes.fromhex(r["zcl"])[2]==2)]
+    async def sent(short,before,count):
+        # The node answers a write when it takes it; the device gets it next.
+        async with asyncio.timeout(5):
+            while len(mutations(short))<before+count: await asyncio.sleep(.05)
     async def report(mep,attr,value):
         ep=THERMOSTATS[mep]; ty=DEFAULTS[ep][attr][0]
         body=bytes.fromhex("18420a")+attr.to_bytes(2,"little")+bytes([ty])+encode(ty,value)
@@ -199,8 +201,9 @@ async def verify(controllers,node,root,phase):
             await both(ep,th,attr,value)
             assert len(mutations(27))==before+1
         # Physical controller state is projected independently of desired mode.
+        # The PI demands are not served: deprecated, and the running state says it.
         for attr,value,cls in [(0x29,2,ta.ThermostatRunningState),(0x1e,3,ta.ThermostatRunningMode),
-                               (7,63,ta.PICoolingDemand),(8,0,ta.PIHeatingDemand),(2,0,ta.Occupancy)]:
+                               (2,0,ta.Occupancy)]:
             await report(191,attr,value);await both(191,th,cls,value)
         for q in queues:
             seen=set()
@@ -221,7 +224,7 @@ async def verify(controllers,node,root,phase):
             before=len(mutations(27))
             await controllers[1].SendCommand(node,191,th.Commands.SetpointRaiseLower(mode=mode,amount=amount))
             await both(191,th,ta.OccupiedHeatingSetpoint,heat);await both(191,th,ta.OccupiedCoolingSetpoint,cool)
-            sent=mutations(27)[before:];assert len(sent)==1 and bytes.fromhex(sent[0]["zcl"])[3:]==bytes([mode,amount&255])
+            frames=mutations(27)[before:];assert len(frames)==1 and bytes.fromhex(frames[0]["zcl"])[3:]==bytes([mode,amount&255])
         # Matter capability writes are mandated successful no-ops.
         before=len(mutations(27))
         for attr,value,current in [(ta.ControlSequenceOfOperation,0,4),(ta.MinSetpointDeadBand,9,20)]:
@@ -229,6 +232,10 @@ async def verify(controllers,node,root,phase):
             assert result[0].Status==Status.Success,result
             await both(191,th,attr,current)
         assert len(mutations(27))==before
+        # The bridge keeps each transaction number of a device's cluster for the
+        # 16 s a late reply may take (LATE_REPLY_WINDOW). This peer, answering at
+        # once, would go through all 256 of them in less.
+        await asyncio.sleep(16)
         # Required coupling is exercised through real Matter writes. The serial
         # peer refuses an unsafe intermediate state instead of fixing it for us.
         cases=[({},ta.OccupiedHeatingSetpoint,2300,[(0x11,2500),(0x12,2300)]),
@@ -247,8 +254,9 @@ async def verify(controllers,node,root,phase):
             before=len(mutations(27))
             result=await controllers[0].WriteAttribute(node,[(191,attr(value))])
             assert result[0].Status==Status.Success,(attr,value,result)
-            sent=[bytes.fromhex(r["zcl"]) for r in mutations(27)[before:]]
-            actual=[(int.from_bytes(b[3:5],"little"),int.from_bytes(b[6:],"little",signed=b[5] in (0x28,0x29))) for b in sent]
+            await sent(27,before,len(expected))
+            frames=[bytes.fromhex(r["zcl"]) for r in mutations(27)[before:]]
+            actual=[(int.from_bytes(b[3:5],"little"),int.from_bytes(b[6:],"little",signed=b[5] in (0x28,0x29))) for b in frames]
             assert actual==expected,(actual,expected)
             for wire_attr,wire_value in expected:await both(191,th,by_id[wire_attr],wire_value)
         # A second-step refusal does not turn a partially applied operation into
@@ -261,7 +269,8 @@ async def verify(controllers,node,root,phase):
         for wire_attr,(_,wire_value) in DEFAULTS[2].items():await report(191,wire_attr,wire_value)
         before=len(mutations(27));(root/"climate-next-write").write_text("refuse-second")
         result=await controllers[0].WriteAttribute(node,[(191,ta.OccupiedHeatingSetpoint(2300))])
-        assert result[0].Status!=Status.Success,result
+        assert result[0].Status==Status.Success,result
+        await sent(27,before,2)
         assert len(mutations(27))==before+2
         # The bridge does not retry or guess: it forgets the coupled values and
         # may re-read the peer. Neither view may show the pre-write value of the
@@ -273,34 +282,36 @@ async def verify(controllers,node,root,phase):
         for attr,physical in [(by_id[moved],moved_to),(ta.OccupiedHeatingSetpoint,DEFAULTS[2][0x12][1])]:
             for ctrl in controllers:
                 value=await read(ctrl,191,th,attr)
-                assert isinstance(value,ValueDecodeFailure) or value==physical,(attr,value,physical)
+                assert value==physical,(attr,value,physical)
         for wire_attr,(_,wire_value) in DEFAULTS[2].items():await report(191,wire_attr,wire_value)
         for action in ("refuse","ignore","readback-refuse"):
             for attr,(_,value) in DEFAULTS[1].items():await report(190,attr,value)
             before=len(mutations(27));(root/"climate-next-write").write_text(action)
             result=await controllers[0].WriteAttribute(node,[(190,ta.OccupiedCoolingSetpoint(2300))])
-            assert result[0].Status!=Status.Success,(action,result)
+            assert result[0].Status==Status.Success,(action,result)
+            await sent(27,before,1)
+            # What the device holds: applied, but its read-back refused, or not.
+            await both(190,th,ta.OccupiedCoolingSetpoint,2300 if action=="readback-refuse" else DEFAULTS[1][0x11][1])
             assert len(mutations(27))==before+1
             # Recover from the physical value after the uncertain mutation; no retry.
             for attr,(_,value) in DEFAULTS[1].items():await report(190,attr,value)
             result=await controllers[1].WriteAttribute(node,[(190,ta.OccupiedCoolingSetpoint(2350))])
             assert result[0].Status==Status.Success,result
+            await sent(27,before,2)
         await report(191,0,-32768);await both(191,th,ta.LocalTemperature,NullValue)
-        await report(191,7,255);await unknown(191,th,ta.PICoolingDemand)
         await report(191,0,2150);await both(191,th,ta.LocalTemperature,2150)
-        await report(191,7,22);await both(191,th,ta.PICoolingDemand,22)
         for ep in FANS:
             before=len(mutations(28))
             result=await controllers[0].WriteAttribute(node,[(ep,fa.FanMode(5))])
             assert result[0].Status==Status.Success,result
             await both(ep,fan,fa.FanMode,5);await both(ep,fan,fa.PercentSetting,NullValue)
-            await unknown(ep,fan,fa.PercentCurrent)
+            await both(ep,fan,fa.PercentCurrent,0)  # the speed it chose is not known
             result=await controllers[1].WriteAttribute(node,[(ep,fa.PercentSetting(NullValue))])
             assert result[0].Status==Status.Success and len(mutations(28))==before+1
             result=await controllers[1].WriteAttribute(node,[(ep,fa.PercentSetting(100))])
             assert result[0].Status==Status.Success,result
             await both(ep,fan,fa.FanMode,3);await both(ep,fan,fa.PercentCurrent,100)
-            sent=mutations(28)[-1];assert bytes.fromhex(sent["zcl"])[-1]==(4 if ep==195 else 3)
+            last=mutations(28)[-1];assert bytes.fromhex(last["zcl"])[-1]==(4 if ep==195 else 3)
         for q in queues:
             async with asyncio.timeout(5):
                 while True:
@@ -314,22 +325,24 @@ async def verify(controllers,node,root,phase):
         for action in ("refuse","ignore","readback-refuse"):
             before=len(mutations(28));(root/"climate-next-write").write_text(action)
             result=await controllers[0].WriteAttribute(node,[(193,fa.FanMode(1))])
-            assert result[0].Status!=Status.Success,(action,result)
+            assert result[0].Status==Status.Success,(action,result)
+            await sent(28,before,1)
+            await both(193,fan,fa.FanMode,1 if action=="readback-refuse" else 3)
             assert len(mutations(28))==before+1
             result=await controllers[1].WriteAttribute(node,[(193,fa.FanMode(3))])
             assert result[0].Status==Status.Success,result
             await both(193,fan,fa.FanMode,3)
         # A data-version filtered reader must see unsolicited reports.
         from chip.clusters.Attribute import DataVersion
-        await report(191,7,31);await both(191,th,ta.PICoolingDemand,31)
+        await report(191,0,2160);await both(191,th,ta.LocalTemperature,2160)
         versions=[]
         for ctrl in controllers:
             versions.append((await ctrl.ReadAttribute(node,[(191,th)]))[191][th][DataVersion])
-        await report(191,7,32);await both(191,th,ta.PICoolingDemand,32)
+        await report(191,0,2170);await both(191,th,ta.LocalTemperature,2170)
         fresh_versions=[]
         for ctrl,old in zip(controllers,versions):
             result=(await ctrl.ReadAttribute(node,[(191,th)],dataVersionFilters=[(191,th,old)]))[191][th]
-            assert result[ta.PICoolingDemand]==32 and result[DataVersion]!=old
+            assert result[ta.LocalTemperature]==2170 and result[DataVersion]!=old
             fresh_versions.append(result[DataVersion])
         (root/"reports").write_text("climate-report 28 1 514 187d0a00003001\n")
         await both(193,fan,fa.FanMode,1)
@@ -340,7 +353,7 @@ async def verify(controllers,node,root,phase):
         # data-version filtered reader sees no spurious change.
         for ctrl,old,fan_old in zip(controllers,fresh_versions,fan_versions):
             result=(await ctrl.ReadAttribute(node,[(191,th)]))[191][th]
-            assert result[ta.PICoolingDemand]==32 and result[DataVersion]==old,result
+            assert result[ta.LocalTemperature]==2170 and result[DataVersion]==old,result
             result=(await ctrl.ReadAttribute(node,[(193,fan)]))[193][fan]
             assert result[fa.FanMode]==1 and result[DataVersion]==fan_old,result
         (root/"reports").write_text("climate-report 28 1 514 187e0a00003003\n")

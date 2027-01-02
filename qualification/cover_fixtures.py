@@ -132,7 +132,10 @@ async def verify_cover(controllers,node,root,ep):
         start = mark()
         response = await controllers[0].WriteAttribute(node, [(ep,info.Mode(bits))])
         assert all(int(row.Status) == 0 for row in response), response
-        sent = mutations(start)
+        # A write is answered at once, and goes to the cover after that.
+        async with asyncio.timeout(3):
+            while not (sent := mutations(start)):
+                await asyncio.sleep(.02)
         assert sent == [(ep,1,CLUSTER,bytes([2,23,0,0x18,bits]))], sent
         async with asyncio.timeout(3):
             while await read(controllers[1],info.Mode) != bits:

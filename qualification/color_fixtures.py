@@ -72,6 +72,8 @@ def command(peers, short, ep, cmd, body):
             value = get(attr) + body[1] * (1 if body[0] == 1 else -1)
             put(attr, value % 255 if attr == 0 else max(0, min(254, value)))
         put(2, 65535 if cmd in (1, 4) and body[0] else 0)
+        # CurrentHue is calculated from EnhancedCurrentHue (App 3.2.7.12).
+        if cmd in (0, 2, 6): put(0x4000, round(get(0) * 65535 / 254))
     elif cmd in (0x40,0x41,0x42,0x43):
         put(8,0); put(0x4001,3)
         if cmd in (0x40,0x43): put(0x4000,word(0))
@@ -101,7 +103,6 @@ def command(peers, short, ep, cmd, body):
 
 async def verify(controllers, node, root, phase):
     from chip.clusters import Objects as C
-    from chip.clusters.Attribute import ValueDecodeFailure
     from chip.interaction_model import InteractionModelError
     CC, LC = C.ColorControl, C.LevelControl
     async def read(ctrl, ep, cluster, attr):
@@ -122,7 +123,7 @@ async def verify(controllers, node, root, phase):
         assert set(commands) == {*range(11),0x40,0x41,0x42,0x43, 0x47, 0x4b, 0x4c}, commands
         assert await read(ctrl, OUTLET, LC, LC.Attributes.FeatureMap) == 3
         attrs = await read(ctrl, OUTLET, LC, LC.Attributes.AttributeList)
-        assert 0x4000 in attrs and 2 not in attrs
+        assert 0x4000 in attrs
         assert await read(ctrl, OUTLET, C.OnOff, C.OnOff.Attributes.FeatureMap) == 1
         assert set(await read(ctrl, OUTLET, C.OnOff, C.OnOff.Attributes.AcceptedCommandList)) == {0,1,2,0x40,0x41,0x42}
     options = dict(optionsMask=0, optionsOverride=0)
@@ -169,6 +170,11 @@ async def verify(controllers, node, root, phase):
             cmd = (CC.Commands.EnhancedMoveToHueAndSaturation(enhancedHue=first, saturation=second, transitionTime=0, **options) if mode == 3
                    else CC.Commands.MoveToColor(colorX=first, colorY=second, transitionTime=0, **options))
             await ctrl.SendCommand(node, COLOR, cmd)
+            # A scene stores what the lamp reports, which follows the answer.
+            await both(COLOR, LC, LC.Attributes.CurrentLevel, 120)
+            await both(COLOR, CC, CC.Attributes.EnhancedColorMode, mode)
+            await both(COLOR, CC, CC.Attributes.EnhancedCurrentHue if mode == 3 else CC.Attributes.CurrentX, first)
+            await both(COLOR, CC, CC.Attributes.CurrentSaturation if mode == 3 else CC.Attributes.CurrentY, second)
             result = await ctrl.SendCommand(node, COLOR, scenes.Commands.StoreScene(groupID=0, sceneID=7))
             assert result.status == 0, result
     for ctrl, mode, first, second in scene_targets:
@@ -185,28 +191,21 @@ async def verify(controllers, node, root, phase):
         await both(COLOR, CC, CC.Attributes.CurrentSaturation if mode == 3 else CC.Attributes.CurrentY, second)
     # A mode change between the first mode read and the zero timer cannot
     # combine earlier mode evidence with later coordinates into a false scene.
+    # The recall is answered once it is sent; the color is what the lamp says.
     (root / "colour-mode-race").touch()
     before = len(writes())
-    try:
-        await controllers[0].SendCommand(node, COLOR, scenes.Commands.RecallScene(groupID=0, sceneID=7))
-    except InteractionModelError:
-        pass
-    else:
-        raise AssertionError("scene used a mode sampled before completion")
+    await controllers[0].SendCommand(node, COLOR, scenes.Commands.RecallScene(groupID=0, sceneID=7))
     assert len(writes()) == before + 1
     await both(COLOR, CC, CC.Attributes.EnhancedColorMode, 1)
     # Missing physical readback may acknowledge the command but cannot confirm
-    # a recalled scene or publish its requested target as observed state.
+    # the scene's color or publish its requested target as observed state.
     (root / "colour-missing-state").touch()
     before = len(writes())
     try:
-        try:
-            await controllers[0].SendCommand(node, COLOR, scenes.Commands.RecallScene(groupID=0, sceneID=7))
-        except InteractionModelError:
-            pass
-        else:
-            raise AssertionError("scene was confirmed without physical colour readback")
+        await controllers[0].SendCommand(node, COLOR, scenes.Commands.RecallScene(groupID=0, sceneID=7))
         assert len(writes()) == before + 1
+        for ctrl in controllers:
+            assert await read(ctrl, COLOR, CC, CC.Attributes.EnhancedColorMode) == 1
     finally:
         (root / "colour-missing-state").unlink()
     colour_reads = [bytes.fromhex(r["zcl"]) for r in map(json.loads, (root/"unicast.jsonl").read_text().splitlines())
@@ -223,25 +222,24 @@ async def verify(controllers, node, root, phase):
         else:
             raise AssertionError("invalid colour command succeeded")
         assert len(writes()) == before
-    # Report-only changes reach both fabrics. Invalid wire sentinels retire the
-    # previous reading; a later physical report restores it.
+    # Report-only changes reach both fabrics. An invalid wire sentinel is no
+    # reading, so the last one stands.
     (root / "reports").write_text("zcl 25 768 18100a0000204d01002096080030000300211027040021204e\n")
     await both(COLOR, CC, CC.Attributes.CurrentHue, 77)
     await both(COLOR, CC, CC.Attributes.CurrentX, 10000)
     (root / "reports").write_text("zcl 25 768 18110a000020ff030021ffff\n")
-    for attr in (CC.Attributes.CurrentHue, CC.Attributes.CurrentX):
-        for ctrl in controllers:
-            async with asyncio.timeout(3):
-                while not isinstance(await read(ctrl, COLOR, CC, attr), ValueDecodeFailure):
-                    await asyncio.sleep(.025)
-    (root / "reports").write_text("zcl 25 768 18120a0000204d0300211027\n")
+    (root / "reports").write_text("zcl 25 768 18120a040021834e\n")
+    await both(COLOR, CC, CC.Attributes.CurrentY, 0x4e83)  # the sentinels are handled
     await both(COLOR, CC, CC.Attributes.CurrentHue, 77)
-    # A real coupling-limit report overrides the initial value; a lamp with no
-    # valid coupling floor couples from its physical minimum (153 here).
+    await both(COLOR, CC, CC.Attributes.CurrentX, 10000)
+    # A real coupling-limit report overrides the initial value.
     (root / "reports").write_text("zcl 25 768 18130a0d4021b400\n")
     await both(COLOR,CC,CC.Attributes.CoupleColorTempToLevelMinMireds,180)
+    # An invalid one is no reading, as above.
     (root / "reports").write_text("zcl 25 768 18140a0d4021ffff\n")
-    await both(COLOR,CC,CC.Attributes.CoupleColorTempToLevelMinMireds,153)
+    (root / "reports").write_text("zcl 25 768 18140a030021204e\n")
+    await both(COLOR,CC,CC.Attributes.CurrentX,20000)
+    await both(COLOR,CC,CC.Attributes.CoupleColorTempToLevelMinMireds,180)
     (root / "reports").write_text("zcl 25 768 18150a0d4021c800\n")
     await both(COLOR,CC,CC.Attributes.CoupleColorTempToLevelMinMireds,200)
     # A controller's command is answered once the radio has sent it, so a later

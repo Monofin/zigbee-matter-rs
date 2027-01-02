@@ -56,7 +56,7 @@ async def verify(controllers, node, root):
         assert 0x11 in {t.deviceType for t in metadata[desc][desc.Attributes.DeviceTypeList]}
         view = metadata[power]
         assert view[attr.FeatureMap] == 10
-        assert view[attr.EndpointList] == [endpoint]
+        assert view[attr.EndpointList] == [endpoint], view[attr.EndpointList]
         assert view[attr.BatReplaceability] == 2 and view[attr.BatQuantity] == 1
         assert view[attr.BatCommonDesignation] == 30
         assert "CR2" in view[attr.BatReplacementDescription]

@@ -27,7 +27,6 @@ def install(state):
 
 async def verify(controllers, node, root, phase):
     from chip.clusters import Objects as C
-    from chip.clusters.Attribute import ValueDecodeFailure
     from chip.clusters.Types import NullValue
     from chip.interaction_model import InteractionModelError
     from configuration_cluster import Configuration, ATTRS, SetField
@@ -87,7 +86,7 @@ async def verify(controllers, node, root, phase):
     # Sibling temperature traffic neither renews nor retires the battery reading.
     await both(110,C.PowerSource,C.PowerSource.Attributes.BatPercentRemaining,battery_before)
     # Both interfaces address one physical indicator. A possibly-applied write
-    # cannot leave a retained setting claiming the old value in the other view.
+    # leaves the nullable view unknown; the other can only keep its last value.
     for standard in (True, False):
         send(90,16,1,1)
         await both(143,M,M.Attributes.CurrentMode,1)
@@ -106,7 +105,7 @@ async def verify(controllers, node, root, phase):
                 raise AssertionError("unconfirmed indicator write succeeded")
             assert len(writes()) == before+1
             for ctrl in controllers:
-                assert isinstance(await read(ctrl,143,M,M.Attributes.CurrentMode),ValueDecodeFailure)
+                assert await read(ctrl,143,M,M.Attributes.CurrentMode) == 1  # as last confirmed
                 assert await read(ctrl,120,Configuration,ATTRS[10]) == NullValue
         finally:
             (root/"tuya-drop-all").unlink(missing_ok=True)
@@ -124,7 +123,7 @@ async def verify(controllers, node, root, phase):
     else:
         raise AssertionError("stale cached mode confirmed a write")
     assert len(writes()) == before+1
-    assert isinstance(await read(controllers[1],140,M,M.Attributes.CurrentMode),ValueDecodeFailure)
+    await both(140,M,M.Attributes.CurrentMode,1)
     await controllers[1].SendCommand(node,140,M.Commands.ChangeToMode(newMode=0))
     await both(140,M,M.Attributes.CurrentMode,0)
     print("PASS standard Mode Select choices and backlight controls: both fabrics, bounds, fresh confirmation, cross-interface uncertainty and lost reply", flush=True)

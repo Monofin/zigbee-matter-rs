@@ -32,12 +32,15 @@ async def verify(controllers, node, root, phase):
     async def read(ctrl, ep):
         return (await ctrl.ReadAttribute(node, [(ep, fan)]))[ep][fan]
     async def wait(ctrl, ep, mode, percent):
-        async with asyncio.timeout(3):
-            while True:
-                data = await read(ctrl, ep)
-                if data[attrs.FanMode] == mode and data[attrs.PercentSetting] == percent and data[attrs.PercentCurrent] == percent:
-                    return
-                await asyncio.sleep(.05)
+        # The fan runs at its mode's share of full speed, whatever was asked.
+        want = (mode, percent, {0: 0, 1: 33, 2: 66, 3: 100}[mode] if ep == 60 else 100 * (mode > 1) + 50 * (mode == 1))
+        for _ in range(60):
+            data = await read(ctrl, ep)
+            got = tuple(data[a] for a in (attrs.FanMode, attrs.PercentSetting, attrs.PercentCurrent))
+            if got == want:
+                return
+            await asyncio.sleep(.05)
+        raise AssertionError((ep, got, want))
     def mutations(ep):
         file = root / "unicast.jsonl"
         return sum(r["short"] == ep and r["cluster"] == 0x202 and bytes.fromhex(r["zcl"])[2] == 2
@@ -83,7 +86,7 @@ async def verify(controllers, node, root, phase):
             result = await controllers[1].WriteAttribute(node, [(ep, attr(value))])
             assert result[0].Status == Status.ConstraintError, result
         result = await controllers[1].WriteAttribute(node, [(60, attrs.PercentSetting(NullValue))])
-        assert result[0].Status == Status.InvalidInState
+        assert result[0].Status == Status.Success, result  # App 4.4.6.3: no change
         assert mutations(60) + mutations(61) == before
         for ctrl in controllers:
             await wait(ctrl, 60, 2, 64)

@@ -25,8 +25,8 @@ type is complete, and are not approval for a house cutover.
 
 > The bridge moved to [Weft](https://github.com/Monofin/weft) on 19 December
 > 2026. The native two-fabric runs mentioned below were made on the earlier
-> Matter stack, and the suite does not run against the current bridge
-> ([why](../README.md#qualifying-a-migration)).
+> Matter stack. The suite was ported to the current bridge on 2 January 2027
+> ([how to run it](../README.md#qualifying-a-migration)).
 
 On the earlier stack, two independent native Matter controllers exercised
 membership, Identify, fabric isolation, scene capture/recall, physical

@@ -2,10 +2,10 @@
 
 > **Results from the earlier Matter stack.** The bridge moved to
 > [Weft](https://github.com/Monofin/weft) on 19 December 2026. The native
-> two-fabric runs recorded here were made before that, and the suite does not
-> run against the current bridge ([why](../README.md#qualifying-a-migration)).
-> They still describe the Zigbee side; they are not evidence for the current
-> Matter side.
+> two-fabric runs recorded here were made before that, so they are evidence for
+> the Zigbee side only. The suite was ported to the current bridge on 2 January
+> 2027 and covers the Matter side
+> ([how to run it](../README.md#qualifying-a-migration)).
 
 An interviewed colour endpoint supplies its Zigbee ColorCapabilities. The bridge exposes ordinary hue/saturation, native enhanced hue, XY and colour-temperature features independently. Enhanced hue requires the physical capability bit and ordinary hue/saturation; colour-loop capability is not advertised. Temperature bounds, the level-coupling limit and startup behaviour require evidence from the same endpoint. The mandatory coupling limit is read from the device and invalidates on an unknown report; it is never substituted with the gamut minimum. The CT feature is admitted only with its required physical startup support.
 

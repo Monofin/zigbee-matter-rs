@@ -136,7 +136,12 @@ class Peers:
         control, seq, cmd = payload[:3]
         body = payload[3:]
         with (self.directory / "unicast.jsonl").open("a") as ledger:
-            print(json.dumps(dict(short=short, endpoint=ep, cluster=cluster, zcl=payload.hex())), file=ledger)
+            # The checks read this file as it grows, and a write over two pages
+            # shows in two parts. So no line crosses a page: one that leaves too
+            # little room for the next is padded to the end of its page.
+            line = json.dumps(dict(short=short, endpoint=ep, cluster=cluster, zcl=payload.hex()))
+            room = 4096 - (ledger.tell() + len(line) + 1) % 4096
+            print(line + " " * (room if room < 1024 else 0), file=ledger)
         if short==30 and cluster==0x0b04 and control & 3==0 and cmd==0:
             from dc_meter_fixtures import read
             return read(self,short,ep,cluster,seq,body)

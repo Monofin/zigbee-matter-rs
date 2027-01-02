@@ -89,6 +89,28 @@ def _order(v):
     return (0, v, "") if isinstance(v, int) and not isinstance(v, bool) else (1, 0, json.dumps(v, sort_keys=True))
 
 
+def configured(surface):
+    """Name bridged endpoints by their configured number.
+
+    The node gives every endpoint a number of its own, in the order they are first
+    exposed. The end of a bridged endpoint's UniqueID is its configured one, in hex.
+    """
+    names = {}
+    for ep, clusters in surface.items():
+        unique = clusters.get(f"0x{BRIDGED:04x}", {}).get("0x0012")
+        if isinstance(unique, str) and (found := re.search(r"-([0-9a-f]+)$", unique)):
+            names[ep] = str(int(found[1], 16))
+    assert len(set(names.values())) == len(names), names
+    out = {}
+    for ep, clusters in surface.items():
+        parts = clusters.get(f"0x{DESCRIPTOR:04x}", {})
+        if isinstance(parts.get("0x0003"), list):
+            parts["0x0003"] = [int(names.get(str(p), p)) for p in parts["0x0003"]]
+        out[names.get(ep, ep)] = clusters
+    assert len(out) == len(surface), "a configured number is also the node's"
+    return out
+
+
 def finish(surface):
     """Normalise a snapshot (idempotent, so it also upgrades older candidate files).
 
@@ -143,7 +165,7 @@ async def snapshot(ctrl, node, secrets=()):
         for _, cl, at in paths:
             value = data.get(cl, {}).get(at, "<absent>")
             gate.setdefault(f"{ep}", {}).setdefault(f"0x{cl:04x}", {})[f"0x{at:04x}"] = canonical(value, secrets)
-    return finish(gate)
+    return finish(configured(gate))
 
 
 def dumps(value):

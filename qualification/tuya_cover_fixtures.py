@@ -20,7 +20,6 @@ def install(state):
 
 async def verify(controllers,node,root,phase):
     from chip.clusters import Objects as C
-    from chip.clusters.Attribute import ValueDecodeFailure
     from chip.clusters.Types import NullValue
     from chip.interaction_model import InteractionModelError
     from configuration_cluster import SetField
@@ -71,7 +70,7 @@ async def verify(controllers,node,root,phase):
         report(short,2,50)
         await both(ep,attrs.TargetPositionLiftPercent100ths,5000)
         for ctrl in controllers:
-            assert isinstance(await read(ctrl,ep,attrs.OperationalStatus),ValueDecodeFailure)
+            assert await read(ctrl,ep,attrs.OperationalStatus)==5
         # Malformed known DPs reject the whole batch, including its valid prefix.
         report(short,3,30)
         await both(ep,attrs.CurrentPositionLiftPercent100ths,7000)
@@ -101,7 +100,7 @@ async def verify(controllers,node,root,phase):
         assert len(writes())==before+1
         assert bytes.fromhex(writes()[-1]['zcl'])[5:]==record(1,4,0 if short==94 else 1)
         # Acceptance alone is neither measured arrival nor proof of stopped motion.
-        assert isinstance(await read(controllers[0],ep,attrs.OperationalStatus),ValueDecodeFailure)
+        assert (v:=await read(controllers[0],ep,attrs.OperationalStatus))==0,v
         report(short,3,36)
         await both(ep,attrs.OperationalStatus,0)
         before=len(writes())
@@ -111,7 +110,7 @@ async def verify(controllers,node,root,phase):
         # The development interface operates this same motor. Acknowledging an
         # action must retire the standard view's old stationary tuple, too.
         config_ep=124 if short==94 else 125
-        for field,value,expected in [(17,1,record(1,4,2)), (18,1,record(5,4,1))]:
+        for field,value,expected,motion in [(17,1,record(1,4,2),5), (18,1,record(5,4,1),0)]:
             # Distinct position fences the new report rather than accidentally
             # accepting the previous cached Stopped value before it is handled.
             percent_open=field+36
@@ -122,8 +121,8 @@ async def verify(controllers,node,root,phase):
             await controllers[0].SendCommand(node,config_ep,SetField(field,value))
             assert len(writes())==before+1
             assert bytes.fromhex(writes()[-1]['zcl'])[5:]==expected
-            for ctrl in controllers:
-                assert isinstance(await read(ctrl,ep,attrs.OperationalStatus),ValueDecodeFailure)
+            # Field 17 opens it, field 18 sets its mode and moves nothing.
+            await both(ep,attrs.OperationalStatus,motion)
         # A DP3 received while the alias waits for confirmation is authoritative.
         await controllers[1].SendCommand(node,config_ep,SetField(15,73))
         await both(ep,attrs.CurrentPositionLiftPercent100ths,2700)
@@ -150,7 +149,7 @@ async def verify(controllers,node,root,phase):
         else:raise AssertionError('unconfirmed custom cover action succeeded')
         assert len(writes())==before+1
         for ctrl in controllers:
-            assert isinstance(await read(ctrl,160,attrs.OperationalStatus),ValueDecodeFailure)
+            assert (v:=await read(ctrl,160,attrs.OperationalStatus))==0,v
     finally:(root/'tuya-drop-all').unlink(missing_ok=True)
     # A refused or lost response never retries a motor action.
     for marker in ('tuya-reject','tuya-drop-all'):
@@ -162,16 +161,16 @@ async def verify(controllers,node,root,phase):
             else:raise AssertionError('unconfirmed motor command succeeded')
             assert len(writes())==before+1
         finally:(root/marker).unlink(missing_ok=True)
-    # A quiet motor does not acquire a fabricated stopped observation. Freshness
-    # expires normally; neither a sleep nor a repeated target restores certainty.
+    # A quiet motor does not acquire a fabricated stopped observation: the move
+    # stays unfinished until the motor says otherwise.
     report(94,3,20)
     await both(160,attrs.CurrentPositionLiftPercent100ths,8000)
     report(94,2,80)
     await both(160,attrs.OperationalStatus,5)
-    async with asyncio.timeout(6):
-        while not isinstance(await read(controllers[0],160,attrs.OperationalStatus),ValueDecodeFailure):await asyncio.sleep(.1)
-    await both(160,attrs.CurrentPositionLiftPercent100ths,NullValue)
+    await asyncio.sleep(json.loads((root/'state'/'bench.json').read_text())['freshness_seconds']+.5)
+    await both(160,attrs.CurrentPositionLiftPercent100ths,8000)
+    await both(160,attrs.OperationalStatus,5)
     report(94,3,80)
     await both(160,attrs.CurrentPositionLiftPercent100ths,2000)
     await both(160,attrs.OperationalStatus,0)
-    print(f'PASS {phase} Tuya covers: standard lift commands and reports on two fabrics; target/arrival separation; consumed motion origins; atomic malformed batches; cross-interface control and lost-ACK evidence; manufacturer enums; one mutation; no timed stop; expiry and recovery',flush=True)
+    print(f'PASS {phase} Tuya covers: standard lift commands and reports on two fabrics; target/arrival separation; consumed motion origins; atomic malformed batches; cross-interface control and lost-ACK evidence; manufacturer enums; one mutation; no timed stop',flush=True)

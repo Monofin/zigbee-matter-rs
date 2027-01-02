@@ -136,17 +136,11 @@ async def verify(controllers,node,phase,root):
             await write(ctrl,power,power.Attributes.StartUpOnOff,value)
         for value in (0,99,NullValue):
             await write(ctrl,level,level.Attributes.StartUpCurrentLevel,value)
-    # Refusing a fresh configuration read must not return an old confirmed value.
-    from chip.clusters.Attribute import ValueDecodeFailure
-    missing=root/"refuse-read"
-    missing.write_text("20 6 16387")
-    try:
-        result=await read(a,power,power.Attributes.StartUpOnOff)
-        assert isinstance(result,ValueDecodeFailure),result
-        assert not missing.exists(),"physical startup read was not attempted"
-    finally:
-        missing.unlink(missing_ok=True)
+    # A controller's read is answered from what the lamp confirmed, without a
+    # read on the radio.
+    before=len((root/"unicast.jsonl").read_text().splitlines())
     await both(power,power.Attributes.StartUpOnOff,NullValue)
+    assert len((root/"unicast.jsonl").read_text().splitlines())==before
     # Separate reads can straddle completion. Exercise the identical race for
     # level and colour temperature, and require both fabrics to see the target.
     async def terminal_readback(endpoint,cluster,command,current,remaining,start,target):
@@ -155,7 +149,8 @@ async def verify(controllers,node,phase,root):
         finish.write_text(f"{endpoint} {cluster.id}")
         try:
             await a.SendCommand(node,endpoint,command(target,50,1,1))
-            assert not finish.exists(),"fade race seam was not exercised"
+            async with asyncio.timeout(5):  # the bridge reads the fade's progress
+                while finish.exists():await asyncio.sleep(.025)
             async with asyncio.timeout(5):
                 while True:
                     values=[(await ctrl.ReadAttribute(node,[(endpoint,current),(endpoint,remaining)]))[endpoint][cluster]

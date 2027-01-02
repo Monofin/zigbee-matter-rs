@@ -33,7 +33,10 @@ def install(state):
         dict(event="target", ieee=ieee, short=ep, identity_source="announcement"),
         dict(event="active_endpoints", sequence=1, endpoints=[1]),
         dict(event="simple_descriptor", sequence=2, endpoint=1, descriptor=dict(profile=0x0104,
-             device=0x0051, version=0, servers=[6,0x0b04,0x0702], clients=[])),dict(event="finished"),
+             device=0x0051, version=0, servers=[6,0x0b04,0x0702], clients=[])),
+        # A plug-in unit needs a typed OnOff the bridge can follow.
+        dict(event="attribute", sequence=3, endpoint=1, cluster=6, attribute=0, result="value", data_type=0x10, bytes=[0]),
+        dict(event="finished"),
     ]
     (state / name).write_text("".join(json.dumps(dict(unix_ms=0, **r)) + "\n" for r in records))
     for kind in ({"cumulative_imported_energy":dict(minimum=0, maximum=1<<60, fixed_max=210)},

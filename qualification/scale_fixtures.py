@@ -27,6 +27,7 @@ def install(state):
         ieee = f"5ca1e0000000{i:04x}"
         kind = ("temperature", "humidity")[i % 2]
         config["sources"].append(dict(ieee=ieee, endpoint=1, matter_endpoint=FIRST + i, kind=kind))
+        config["endpoint_labels"][str(FIRST + i)] = f"Sensor {i}"
     path.write_text(json.dumps(config))
 
 
@@ -43,10 +44,13 @@ async def verify(controllers, node, root, phase):
     basic = C.BridgedDeviceBasicInformation
     for n, ctrl in enumerate(controllers):
         started = time.monotonic()
+        await ctrl.number(node, synthetic[0])  # learn the endpoint numbers
         parts = (await ctrl.ReadAttribute(node, [(0, C.Descriptor.Attributes.PartsList)]))[0][C.Descriptor][C.Descriptor.Attributes.PartsList]
         assert configured <= set(parts), sorted(configured - set(parts))[:10]
         labels = await ctrl.ReadAttribute(node, [basic.Attributes.NodeLabel])
-        assert configured <= set(labels), sorted(configured - set(labels))[:10]
+        # Only an endpoint with a configured name has the attribute.
+        named = {int(ep) for ep in config["endpoint_labels"]}
+        assert named == set(labels) - {0}, sorted(named ^ (set(labels) - {0}))[:10]
         serials = await ctrl.ReadAttribute(node, [basic.Attributes.SerialNumber])
         by_ep = {}
         for s in config["sources"]:
@@ -83,7 +87,9 @@ async def verify(controllers, node, root, phase):
             if path.Path.EndpointId == 50:
                 loop.call_soon_threadsafe(seen.set)
         subs[0].SetAttributeUpdateCallback(update)
-        body = bytes([0x18, 1, 0x0a, 0, 0, 0x29]) + (1999).to_bytes(2, "little")
+        # The last reading survives the restart, so the check after it needs another.
+        reading = 1999 if phase == "scale-only" else 2099
+        body = bytes([0x18, 1, 0x0a, 0, 0, 0x29]) + reading.to_bytes(2, "little")
         (root / "reports").write_text(f"zcl 50 1026 {body.hex()}\n")
         async with asyncio.timeout(10):
             await seen.wait()

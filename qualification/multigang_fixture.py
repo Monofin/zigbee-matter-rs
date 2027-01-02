@@ -17,6 +17,8 @@ def install(state):
         for ep in endpoints:
             records.append(dict(event="simple_descriptor", sequence=2, endpoint=ep, descriptor=dict(
                 profile=260, device=0x0051, version=0, servers=[6], clients=[])))
+            records.append(dict(event="attribute", sequence=3, endpoint=ep, cluster=6, attribute=0,
+                                result="value", data_type=0x10, bytes=[0]))
         records.append(dict(event="finished"))
         (state / name).write_text("".join(json.dumps(dict(unix_ms=0, **r))+"\n" for r in records))
         for matter_ep, (owner, ep) in PEERS.items():

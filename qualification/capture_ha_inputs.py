@@ -86,43 +86,47 @@ async def capture(controller, node, root, phase):
             f"zcl 24 256 {zcl({2:(0x18,1)})}\n",
         ])
         (root/"reports").write_text("".join(report_lines))
-        async with asyncio.timeout(3):
-            while True:
-                response = await controller.ReadAttribute(node, paths)
-                expected = [
-                    (112, C.BooleanStateConfiguration, C.BooleanStateConfiguration.Attributes.CurrentSensitivityLevel, 7 if changed else 3),
-                    (112, C.OccupancySensing, C.OccupancySensing.Attributes.HoldTime, 40 if changed else 30),
-                    (110, C.PowerSource, C.PowerSource.Attributes.BatPercentRemaining, 174 if changed else 176),
-                    (102, C.ElectricalPowerMeasurement, C.ElectricalPowerMeasurement.Attributes.Voltage, 229900 if changed else 230100),
-                    (140, C.ModeSelect, C.ModeSelect.Attributes.CurrentMode, int(changed)),
-                    (141, C.ModeSelect, C.ModeSelect.Attributes.CurrentMode, 1 if changed else 2),
-                    (142, C.ModeSelect, C.ModeSelect.Attributes.CurrentMode, int(changed)),
-                    (143, C.ModeSelect, C.ModeSelect.Attributes.CurrentMode, int(changed)),
-                    (160, C.WindowCovering, C.WindowCovering.Attributes.CurrentPositionLiftPercent100ths, 2000 if changed else 8000),
-                    (160, C.WindowCovering, C.WindowCovering.Attributes.OperationalStatus, 0),
-                    (170,C.OnOff,C.OnOff.Attributes.OnOff,changed),
-                    (170,C.ColorControl,C.ColorControl.Attributes.ColorMode,int(changed)),
-                    (170,C.ColorControl,C.ColorControl.Attributes.CurrentHue,64 if changed else 127),
-                    (170,C.LevelControl,C.LevelControl.Attributes.CurrentLevel,200 if changed else 128),
-                    (180,C.WindowCovering,C.WindowCovering.Attributes.CurrentPositionLiftPercent100ths,7500 if changed else 2500),
-                    (180,C.WindowCovering,C.WindowCovering.Attributes.CurrentPositionTiltPercent100ths,6000 if changed else 4000),
-                    (180,C.WindowCovering,C.WindowCovering.Attributes.OperationalStatus,0),
-                    (180,C.WindowCovering,C.WindowCovering.Attributes.ConfigStatus,0x18 if changed else 0x19),
-                    (180,C.WindowCovering,C.WindowCovering.Attributes.Mode,9 if changed else 8),
-                    (190,C.Thermostat,C.Thermostat.Attributes.OccupiedCoolingSetpoint,2450 if changed else 2350),
-                    (191,C.Thermostat,C.Thermostat.Attributes.SystemMode,1),
-                    (191,C.Thermostat,C.Thermostat.Attributes.OccupiedHeatingSetpoint,2100 if changed else 2000),
-                    (191,C.Thermostat,C.Thermostat.Attributes.ThermostatRunningState,2 if changed else 1),
-                    (191,C.Thermostat,C.Thermostat.Attributes.LocalTemperatureCalibration,-10 if changed else -5),
-                    (191,C.Thermostat,C.Thermostat.Attributes.PIHeatingDemand,60 if changed else 40),
-                    (192,C.Thermostat,C.Thermostat.Attributes.OccupiedHeatingSetpoint,2100 if changed else 2000),
-                    (193,C.FanControl,C.FanControl.Attributes.FanMode,1 if changed else 3),
-                    *((ep,C.OccupancySensing,C.OccupancySensing.Attributes.Occupancy,int(not changed))
-                      for ep in (520,521,522)),
-                ]
-                if all(response[ep][cluster].get(attr) == value for ep, cluster, attr, value in expected):
-                    break
-                await asyncio.sleep(.025)
+        deadline = asyncio.get_running_loop().time() + 3
+        while True:
+            response = await controller.ReadAttribute(node, paths)
+            expected = [
+                (112, C.BooleanStateConfiguration, C.BooleanStateConfiguration.Attributes.CurrentSensitivityLevel, 7 if changed else 3),
+                (112, C.OccupancySensing, C.OccupancySensing.Attributes.HoldTime, 40 if changed else 30),
+                (110, C.PowerSource, C.PowerSource.Attributes.BatPercentRemaining, 174 if changed else 176),
+                (102, C.ElectricalPowerMeasurement, C.ElectricalPowerMeasurement.Attributes.Voltage, 229900 if changed else 230100),
+                (140, C.ModeSelect, C.ModeSelect.Attributes.CurrentMode, int(changed)),
+                (141, C.ModeSelect, C.ModeSelect.Attributes.CurrentMode, 1 if changed else 2),
+                (142, C.ModeSelect, C.ModeSelect.Attributes.CurrentMode, int(changed)),
+                (143, C.ModeSelect, C.ModeSelect.Attributes.CurrentMode, int(changed)),
+                (160, C.WindowCovering, C.WindowCovering.Attributes.CurrentPositionLiftPercent100ths, 2000 if changed else 8000),
+                (160, C.WindowCovering, C.WindowCovering.Attributes.OperationalStatus, 0),
+                (170,C.OnOff,C.OnOff.Attributes.OnOff,changed),
+                (170,C.ColorControl,C.ColorControl.Attributes.ColorMode,int(changed)),
+                (170,C.ColorControl,C.ColorControl.Attributes.CurrentHue,64 if changed else 127),
+                (170,C.LevelControl,C.LevelControl.Attributes.CurrentLevel,200 if changed else 128),
+                (180,C.WindowCovering,C.WindowCovering.Attributes.CurrentPositionLiftPercent100ths,7500 if changed else 2500),
+                (180,C.WindowCovering,C.WindowCovering.Attributes.CurrentPositionTiltPercent100ths,6000 if changed else 4000),
+                (180,C.WindowCovering,C.WindowCovering.Attributes.OperationalStatus,0),
+                (180,C.WindowCovering,C.WindowCovering.Attributes.ConfigStatus,0x1C if changed else 0x19),
+                (180,C.WindowCovering,C.WindowCovering.Attributes.Mode,9 if changed else 8),
+                (190,C.Thermostat,C.Thermostat.Attributes.OccupiedCoolingSetpoint,2450 if changed else 2350),
+                (191,C.Thermostat,C.Thermostat.Attributes.SystemMode,1),
+                (191,C.Thermostat,C.Thermostat.Attributes.OccupiedHeatingSetpoint,2100 if changed else 2000),
+                (191,C.Thermostat,C.Thermostat.Attributes.ThermostatRunningState,2 if changed else 1),
+                (191,C.Thermostat,C.Thermostat.Attributes.LocalTemperatureCalibration,-10 if changed else -5),
+                (192,C.Thermostat,C.Thermostat.Attributes.OccupiedHeatingSetpoint,2100 if changed else 2000),
+                (193,C.FanControl,C.FanControl.Attributes.FanMode,1 if changed else 3),
+                *((ep,C.OccupancySensing,C.OccupancySensing.Attributes.Occupancy,int(not changed))
+                  for ep in (520,521,522)),
+            ]
+            differ = [(ep, attr, response[ep][cluster].get(attr), value)
+                      for ep, cluster, attr, value in expected
+                      if response[ep][cluster].get(attr) != value]
+            if not differ:
+                break
+            if asyncio.get_running_loop().time() > deadline:
+                raise AssertionError(f"reported values not served: {differ}")
+            await asyncio.sleep(.025)
         attributes = {}
         for ep, clusters in response.items():
             for cluster, values in clusters.items():

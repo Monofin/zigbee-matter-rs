@@ -42,11 +42,12 @@ async def verify(controllers, node, phase, root):
         fabric = (await ctrl.ReadAttribute(node, [(0, C.OperationalCredentials.Attributes.CurrentFabricIndex)]))[0][C.OperationalCredentials][C.OperationalCredentials.Attributes.CurrentFabricIndex]
         # Public test vectors from Project CHIP TestGroupData.h (Apache-2.0),
         # matching InitGroupTestingData's group 0x101/keyset 0x1a1. Fabric-specific
-        # key derivation must still isolate equal group IDs and epoch keys.
+        # key derivation must still isolate equal group IDs and epoch keys. A node
+        # with Groupcast takes two epoch keys (Core 11.2.5.4): the later two.
         key = keys.Structs.GroupKeySetStruct(groupKeySetID=0x1a1, groupKeySecurityPolicy=0,
-              epochKey0=bytes(range(0xa0, 0xb0)), epochStartTime0=1110000,
-              epochKey1=bytes(range(0xb0, 0xc0)), epochStartTime1=1110001,
-              epochKey2=bytes(range(0xc0, 0xd0)), epochStartTime2=1110002)
+              epochKey0=bytes(range(0xb0, 0xc0)), epochStartTime0=1110001,
+              epochKey1=bytes(range(0xc0, 0xd0)), epochStartTime1=1110002,
+              epochKey2=NullValue, epochStartTime2=NullValue)
         await ctrl.SendCommand(node, 0, keys.Commands.KeySetWrite(key))
         mapping = (await ctrl.ReadAttribute(node, [(0, keys.Attributes.GroupKeyMap)]))[0][keys][keys.Attributes.GroupKeyMap]
         mapping = [row for row in mapping if row.groupId != GROUP]
