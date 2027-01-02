@@ -54,11 +54,11 @@ Interview readings establish capabilities, not current values. Values start unkn
 
 ## Evidence and qualification
 
-The pinned Matter Power Source IDL defines battery percentage in half-percent units and requires replacement semantics. Zigbee ZCL Power Configuration supplies the typed voltage, percentage, cell and alarm attributes. Reference implementations used to cross-check the wire definitions:
+The Matter Power Source cluster defines battery percentage in half-percent units and requires replacement semantics. Zigbee ZCL Power Configuration supplies the typed voltage, percentage, cell and alarm attributes. Reference implementations used to cross-check the wire definitions:
 
 - [CSA Matter 1.1 Core specification, Power Source](https://csa-iot.org/wp-content/uploads/2023/05/22-27349-002_matter-1-1-core-specification.pdf#page=615)
 - [zigpy Power Configuration definitions](https://github.com/zigpy/zigpy/blob/dev/zigpy/zcl/clusters/general.py)
-- pinned `rs-matter` Power Source IDL and generated handler contract in Cargo.lock.
+- the Power Source cluster of Weft (`weft-node`), at the revision in Cargo.lock.
 
 The deterministic qualification fixture uses synthetic, typed AA/AAA/C/D and CR2/CR123A evidence and real Matter reads/subscriptions through two controller fabrics. It is a protocol qualification, not a physical battery discharge test. A hardware battery device has not been tested in this change.
 

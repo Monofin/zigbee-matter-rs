@@ -1,5 +1,12 @@
 # Legacy Tuya covers through Window Covering
 
+> **Results from the earlier Matter stack.** The bridge moved to
+> [Weft](https://github.com/Monofin/weft) on 19 December 2026. The native
+> two-fabric runs recorded here were made before that, and the suite does not
+> run against the current bridge ([why](../README.md#qualifying-a-migration)).
+> They still describe the Zigbee side; they are not evidence for the current
+> Matter side.
+
 The reviewed `_TZE200_rddyvrci` and `_TZE200_cowvfni3` profiles support a
 position-aware lift projection, with the installation's physical cover type in
 the manifest. The shared device library still selects the exact manufacturer and
@@ -68,11 +75,12 @@ cover without Mode or ConfigStatus. Its unknown-state behavior is a limitation:
 omitting OperationalStatus prevents discovery, while providing raw `None` makes
 its client parser substitute zero (Stopped), including after Opening. The
 offline `qualification/ha_tuya_unknown.py` harness checks these explicit variants
-using the installed discovery and entity classes. Our bridge returns a Matter
-read error when motion is unknown, not a fabricated zero or a null value; the
-live Matter server's handling of that error is not established by this harness.
+using the installed discovery and entity classes. The
+bridge on Weft always serves OperationalStatus: when the motion is unknown, the
+Matter node works it out from the target and the current position. Those variants
+therefore describe the earlier Matter stack.
 
-Before an arrival observation, motion is explicitly unknown. Apple Home's
-handling of initially unknown mandatory attributes and these physical motors'
+Before an arrival observation, the current position is null. Apple Home's
+handling of an initially unknown position and these physical motors'
 report behavior still need a real-controller/device trial. This is not a claim
 of complete Window Covering conformance or a verified Apple Home migration.

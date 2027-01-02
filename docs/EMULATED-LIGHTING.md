@@ -11,8 +11,10 @@ Lighting commands. Some GLEDOPTO lamps list no commands at all.
 The bridge provides the services the interview did not establish, on every
 light and outlet, so each one meets its Matter device type. Nothing needs to be
 configured; the `"emulate_lighting"` setting older configurations carry is
-accepted and has no effect. Only a device with no typed OnOff value at all is
-refused, because the bridge could not follow its state.
+accepted and has no effect. A device with no typed OnOff value at all is
+refused, because the bridge could not follow its state. The services are not
+provided for an outlet controlled through Tuya datapoints, so
+[those outlets are refused too](TUYA-DATAPOINTS.md#not-served-on-weft).
 
 The services are judged in three groups, so the lamp keeps any group it has:
 

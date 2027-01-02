@@ -3,7 +3,7 @@
 #
 # Covers the "Linux tests" and "Dependency policy" jobs in
 # .github/workflows/ci.yml: the qualification tests, the workspace tests and
-# cargo-deny. rs-matter comes from the Monofin/rs-matter fork, whose own
+# cargo-deny. Weft, the Matter stack, comes from Monofin/weft, whose own
 # tests run there. It leaves out the release build and the
 # container image, which rarely fail on their own and take much longer.
 #

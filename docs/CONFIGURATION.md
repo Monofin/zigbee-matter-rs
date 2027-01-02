@@ -12,10 +12,11 @@ Run [the example generator](../examples/init_temperature.py) once as shown in th
 | `max_children`, `tx_power_dbm` | Optional. Supply the existing coordinator’s direct-child limit and transmit power when resuming an installation. The coordinator checks the adapter readback. |
 | `channel`, `pan`, `extended_pan` | Use the channel (11–26), numeric PAN ID and eight extended PAN bytes **in adapter order** from the existing coordinator. JSON numbers are decimal. Startup checks these against the resumed network. |
 | `sources[].ieee`, `endpoint` | The paired sensor's IEEE address as a hex string without a prefix, and the Zigbee endpoint that serves the Temperature Measurement cluster. |
-| `sources[].matter_endpoint`, `kind` | The sample exposes a `temperature` at Matter endpoint 2. Choose a stable endpoint in 2–65534. The bridge uses 0 and 1 for its own endpoints. |
+| `sources[].matter_endpoint`, `kind` | The sample exposes a `temperature` at Matter endpoint 2. Choose a stable number in 2–65534. It names the device in every command and document here. The Matter node gives each one an endpoint number of its own, which controllers see and which stays the same across restarts. The startup line `Matter endpoints (bridge -> node)` shows both. |
 | `freshness_seconds` | The expected maximum observation age in seconds (1–86400). Allow for the sensor’s reporting interval. |
 | `instance_id`, `matter_port` | Keep the generated 32-digit hex identity across upgrades. The default example uses UDP 5540. Allocate a separate free port per instance. |
-| `passcode`, `discriminator` | The private Matter setup PIN and 12-bit discriminator. The generator chooses them for each instance. Use these to generate the first controller's onboarding payload. |
+| `passcode`, `discriminator` | The private Matter setup PIN and 12-bit discriminator. The generator chooses them for each instance. Use these to generate the first controller's onboarding payload. They are fixed at the [first start](#identity-fixed-at-the-first-start). |
+| `unicast_window` | Optional, 1–255, default 32. How many Zigbee commands may be on the air at once. The bridge also keeps within three quarters of what the adapter can hold. |
 
 Use a paired device's stable IEEE identity even when its short address changes. Add another object to `sources` for each additional physical function. Some functions (including dimmable lights and thermostats) require a completed interview, and some meters require calibration. The [device table](../README.md#device-ports) links each family to its requirements. The optional `services` and `service_interviews` fields configure the [Time and Tuya services](PROTOCOL-SERVICES.md).
 
@@ -82,7 +83,7 @@ Pair a new or factory-reset device while the bridge keeps running:
 docker compose exec matter zigbee-matter --pair /state
 ```
 
-The running bridge opens joining for the Zigbee permit-join window (180 s), on the coordinator and on every router, and prints its progress. Put the device into pairing mode during this window. Once a newly admitted device announces itself, joining closes and the bridge interviews that device, configures its reporting and bindings, and writes an `interview-v1-*.jsonl` record. Every other device keeps working: reports that arrive during the interview are processed straight after it, and Matter commands wait for it. The command succeeds when it prints a `PAIRED` line. A device already in the manifest (same IEEE) keeps its Matter endpoints and works at once; point its `interview` fields at the new record when convenient. A device that is new to the manifest needs the inventory steps below and a restart. Only one session runs at a time; the socket `pairing.sock` in the private state directory is reachable only by the directory's owner.
+The running bridge opens joining for the Zigbee permit-join window (180 s), on the coordinator and on every router, and prints its progress. Put the device into pairing mode during this window. Once a newly admitted device announces itself, joining closes and the bridge interviews that device, configures its reporting and bindings, and writes an `interview-v1-*.jsonl` record. Every other device keeps working: reports that arrive during the interview are processed straight after it, and Matter commands wait for it. The command succeeds when it prints a `PAIRED` line. A device already in the manifest (same IEEE) keeps its Matter endpoints and works at once; point its `interview` fields at the new record when convenient. Add a device that is new to the manifest with the [inventory commands](INVENTORY.md), which also take effect while the bridge runs. Only one session runs at a time; the socket `pairing.sock` in the private state directory is reachable only by the directory's owner.
 
 Without a running bridge, stop the instance, perform one admission interview, then resume it.
 
@@ -95,25 +96,36 @@ Put the new device into pairing mode during this window. A completed interview c
 
 ## Commissioning
 
-Bring up the bridge and use a Matter controller on the same IPv6 LAN. Generate an onboarding payload locally using the instance passcode and discriminator, development vendor ID `0xfff1`, product ID `0x8001`, standard commissioning flow and IP discovery. The pinned rs-matter source provides [the onboard command and its options](https://github.com/project-chip/rs-matter/blob/caeeff5835ed31af12b36da3146ac55c751535c8/xtask/src/onboard.rs). Treat its manual pairing code and QR as private. After the first controller commissions the bridge, use that controller's sharing flow to add another fabric.
+Bring up the bridge and use a Matter controller on the same IPv6 LAN. Generate an onboarding payload locally using the instance passcode and discriminator, development vendor ID `0xfff1`, product ID `0x8001`, standard commissioning flow and IP discovery. Weft, the bridge's Matter stack, has an example program that prints it. Treat the manual pairing code and QR as private. After the first controller commissions the bridge, use that controller's sharing flow to add another fabric.
 
-For example, in a checkout of rs-matter revision `caeeff5835ed31af12b36da3146ac55c751535c8`, set `MATTER_STATE` to the same private directory and run the command below. It requires Cargo and jq. Enter the displayed manual pairing code in the controller or scan the QR.
+Set `MATTER_STATE` to the same private directory and run the commands below. They need Git, Cargo and jq. The arguments are the vendor ID, product ID, commissioning flow (0, standard), discovery capabilities (4, on the IP network), discriminator and passcode.
 
 ```sh
-cargo xtask onboard --passcode "$(jq -r .passcode "$MATTER_STATE/bench.json")" \
-  --discriminator "$(jq -r .discriminator "$MATTER_STATE/bench.json")" \
-  --vid 0xfff1 --pid 0x8001 --caps ip --qr unicode
+git clone https://github.com/Monofin/weft.git
+cd weft
+cargo run -p weft-onboarding --example onboarding_codes -- 0xfff1 0x8001 0 4 \
+  "$(jq -r .discriminator "$MATTER_STATE/bench.json")" \
+  "$(jq -r .passcode "$MATTER_STATE/bench.json")"
 ```
+
+The first line is the QR code's text, starting `MT:`. The second is the manual pairing code to type in the controller. To scan instead, turn the first line into a QR code on your own computer, for example with `qrencode -t ansiutf8`.
+
+### Identity fixed at the first start
+
+At its first start the bridge writes the Matter node's factory data to `fabrics/weft/factory.tlv`: the passcode, discriminator, bridge name and serial number (from `instance_id`), with the test attestation credentials. Later starts read that file, so changing those fields in `bench.json` afterwards changes nothing that controllers see. To start over with new values, stop the bridge and move the whole `fabrics/weft` directory away. Every controller must then commission the bridge again.
+
+Files named `fabrics/k_*` come from the Matter stack used before December 2026. The bridge no longer reads them, and controllers commissioned then have to commission it again.
 
 ## Statistics and logging
 
 The bridge measures every delivery while it runs, per Matter controller and per Zigbee device:
 
 - Matter ack: from the first transmission of a message to a controller until it acknowledges, with any resends, or until the bridge gives up.
-- Update wait: how long a state change waited before its report to a controller started, and what held it longest: an earlier report to the same controller still in flight, the subscription's minimum interval, the retry back-off after a failed report, or the reporters (no gate).
-- Update ack: from the start of a report until the controller acknowledges it.
 - Zigbee delivery: from sending a frame to a device until the network confirms delivery (or the device answers, if that comes first), or fails to.
 - Command: from taking up a controller's command until the device confirms the new state, or the command fails.
+- Send slot wait: how long a frame to a Zigbee device waited for one of the `unicast_window` slots, for the radio as a whole.
+
+Digests stored before December 2026 can also hold "update wait" and "update ack", which the bridge no longer measures.
 
 Latencies are skewed, so each hour is summarised by count, geometric mean and geometric standard deviation (a factor: about two thirds of values lie within mean ÷ factor and mean × factor), the fastest and slowest with their times, failures and resends. The five worst events of each measure are kept whole. At the end of each UTC hour the digest is logged (target `stats`) and appended to `stats-digest.jsonl` in the state directory, which rolls over at 256 MB and keeps one predecessor: about two years for a house of some 20 controllers and 120 devices.
 
@@ -125,11 +137,21 @@ docker compose exec matter zigbee-matter --matter-stats --history 48 /state     
 A Matter message that needed a resend or was never acknowledged is also logged at once (target `latency`). Module log levels can change while the bridge runs, and go back with `default`:
 
 ```sh
-docker compose exec matter zigbee-matter --log rs_matter_im=debug /state
-docker compose exec matter zigbee-matter --log rs_matter_im=default /state
+docker compose exec matter zigbee-matter --log weft_node=debug /state
+docker compose exec matter zigbee-matter --log weft_node=default /state
 ```
 
 Cap the container's own logs with the json-file driver's `max-size` and `max-file` options; the house pilot keeps 8 files of 128 MB.
+
+## The mesh table
+
+`--mesh` prints what a running bridge knows about the Zigbee mesh, from its own
+records and the adapter's tables. It sends nothing over the air. With `--crawl` it
+first asks every known router for its tables, one at a time.
+
+```sh
+docker compose exec matter zigbee-matter --mesh /state
+```
 
 ## Device firmware
 
@@ -150,7 +172,14 @@ docker run --rm --network none --read-only --user "$MATTER_UID:$MATTER_GID" \
   "$MATTER_IMAGE" --check-restore /state
 ```
 
-The check takes shared locks and validates every active endpoint against the identity ledger. It checks IAS allocations against the configured network and decodes Matter credentials, root settings, the saved clock, fan settings, endpoint labels and active scene tables. Startup reconciliation runs in memory so the backup stays read-only. The command reports the number of recovered fabrics. Compare the count to the controllers commissioned before backup. To prove that each controller still holds the matching credentials, reconnect each one and read an existing endpoint after the controlled restart.
+The check takes shared locks and validates every active endpoint against the identity ledger. It checks IAS allocations against the configured network, decodes the Matter node's factory data and saved state in `fabrics/weft`, and starts a node on them in memory, so the backup stays read-only.
+
+Two limits apply at present:
+
+- The `fabrics` directory in the copy must have mode 0700, or the check fails with `restored fabric directory must be private`. A bridge started from the container image creates it with mode 0755. Run `chmod 700 "$BACKUP/fabrics"` on the copy first.
+- The check refuses some endpoints that the bridge serves normally: an electrical meter on an endpoint of its own, Mode Select, door locks and pumps. A message such as `electrical sensor without a calibrated meter` for one of these does not mean that the backup is damaged. Use `--check-config` to validate the endpoints.
+
+The command reports the number of recovered fabrics. Compare the count to the controllers commissioned before backup. To prove that each controller still holds the matching credentials, reconnect each one and read an existing endpoint after the controlled restart.
 
 A migration from the Rust MQTT bridge can preserve the existing IAS zone numbers. Stop the previous radio owner and take its backup first. Run `zigbee-matter --import-ias /backup/ias-zones.redb /private/matter-state` against that quiescent source. This reserves existing IDs by IEEE address and endpoint. The running coordinator still verifies CIE identity, sensor type and membership before enrollment. A conflicting allocation aborts the whole import. Rollback uses the previous bridge and its own complete state directory.
 
@@ -160,4 +189,4 @@ A new instance advertises for commissioning for 15 minutes after its first start
 
 Set `endpoint_labels` in the manifest to an object such as `{"2":"Hall motion","3":"Kitchen socket"}`. Each key must be a configured Matter endpoint. Labels allow 32 UTF-8 bytes. Both fabrics see a controller's saved name, including an intentionally empty name. Controller interfaces can also maintain their own display names.
 
-Each bridged endpoint also publishes VendorName and ProductName from its source interview's Zigbee Basic manufacturer and model, cut to 32 bytes. Opaque Tuya manufacturer codes (`_TZ…`, `_TY…`) are shown as `Tuya`. Set the optional `bridge_name` (1 to 32 UTF-8 bytes) to name the bridge itself (root ProductName and commissioning name); it defaults to `Zigbee Matter Bridge`. Apple Home keeps the names it saw at pairing, so rename an existing accessory in the Home app or re-add the bridge to pick up new names.
+Each bridged endpoint also publishes VendorName and ProductName from its source interview's Zigbee Basic manufacturer and model, cut to 32 bytes. Opaque Tuya manufacturer codes (`_TZ…`, `_TY…`) are shown as `Tuya`. Set the optional `bridge_name` (1 to 32 UTF-8 bytes) to name the bridge itself (root ProductName and commissioning name); it defaults to `Zigbee Matter Bridge` and is [fixed at the first start](#identity-fixed-at-the-first-start). Apple Home keeps the names it saw at pairing, so rename an existing accessory in the Home app or re-add the bridge to pick up new names.

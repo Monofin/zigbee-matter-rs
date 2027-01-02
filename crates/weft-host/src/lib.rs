@@ -6,10 +6,9 @@
 //! task: the Matter and mDNS sockets, the node's timers, the device side's
 //! samples and gestures all wake the same loop.
 //!
-//! What this host serves so far: the measurement sensors, contact and leak
-//! detectors, occupancy, buttons, batteries, lights and outlets. A light's
-//! commands go to the device side as [`Request`]s, and the controller's
-//! response waits for the device. Other kinds are refused when served.
+//! It serves every [`Kind`] except `DeviceConfiguration`, which
+//! [`check_served`] refuses. A controller's commands go to the device side as
+//! [`Request`]s, and the controller is answered when the device side answers.
 mod commands;
 mod endpoints;
 mod net;

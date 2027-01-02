@@ -3,7 +3,9 @@
 Use the operator CLI to add reviewed functions to the Matter bridge, rename
 endpoints, change what feeds them, or retire them. It allocates stable endpoint
 IDs from the current manifest and saved identity ledger. Removed IDs remain
-reserved permanently, including when a device later returns.
+reserved permanently, including when a device later returns. These are the
+bridge's own IDs: the Matter node gives each one the endpoint number that
+controllers see, and logs both at startup.
 
 ## Live or offline
 
@@ -239,6 +241,7 @@ until you show the devices again or edit the file with the bridge stopped.
 ## What needs a restart
 
 Only `sources` and `endpoint_labels` change live. Everything else in
-`bench.json` (the radio port and network, commissioning codes, ports, the
-bridge name, protocol services and OTA settings) is read at start: edit it with
-the bridge stopped. The inventory commands never change those fields.
+`bench.json` (the radio port and network, ports, protocol services and OTA
+settings) is read at start: edit it with the bridge stopped. The commissioning
+codes, instance ID and bridge name are [fixed at the first
+start](CONFIGURATION.md#identity-fixed-at-the-first-start). The inventory commands never change those fields.

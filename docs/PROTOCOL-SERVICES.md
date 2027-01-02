@@ -1,5 +1,12 @@
 # Zigbee Time and Tuya services
 
+> **Results from the earlier Matter stack.** The bridge moved to
+> [Weft](https://github.com/Monofin/weft) on 19 December 2026. The native
+> two-fabric runs recorded here were made before that, and the suite does not
+> run against the current bridge ([why](../README.md#qualifying-a-migration)).
+> They still describe the Zigbee side; they are not evidence for the current
+> Matter side.
+
 `zigbee-services` is a transport-independent library. Its caller supplies a
 verified device profile, an incoming ZCL frame and one clock instant. It returns
 an optional reply and diagnostic observation; it owns no socket, timer, serial

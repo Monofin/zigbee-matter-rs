@@ -13,10 +13,9 @@
 //! Measures:
 //! - Matter ack: from the first transmission of a reliable message to a
 //!   controller until it acknowledged, with resends; or never acknowledged.
-//! - Update wait: how long a state change waited before its report to a
-//!   controller started, and what held it.
-//! - Update ack: from the start of a report until the controller acknowledged
-//!   its last chunk.
+//! - Update wait and update ack: how long a state change waited for its report
+//!   to a controller, and how long that report took. Weft does not give these,
+//!   so they appear only in digests stored by the bridge before it used Weft.
 //! - Zigbee delivery: from sending a frame to a device until the network
 //!   confirmed delivery (or the device answered, if that came first), or
 //!   failed to.
