@@ -5,8 +5,6 @@
 !src/**
 !crates/
 !crates/**
-!vendor/
-!vendor/**
 !LICENSE-*
 !THIRD-PARTY.md
 !notices/

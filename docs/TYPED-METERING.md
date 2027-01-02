@@ -1,5 +1,12 @@
 # Typed electrical metering
 
+> **Results from the earlier Matter stack.** The bridge moved to
+> [Weft](https://github.com/Monofin/weft) on 19 December 2026. The native
+> two-fabric runs recorded here were made before that, and the suite does not
+> run against the current bridge ([why](../README.md#qualifying-a-migration)).
+> They still describe the Zigbee side; they are not evidence for the current
+> Matter side.
+
 The standard metering path exposes separate measurements with explicit units
 and calibration. A quantity is never inferred from a different quantity: RMS
 voltage is not an instantaneous voltage measurement, reactive power is not

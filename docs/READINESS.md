@@ -1,5 +1,12 @@
 # Readiness and remaining coverage
 
+> **Results from the earlier Matter stack.** The bridge moved to
+> [Weft](https://github.com/Monofin/weft) on 19 December 2026. The native
+> two-fabric runs recorded here were made before that, and the suite does not
+> run against the current bridge ([why](../README.md#qualifying-a-migration)).
+> They still describe the Zigbee side; they are not evidence for the current
+> Matter side.
+
 The target is a reusable Zigbee backend and a reusable Matter frontend with a
 small typed translation layer. Neither an upstream catalogue match nor an
 advertised Matter attribute proves that a device works. Keep four separate
@@ -21,16 +28,17 @@ loss, every device quirk or controller UI behaviour.
 | Family | Implemented boundary | Remaining breadth |
 | --- | --- | --- |
 | Lights and outlets | Confirmed On/Off, Toggle once, level, HS/enhanced hue/XY/CT and dimmable sockets; required Lighting/Identify services verified from discovery | Weaker legacy command discovery, physical fade/effect qualification and device-specific power-on behaviours |
-| Groups and Scenes | Fabric-scoped group membership, 128 scene slots per endpoint, ordinary-HS capture, transition tracking and confirmed recall | Physical multicast/fade qualification and commissioning power interruption |
+| Groups and Scenes | Fabric-scoped group membership; 16 scene slots per endpoint, seven per fabric | Hue of ordinary-HS scenes; physical multicast/fade qualification and commissioning power interruption |
 | Environment and occupancy | Typed quantities, independent freshness/unknowns, composed environmental endpoints, interviewed occupancy technology and reviewed IAS, IKEA and Aqara PIR inputs | More hardware profiles; do not infer an occupancy technology from a model name |
 | Contact and leak | Typed IAS status; durable automatic enrollment and ownership reconciliation | Real sensor enrollment/rejoin qualification and broader IAS device classes |
 | Air measurements | Standard typed concentrations and reviewed PM2.5 units | Additional substances, manufacturer encodings, Air Quality summary semantics |
 | Covers | Position-aware lift, tilt and combined axes; quantized acknowledged targets, independent feedback and evidenced mode writes | Physical combined-axis qualification, device calibration procedures and wider product types |
-| Fans | All standard discrete sequences including Auto; confirmed mode and retained requested manual percentage | Actual speed in Auto, oscillation, direction and variable-speed hardware need additional evidence |
+| Fans | All standard discrete sequences including Auto; a requested percentage selects a mode, and the confirmed mode is shown | Actual speed in Auto, oscillation, direction and variable-speed hardware need additional evidence |
 | Thermostats | Standard heat/cool/Auto, occupied/unoccupied setpoints, bounds, calibration, relay/demand reports and constrained coupled writes | Schedules, valve telemetry, proprietary TRV controls and physical multi-step failure qualification |
 | Electrical metering | Six typed electrical quantities, independent A/B/C phases and imported/exported energy with correlated scales and instrument accuracy | Physical instrument/accuracy qualification and counter-reset semantics |
 | Battery | Evidenced AA/AAA/C/D/CR2/CR123A sources and reported-percentage sources with unspecified cells; independent measurements | Rechargeable and multiple-source products; replacement-needed information absent from the reviewed Tuya profile |
-| Reviewed Tuya datapoints | Soil, radar and socket standard projections; Mode Select settings, indicator light, battery, voltage, sensitivity and whole-second HoldTime; target/arrival-aware legacy cover controls | Physical/Apple Home qualification; cover mandatory readback and unknown-motion handling; range, detection delay, ambiguous current, countdown and motor-speed consumer mappings remain open. Development API transport is not completion. [Field ledger](TUYA-DATAPOINTS.md) |
+| Reviewed Tuya datapoints | Soil, radar and socket standard projections; Mode Select settings, indicator light, battery, voltage, sensitivity and whole-second HoldTime; target/arrival-aware legacy cover controls | Physical/Apple Home qualification; reviewed outlets and the diagnostic cluster are [not served on Weft](TUYA-DATAPOINTS.md#not-served-on-weft); cover unknown-motion handling; range, detection delay, ambiguous current, countdown and motor-speed consumer mappings remain open. [Field ledger](TUYA-DATAPOINTS.md) |
+| Alarms, valves, locks, pumps and barriers | IAS smoke and CO zones, On/Off water valves, Door Lock lock/unlock, pumps and barriers, as the [device table](../README.md#device-ports) describes | Lock codes and users, other appliance functions and physical qualification |
 | Buttons | Reviewed TS0041, SNZB-01P and SOMRIG completed gestures, delivered as events rather than persistent state | Other command/report encodings, release timing, binding-controller roles |
 
 A feature may be deliberately withheld even when a device is from a supported
@@ -57,7 +65,7 @@ The session dispatcher runs IAS, [Time and Tuya services](PROTOCOL-SERVICES.md)
 before application filtering and reply correlation. OTA queries receive a compatibility-checked offer when the operator has approved a matching publisher image. Otherwise the response is no image. The general ZCL server remains separate. Reusing a catalogue profile does not automatically implement its
 Matter datapoint projections.
 
-Door locks, alarm panels, pumps, warning devices, appliance-specific functions,
+Alarm panels, warning devices, appliance-specific functions,
 Green Power and non-home-automation Zigbee profiles need separate port designs.
 Their presence in the catalogue is not a runtime support claim. The external
 heating controller is intentionally outside this work.
@@ -80,10 +88,8 @@ the runtime contract is settled.
 The unattended restore qualification stops the disposable coordinator, copies
 its complete state to a new directory and restarts over that copy. Two existing
 controllers reconnect using their previous credentials. The overload test spans
-two controllers and eight endpoint commands per burst. The Linux bridge builds
-with 16 concurrent Matter responders and up to 16 exchanges per session; the
-Zigbee owner keeps a bounded admission queue. Those are implementation capacity
-choices.
+two controllers and eight endpoint commands per burst. The Zigbee owner keeps a
+bounded admission queue, which is an implementation capacity choice.
 
 On/Off, Level Control and Color Control commands to lamps and outlets are
 pipelined: each runs as its own transaction, the radio loop sends its frames as
@@ -115,14 +121,16 @@ only once its command is sent, the controller waits too. On the
 Garrus bench a Toggle is answered in about 58 ms instead of 160 ms. Measure latency on the real mesh
 before using the bench timings to set a household automation budget.
 
-To measure it, run the bridge with `RUST_LOG=latency=info` (add it to any
-existing `RUST_LOG` filter). Each line on the `latency` target is one hop:
+To measure it, read the `latency` lines of the log. They are on by default; a
+`RUST_LOG` of your own replaces the default filter, so include `latency=info` in
+it. The main ones:
 
-- `change ep/cluster/attr: N us after the radio frame`: from the frame's arrival
-  on the serial port to the attribute being marked changed for subscribers.
-- `report node N sub S: change waited N us, sent and acknowledged in N us`: how
-  long the oldest change in that report waited for a reporter, and how long the
-  report took until the controller acknowledged its last chunk.
+- `frame to IEEE ep E cluster C: sent after N us in the queue, …` and
+  `frame to IEEE ep E cluster C: delivered after N us`: one Zigbee frame's wait
+  for a send slot, and the time until the device acknowledged it.
+- `Matter messages to fab F node N: …`: messages to a controller that had to be
+  resent or were given up on. The hourly `stats` lines summarise how long
+  acknowledgements took.
 - `command ep Operation: queued N us, sent after N us, done after N us`: time in
   the admission queue (including any wait behind an earlier command to the same
   device), from dequeue to the first mutating Zigbee frame, and from dequeue to

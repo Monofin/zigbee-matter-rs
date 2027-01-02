@@ -55,7 +55,7 @@ pub fn init() {
 /// level it started with. Returns the filter now in force.
 pub fn set(spec: &str) -> Result<String> {
     let switchable = LOGGER.get().ok_or_else(|| anyhow::anyhow!("the logger is not installed"))?;
-    let (module, level) = spec.trim().split_once('=').ok_or_else(|| anyhow::anyhow!("expected MODULE=LEVEL, such as rs_matter_im=debug"))?;
+    let (module, level) = spec.trim().split_once('=').ok_or_else(|| anyhow::anyhow!("expected MODULE=LEVEL, such as weft_node=debug"))?;
     let (module, level) = (module.trim(), level.trim().to_ascii_lowercase());
     ensure!(
         !module.is_empty() && module.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':'),
