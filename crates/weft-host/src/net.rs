@@ -8,7 +8,7 @@ use matter_api::{
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::Ipv6Addr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -24,10 +24,36 @@ use weft_node::io::{
     LinuxPlatform, bind_matter, bind_mdns, interfaces_changed, recv_matter, send_all, sync_multicast,
     watch_interfaces,
 };
-use weft_node::runtime::{ExposeError, FileStore, MdnsHost, Node, PeerDelivery};
+use weft_node::runtime::{ExposeError, FileStore, MdnsHost, Node, PeerDelivery, Store};
 use weft_tlv::Value;
 
-type N = Node<FileStore>;
+/// The Matter node's state file. A save that fails ends the bridge before the
+/// node answers what it could not keep, so the error says what happened.
+pub(crate) struct StateFile {
+    path: PathBuf,
+    file: FileStore,
+}
+
+impl StateFile {
+    fn new(path: PathBuf) -> Self {
+        let file = FileStore::new(&path);
+        Self { path, file }
+    }
+}
+
+impl Store for StateFile {
+    fn load(&mut self) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+        self.file.load()
+    }
+    fn save(&mut self, record: &[u8]) -> std::io::Result<()> {
+        self.file.save(record).map_err(|e| {
+            let path = self.path.display();
+            std::io::Error::new(e.kind(), format!("Matter storage write failed: {path}: {e}"))
+        })
+    }
+}
+
+pub(crate) type N = Node<StateFile>;
 
 /// One log line for a session or subscription starting, moving or ending,
 /// naming the controller as the delivery statistics do (fab N node X).
@@ -839,7 +865,7 @@ pub async fn serve(
     let matter = bind_matter(cfg.port).with_context(|| format!("UDP port {}", cfg.port))?;
     let mdns = bind_mdns(iface.index).with_context(|| format!("mDNS on {ifname}"))?;
     mdns.set_nonblocking(true)?;
-    let mut node = Node::new(factory, cfg, FileStore::new(dir.join("state.tlv")), Some(host), Instant::now())
+    let mut node = Node::new(factory, cfg, StateFile::new(dir.join("state.tlv")), Some(host), Instant::now())
         .map_err(|e| anyhow!("Matter node: {e}"))?;
     node.set_platform(Box::new(LinuxPlatform::new(&ifname)), Instant::now())?;
     node.set_wall_clock(Some((std::time::SystemTime::now(), 0)), Instant::now())?;
@@ -1163,7 +1189,7 @@ mod tests {
             bridge_name: "Test bridge",
         };
         let factory = endpoints::factory(&settings, &dir).unwrap();
-        let mut node = Node::new(factory, endpoints::config("lo"), FileStore::new(dir.join("state.tlv")), None, Instant::now()).unwrap();
+        let mut node = Node::new(factory, endpoints::config("lo"), StateFile::new(dir.join("state.tlv")), None, Instant::now()).unwrap();
         let aggregator = Endpoint { device_types: vec![AGGREGATOR], full_family: true, ..Default::default() };
         let aggregator = node.expose(AGGREGATOR_KEY, aggregator, Instant::now()).unwrap();
         let (requests, _) = mpsc::channel(1);
@@ -1242,7 +1268,7 @@ mod tests {
         endpoints::check_served(&settings, &kinds, &EndpointFeatures::default()).unwrap();
 
         let factory = endpoints::factory(&settings, &dir).unwrap();
-        let mut node = Node::new(factory, endpoints::config("lo"), FileStore::new(dir.join("state.tlv")), None, Instant::now()).unwrap();
+        let mut node = Node::new(factory, endpoints::config("lo"), StateFile::new(dir.join("state.tlv")), None, Instant::now()).unwrap();
         let aggregator = Endpoint { device_types: vec![AGGREGATOR], full_family: true, ..Default::default() };
         let aggregator = node.expose(AGGREGATOR_KEY, aggregator, Instant::now()).unwrap();
         let (requests, _) = mpsc::channel(1);
@@ -1278,6 +1304,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A state file that cannot be written says so, and where.
+    #[test]
+    fn a_failed_save_names_the_file() {
+        let path = std::env::temp_dir().join(format!("weft-host-absent-{}/state.tlv", std::process::id()));
+        let mut file = StateFile::new(path.clone());
+        assert!(file.load().unwrap().is_none());
+        let e = file.save(b"state").unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+        assert!(e.to_string().starts_with(&format!("Matter storage write failed: {}: ", path.display())), "{e}");
+    }
+
     /// A thermostat whose limits and setpoint both changed reports them
     /// apart: a setpoint refused by the old limits is given again under the
     /// new ones.
@@ -1295,7 +1332,7 @@ mod tests {
             bridge_name: "Test bridge",
         };
         let factory = endpoints::factory(&settings, &dir).unwrap();
-        let mut node = Node::new(factory, endpoints::config("lo"), FileStore::new(dir.join("state.tlv")), None, Instant::now()).unwrap();
+        let mut node = Node::new(factory, endpoints::config("lo"), StateFile::new(dir.join("state.tlv")), None, Instant::now()).unwrap();
         let aggregator = Endpoint { device_types: vec![AGGREGATOR], full_family: true, ..Default::default() };
         let aggregator = node.expose(AGGREGATOR_KEY, aggregator, Instant::now()).unwrap();
         let (requests, _) = mpsc::channel(1);
@@ -1348,7 +1385,7 @@ mod tests {
             bridge_name: "Test bridge",
         };
         let factory = endpoints::factory(&settings, &dir).unwrap();
-        let mut node = Node::new(factory, endpoints::config("lo"), FileStore::new(dir.join("state.tlv")), None, Instant::now()).unwrap();
+        let mut node = Node::new(factory, endpoints::config("lo"), StateFile::new(dir.join("state.tlv")), None, Instant::now()).unwrap();
         let aggregator = Endpoint { device_types: vec![AGGREGATOR], full_family: true, ..Default::default() };
         let aggregator = node.expose(AGGREGATOR_KEY, aggregator, Instant::now()).unwrap();
         let (requests, mut backend) = mpsc::channel(4);
@@ -1420,7 +1457,7 @@ mod tests {
             same_id_reshape: false,
         };
         let start = |kinds: &BTreeMap<u16, Kind>| {
-            let mut node = Node::new(factory.clone(), endpoints::config("lo"), FileStore::new(dir.join("state.tlv")), None, Instant::now()).unwrap();
+            let mut node = Node::new(factory.clone(), endpoints::config("lo"), StateFile::new(dir.join("state.tlv")), None, Instant::now()).unwrap();
             let aggregator = Endpoint { device_types: vec![AGGREGATOR], full_family: true, ..Default::default() };
             let aggregator = node.expose(AGGREGATOR_KEY, aggregator, Instant::now()).unwrap();
             let (requests, _) = mpsc::channel(1);
