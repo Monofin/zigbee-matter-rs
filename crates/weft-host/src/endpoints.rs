@@ -934,8 +934,24 @@ pub fn fan_percent(sequence: matter_api::FanSequence, mode: u8) -> Option<u8> {
     }
 }
 
+/// The Power Source values that describe the device's supply, for its
+/// endpoint `number` on the node. Each bridged endpoint stands for a device
+/// of its own, and its supply powers that alone: an empty EndpointList would
+/// say it powers the whole node (Core 9.12.2.3, 11.7.7.32).
+pub fn power_values(features: &EndpointFeatures, ep: u16, number: u16) -> Vec<(u32, weft_tlv::Value)> {
+    use weft_tlv::{Element, Value};
+    let mut v = match (features.batteries.get(&ep), features.wired.get(&ep)) {
+        (Some(&b), _) => battery_values(b),
+        (None, Some(&ac)) => wired_values(ac),
+        _ => return Vec::new(),
+    };
+    let powered = Element::anonymous(Value::Unsigned(number.into()));
+    v.push((ps::attr::ENDPOINT_LIST, Value::Array(vec![powered])));
+    v
+}
+
 /// The Power Source values of a wired device: active, mains or DC.
-pub fn wired_values(ac: bool) -> Vec<(u32, weft_tlv::Value)> {
+fn wired_values(ac: bool) -> Vec<(u32, weft_tlv::Value)> {
     use weft_tlv::Value;
     vec![
         (ps::attr::STATUS, Value::Unsigned(1)),
@@ -947,7 +963,7 @@ pub fn wired_values(ac: bool) -> Vec<(u32, weft_tlv::Value)> {
 /// The Power Source values that describe the battery itself: its role as
 /// the device's Basic PowerSource gives it (Unspecified when the device has
 /// not said), and a known cell is user-replaceable, of this kind and count.
-pub fn battery_values(b: Battery) -> Vec<(u32, weft_tlv::Value)> {
+fn battery_values(b: Battery) -> Vec<(u32, weft_tlv::Value)> {
     use weft_tlv::Value;
     let mut v = vec![
         (ps::attr::STATUS, Value::Unsigned(b.status.value().into())),
@@ -1207,13 +1223,8 @@ mod tests {
                     node.expose(&key(ep), e, std::time::Instant::now())
                         .map_err(|e| anyhow!("{e:?}"))
                 })
-                .and_then(|_| {
-                    let values = match (features.batteries.get(&ep), features.wired.get(&ep)) {
-                        (Some(&b), _) => battery_values(b),
-                        (None, Some(&ac)) => wired_values(ac),
-                        _ => Vec::new(),
-                    };
-                    for (a, v) in values {
+                .and_then(|n| {
+                    for (a, v) in power_values(features, ep, n) {
                         node.set_power_source(&key(ep), a, v, std::time::Instant::now())
                             .map_err(|e| anyhow!("power source {a:#06x}: {e:?}"))?;
                     }
@@ -1224,6 +1235,23 @@ mod tests {
             }
         }
         out
+    }
+
+    // Core 9.12.2.3, 11.7.7.32: a bridged device's supply names the
+    // endpoints it powers; an empty list would claim the whole node.
+    #[test]
+    fn a_supply_powers_its_own_device() {
+        use weft_tlv::{Element, Value};
+        let mut features = EndpointFeatures::default();
+        features.batteries.insert(2, Battery::reported_percentage());
+        features.wired.insert(4, true);
+        for (ep, number) in [(2, 7), (4, 9)] {
+            let values = power_values(&features, ep, number);
+            let list = values.iter().find(|(a, _)| *a == ps::attr::ENDPOINT_LIST).map(|(_, v)| v);
+            let own = Value::Array(vec![Element::anonymous(Value::Unsigned(number.into()))]);
+            assert_eq!(list, Some(&own), "endpoint {ep}");
+        }
+        assert!(power_values(&features, 3, 8).is_empty());
     }
 
     #[test]

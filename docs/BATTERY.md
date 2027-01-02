@@ -20,6 +20,7 @@ Limits, each for a reason:
 - One battery per device: Matter allows one Power Source cluster per endpoint, and ZCL battery sources 2 and 3 (attributes 0x40 and 0x60 onward) would need endpoints of their own for each bridged device. They are not served.
 - A mains device with a battery backup shows its battery (Standby), not its mains supply, for the same reason.
 - BatChargeLevel and BatReplacementNeeded are mandatory and not nullable. They hold their defaults (OK, false) until the device reports a source 1 BatteryAlarmState; a device that only reports a percentage never shows Warning or Critical, as no threshold is invented.
+- EndpointList names the device's own endpoint. An empty list would say the battery powers the whole bridge.
 - Values start null and come only from the device's reports; a sleepy device is not read at startup.
 
 ## Primary cells with an installation assertion
