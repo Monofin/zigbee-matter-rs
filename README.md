@@ -124,8 +124,8 @@ supported controls, measurements and settings directly into Matter. Soil moistur
 has its own Soil Measurement cluster; radar advertises its actual modality. Reviewed proprietary settings also map to standard Mode Select,
 On/Off indicator lights, battery/voltage measurements and radar configuration.
 Legacy covers distinguish requested targets from arrived positions. The
-[Tuya field ledger](docs/TUYA-DATAPOINTS.md) distinguishes these standard mappings,
-consumer qualification and the functions that are not served.
+[Tuya field ledger](docs/TUYA-DATAPOINTS.md) distinguishes these standard mappings
+and consumer qualification.
 The [qualification record](docs/TUYA-QUALIFICATION.md) describes the native
 two-fabric tests, HA consumer checks and their practical limits.
 
@@ -190,7 +190,7 @@ Provide household names using the manifest’s `endpoint_labels` map. Both fabri
 
 ## Qualifying a migration
 
-> **The two-fabric serial suite does not run against the current bridge.** It was written for the earlier Matter stack. Its network has no default route, its fixtures use [functions that are not served on Weft](docs/TUYA-DATAPOINTS.md#not-served-on-weft), and its storage tests look for the earlier store's files. `scripts/check.sh` is the automated check until the suite is ported.
+> **The two-fabric serial suite does not run against the current bridge.** It was written for the earlier Matter stack. Its network has no default route, and its storage tests look for the earlier store's files. `scripts/check.sh` is the automated check until the suite is ported.
 
 The two-fabric serial suite exercises typed sensors, lights, covers and meters. It sends reads, writes and commands from independent Matter controllers, injects Zigbee reports over a pseudo-terminal, and repeats after restarting the same bridge. On Linux, set `BRIDGE_IMAGE` to the built image, `CONTROLLER_VENV` to a native Project CHIP Python environment and `PAA_DIR` to its development attestation trust directory. Run `qualification/runtime_trial.sh`. The script creates a private instance and internal IPv6 network and releases the containers, network and serial fixture on exit. Diagnostics stay in its private trial directory. The TS0041 and BF 263 also have physical bench evidence. Match the qualification method to the specific function before migration. Start with one known sensor on an isolated mesh. Check reads and change subscriptions from both controllers, re-read after a restart and observe a real report after a period of silence. A restarted bridge exposes an unknown measurement until the next valid physical report.
 

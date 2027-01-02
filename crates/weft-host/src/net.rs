@@ -677,6 +677,8 @@ fn value(path: AttributePath, v: Option<i64>, received: Instant, now: Instant) -
             weft_tlv::Tag::Context(0),
             Value::Unsigned(v.max(0) as u64),
         )]),
+        // The configuration fields are all int64.
+        (matter_api::configuration::CLUSTER_ID, _) => Value::Signed(v),
         // Pump Capacity is signed.
         (0x0200, 0x13) => Value::Signed(v),
         // Door Lock ActuatorEnabled.
@@ -1074,6 +1076,65 @@ mod tests {
         // The last step left the position unknown.
         for path in [(2, 0x0102, 8), (2, 0x0102, 14), (3, 0x0102, 14), (3, 0x0102, 15)] {
             assert_eq!(bridge.given.get(&path), Some(&None), "{path:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The configuration of every reviewed device is served, with exactly the
+    /// attributes its fields have: null, negative and large values included.
+    #[test]
+    fn every_reviewed_configuration_is_served() {
+        use matter_api::configuration::{CLUSTER_ID, FIELDS, enabled};
+        let dir = std::env::temp_dir().join(format!("weft-host-configuration-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = Instance {
+            instance_id: "0123456789abcdef0123456789abcdef",
+            passcode: 20202021,
+            discriminator: 3840,
+            matter_port: 5540,
+            freshness: Duration::from_secs(3600),
+            bridge_name: "Test bridge",
+        };
+        // Soil sensor, radar, metered switch, double socket and cover.
+        let masks: BTreeMap<u16, u32> = (2..).zip([7, 504, 15_872, 24_064, 491_520]).collect();
+        let kinds: BTreeMap<u16, Kind> =
+            masks.iter().map(|(&ep, &mask)| (ep, Kind::DeviceConfiguration(mask))).collect();
+        endpoints::check_served(&settings, &kinds, &EndpointFeatures::default()).unwrap();
+
+        let factory = endpoints::factory(&settings, &dir).unwrap();
+        let mut node = Node::new(factory, endpoints::config("lo"), FileStore::new(dir.join("state.tlv")), None, Instant::now()).unwrap();
+        let aggregator = Endpoint { device_types: vec![AGGREGATOR], full_family: true, ..Default::default() };
+        let aggregator = node.expose(AGGREGATOR_KEY, aggregator, Instant::now()).unwrap();
+        let (requests, _) = mpsc::channel(1);
+        let mut bridge = Bridge {
+            aggregator,
+            served: BTreeMap::new(),
+            given: BTreeMap::new(),
+            refused: BTreeSet::new(),
+            numbers: BTreeMap::new(),
+            commands: Commands::new(requests),
+            jobs: Vec::new(),
+            startup: BTreeSet::new(),
+            instance_id: settings.instance_id.to_string(),
+        };
+        let update = matter_api::Update { kinds, features: EndpointFeatures::default(), same_id_reshape: false };
+        bridge.apply(&mut node, &update).unwrap();
+        for value in [Some(-123), Some(1 << 40), None] {
+            let mut samples = Samples::default();
+            let mut absent = BTreeSet::new();
+            for (&ep, &mask) in &masks {
+                for (id, field) in (0..).zip(FIELDS) {
+                    let path = (ep, CLUSTER_ID, id);
+                    samples.insert(path, matter_api::Sample { value, received: Instant::now() });
+                    if !enabled(mask, id) || field.action {
+                        absent.insert(path);
+                    }
+                }
+            }
+            bridge.refused.clear();
+            bridge.sync(&mut node, &samples, settings.freshness);
+            assert_eq!(bridge.refused, absent, "{value:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

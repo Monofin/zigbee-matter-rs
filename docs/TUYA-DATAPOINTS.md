@@ -20,15 +20,6 @@ development-API-only functions and unmapped fields. A development cluster path
 is not a consumer integration. A standard projection is not, by itself, proof of
 Apple Home or Home Assistant interoperability.
 
-## Not served on Weft
-
-The diagnostic cluster `0xFFF1FC00` (`device_configuration`), described under
-[Additional configuration and diagnostic functions](#additional-configuration-and-diagnostic-functions),
-is refused when the bridge starts, because the Matter side does not serve it since
-the move to Weft. The reviewed decoder and the control code for it are still there.
-
-Everything else in the table below is served.
-
 ## Implemented functions
 
 | Reviewed family | Property | Matter representation |
@@ -123,9 +114,6 @@ publication. Unrelated reports continue through the shared session while an
 operation waits. Ordinary source freshness applies independently to each value.
 
 ## Additional configuration and diagnostic functions
-
-**The current bridge refuses this endpoint kind** ([not served on Weft](#not-served-on-weft)).
-This section records its design.
 
 The full diagnostic interface is the typed development cluster `0xFFF1FC00`,
 revision 1, on a dedicated Bridged Node endpoint. Its fields use the development/test VID, matching

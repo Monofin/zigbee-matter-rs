@@ -6,7 +6,7 @@
 //! constraints. The checks here are the ones the backend's devices need
 //! beyond those, as the bridge made them on rs-matter.
 use matter_api::{
-    ColorCommand, ColorFeatures, CoverCommand, HeatCommand, Kind, LevelAction, LevelCommand, LightingCommand, Operation,
+    configuration, ColorCommand, ColorFeatures, CoverCommand, HeatCommand, Kind, LevelAction, LevelCommand, LightingCommand, Operation,
     PowerCommand,
 };
 use weft_im::Status;
@@ -20,6 +20,7 @@ use weft_tlv::{Tag, Value};
 const ON_OFF: u32 = 0x0006;
 const LEVEL: u32 = 0x0008;
 const COLOR: u32 = 0x0300;
+const CONFIGURATION: u32 = configuration::CLUSTER_ID;
 
 /// A command's fields, by context tag.
 struct Fields<'a>(&'a [weft_tlv::Element]);
@@ -43,10 +44,10 @@ impl<'a> Fields<'a> {
             _ => Err(Status::INVALID_COMMAND),
         }
     }
-    fn signed(&self, tag: u8) -> Result<i16, Status> {
+    fn signed<T: TryFrom<i64> + TryFrom<u64>>(&self, tag: u8) -> Result<T, Status> {
         match self.get(tag) {
-            Some(Value::Signed(n)) => i16::try_from(*n).map_err(|_| Status::CONSTRAINT_ERROR),
-            Some(Value::Unsigned(n)) => i16::try_from(*n).map_err(|_| Status::CONSTRAINT_ERROR),
+            Some(Value::Signed(n)) => T::try_from(*n).map_err(|_| Status::CONSTRAINT_ERROR),
+            Some(Value::Unsigned(n)) => T::try_from(*n).map_err(|_| Status::CONSTRAINT_ERROR),
             _ => Err(Status::INVALID_COMMAND),
         }
     }
@@ -70,8 +71,8 @@ fn transition(t: Option<u16>) -> Result<Option<u16>, Status> {
     Ok(t)
 }
 
-/// The operation for a command of the On/Off, Level Control or Color
-/// Control cluster on an endpoint of `kind`.
+/// The operation for a command of the On/Off, Level Control, Color Control
+/// or configuration cluster on an endpoint of `kind`.
 pub fn command(kind: Kind, cluster: u32, command: u32, fields: &Value) -> Result<Operation, Status> {
     let f = Fields::of(fields);
     match cluster {
@@ -81,8 +82,28 @@ pub fn command(kind: Kind, cluster: u32, command: u32, fields: &Value) -> Result
             kind.color().ok_or(Status::UNSUPPORTED_CLUSTER)?;
             color(command, &f).map(Operation::Color)
         }
+        CONFIGURATION => set_field(kind, command, &f),
         _ => Err(Status::UNSUPPORTED_COMMAND),
     }
+}
+
+/// SetField: a field the device has and takes. Its range is the reviewed
+/// profile's to check, before anything is sent.
+fn set_field(kind: Kind, command: u32, f: &Fields) -> Result<Operation, Status> {
+    let Kind::DeviceConfiguration(mask) = kind else {
+        return Err(Status::UNSUPPORTED_CLUSTER);
+    };
+    if command != 0 {
+        return Err(Status::UNSUPPORTED_COMMAND);
+    }
+    let field: u32 = f.unsigned(0)?;
+    let value = f.signed(1)?;
+    if !configuration::enabled(mask, field)
+        || !configuration::field(field).is_some_and(|f| f.writable)
+    {
+        return Err(Status::CONSTRAINT_ERROR);
+    }
+    Ok(Operation::Configure { field, value })
 }
 
 fn on_off(command: u32, f: &Fields) -> Result<Operation, Status> {
@@ -601,7 +622,7 @@ pub fn written(cluster: u32, attribute: u32, value: &Value) -> Option<Operation>
 /// Whether a command of `cluster` comes with its fields to carry out, not
 /// as effects.
 pub fn by_fields(cluster: u32) -> bool {
-    matches!(cluster, ON_OFF | LEVEL | COLOR)
+    matches!(cluster, ON_OFF | LEVEL | COLOR | CONFIGURATION)
 }
 
 #[cfg(test)]
@@ -650,6 +671,32 @@ mod tests {
         assert_eq!(
             command(Kind::OnOffLight, ON_OFF, 0x42, &f).err(),
             Some(Status::CONSTRAINT_ERROR)
+        );
+    }
+
+    /// A field the device has and takes goes to it with its whole int64. Any
+    /// other is refused here, so nothing is sent.
+    #[test]
+    fn set_field_takes_the_device_s_writable_fields() {
+        let radar = Kind::DeviceConfiguration(504);
+        let set = |kind, field, value| {
+            command(kind, CONFIGURATION, 0, &fields(&[(0, Value::Unsigned(field)), (1, value)]))
+        };
+        assert!(matches!(
+            set(radar, 7, Value::Signed(1_500_000)),
+            Ok(Operation::Configure { field: 7, value: 1_500_000 })
+        ));
+        assert!(matches!(
+            set(Kind::DeviceConfiguration(491_520), 17, Value::Signed(-1)),
+            Ok(Operation::Configure { field: 17, value: -1 })
+        ));
+        // Read-only, another device's, and no field at all.
+        for field in [3, 9, 31, u64::from(u32::MAX)] {
+            assert_eq!(set(radar, field, Value::Signed(0)).err(), Some(Status::CONSTRAINT_ERROR));
+        }
+        assert_eq!(
+            set(Kind::OnOffLight, 4, Value::Signed(0)).err(),
+            Some(Status::UNSUPPORTED_CLUSTER)
         );
     }
 

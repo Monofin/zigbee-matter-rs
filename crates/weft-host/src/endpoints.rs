@@ -7,7 +7,7 @@ use matter_api::{
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use weft_im::engine::model::Endpoint;
-use weft_im::model::cluster::InstanceConfig;
+use weft_im::model::cluster::{InstanceConfig, Privilege};
 use weft_node::app::air_quality as aq;
 use weft_node::app::boolean_state as bs;
 use weft_node::app::smoke_co_alarm as sca;
@@ -26,6 +26,7 @@ use weft_node::app::scenes;
 use weft_node::app::soil;
 use weft_node::app::fan_control as fc;
 use weft_node::app::thermostat as th;
+use weft_node::app::vendor;
 use weft_node::app::window_covering as wc;
 use weft_node::app::accuracy::{self as acc, measurement_type as mt};
 use weft_node::app::electrical_energy as eem;
@@ -530,6 +531,50 @@ fn thermostat(c: ThermostatCapabilities, deadband: Option<i8>) -> Result<th::Con
     })
 }
 
+/// The configuration cluster of a device with the fields of `mask` (see
+/// docs/TUYA-DATAPOINTS.md). FeatureMap bit N is field N. Attribute N is the
+/// field's reported value, unknown until the device reports it; a field that
+/// is only an action has none. SetField needs Manage: a setting of the device
+/// is not the operation of a light.
+fn configuration(mask: u32) -> vendor::VendorCluster {
+    use matter_api::configuration::{CLUSTER_ID, FIELDS, enabled};
+    use vendor::{VendorAttribute, VendorCommand, VendorElements, VendorField, VendorKind, VendorType};
+    let fields = || (0u32..).zip(FIELDS);
+    let int64 = || VendorType::of(VendorKind::Int(8));
+    vendor::VendorCluster {
+        features: fields()
+            .map(|(id, f)| vendor::VendorFeature {
+                bit: id as u8,
+                code: f.name.to_uppercase().replace('_', ""),
+                name: f.name.into(),
+            })
+            .collect(),
+        feature_map: mask,
+        elements: VendorElements {
+            attributes: fields()
+                .filter(|&(id, f)| !f.action && enabled(mask, id))
+                .map(|(id, f)| {
+                    VendorAttribute::read_only(id, f.name, int64().nullable())
+                        .value(weft_tlv::Value::Null)
+                })
+                .collect(),
+            commands: vec![VendorCommand {
+                privilege: Privilege::Manage,
+                ..VendorCommand::new(
+                    0,
+                    "SetField",
+                    vec![
+                        VendorField::new(0, "Field", VendorType::of(VendorKind::UInt(4))),
+                        VendorField::new(1, "Value", int64()),
+                    ],
+                )
+            }],
+            ..VendorElements::default()
+        },
+        ..vendor::VendorCluster::new(CLUSTER_ID, "DeviceConfiguration")
+    }
+}
+
 fn device(ep: u16, kind: Kind, features: &EndpointFeatures) -> Result<(Vec<(u32, u16)>, Device)> {
     let sensor = || {
         Device::new().with_identify(idf::Config {
@@ -794,9 +839,13 @@ fn device(ep: u16, kind: Kind, features: &EndpointFeatures) -> Result<(Vec<(u32,
                     .following_reports(),
             )
         }
-        Kind::DeviceConfiguration(_) => {
-            bail!("{kind:?} is not served on Weft yet (Weft gap)")
-        }
+        // The settings and diagnostics of a reviewed device, in a cluster of
+        // the bridge's own: no device type has them, so the endpoint is a
+        // Bridged Node and no more.
+        Kind::DeviceConfiguration(mask) => (
+            BRIDGED_NODE,
+            Device::new().with_vendor_cluster(&configuration(mask)).following_reports(),
+        ),
     };
     // A sensor that measures more than one quantity at one place: each
     // further measurement with its own device type.
@@ -935,8 +984,12 @@ pub fn endpoint<St: Store>(
     // The device's own type leads the list and Bridged Node follows, as
     // the rs-matter bridge served them: Apple Home showed every bridged
     // device as a generic accessory when Bridged Node came first.
+    let mut device_types = device_types;
+    if !device_types.contains(&BRIDGED_NODE) {
+        device_types.push(BRIDGED_NODE);
+    }
     let mut e = Endpoint {
-        device_types: [device_types, vec![BRIDGED_NODE]].concat(),
+        device_types,
         parent,
         ..Default::default()
     };
@@ -1084,6 +1137,9 @@ mod tests {
         let sensor = endpoint(&node, parent, 3, Kind::Temperature, &features, id).unwrap();
         assert_eq!(sensor.device_types[0].0, 0x0302);
         assert_eq!(&sensor.device_types[1..], &[BRIDGED_NODE, POWER_SOURCE]);
+        // No device type has a device's settings.
+        let settings = endpoint(&node, parent, 4, Kind::DeviceConfiguration(7), &features, id).unwrap();
+        assert_eq!(settings.device_types, [BRIDGED_NODE]);
     }
 
     fn test_node() -> (Node<weft_node::runtime::MemoryStore>, u16) {

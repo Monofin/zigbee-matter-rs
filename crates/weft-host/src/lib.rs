@@ -6,9 +6,9 @@
 //! task: the Matter and mDNS sockets, the node's timers, the device side's
 //! samples and gestures all wake the same loop.
 //!
-//! It serves every [`Kind`] except `DeviceConfiguration`, which
-//! [`check_served`] refuses. A controller's commands go to the device side as
-//! [`Request`]s, and the controller is answered when the device side answers.
+//! It serves every [`Kind`]; [`check_served`] finds a description the node
+//! refuses. A controller's commands go to the device side as [`Request`]s,
+//! and the controller is answered when the device side answers.
 mod commands;
 mod endpoints;
 mod net;
