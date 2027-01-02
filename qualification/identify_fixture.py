@@ -31,8 +31,9 @@ async def verify(controllers, node, root, ep=20):
     try:
         await controllers[0].SendCommand(node, ep, cluster.Commands.Identify(identifyTime=3))
         await expect(3)
+        # The countdown is not reported, only its start and end (App 1.2.5.1).
         async with asyncio.timeout(3):
-            while await queue.get() != 2:
+            while await queue.get() != 3:
                 pass
         response = await controllers[1].WriteAttribute(node, [(ep, time_attr(0))])
         assert all(item.Status == Status.Success for item in response)
@@ -61,5 +62,5 @@ async def verify(controllers, node, root, ep=20):
     assert effects[-6:] == [bytes([effect,0]) for effect in (0,1,2,11,254,255)]
     times = [int.from_bytes(zcl[3:], "little") for f in frames if f["short"]==ep and f["cluster"]==3
              and (zcl:=bytes.fromhex(f["zcl"]))[0]&3==1 and zcl[2]==0]
-    assert times[-3:] == [3, 0, 19]
+    assert times[-3:] == [3, 0, 19], times[-5:]
     print("PASS Identify invoke, remote readback, countdown subscription and IdentifyTime write from second fabric",flush=True)

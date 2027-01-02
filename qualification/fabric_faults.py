@@ -10,6 +10,9 @@ async def verify(controllers, manager, node, root, phase):
     if phase == "fault-commission":
         window = await controllers[0].OpenCommissioningWindow(node, 300, 1000, 1536, 1)
         ca = manager.NewCertificateAuthority()
+        # From here the node cannot save: its state is written beside the old
+        # record and renamed over it.
+        (root / "state/fabrics/weft").chmod(0o500)
         admin = ca.NewFabricAdmin(vendorId=0xfff1, fabricId=len(manager.activeCaList))
         ctrl = admin.NewController(nodeId=112234, paaTrustStorePath=str(root / "paa"))
         try:

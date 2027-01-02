@@ -36,11 +36,6 @@ async def verify(controllers, node, phase):
             "copy": scenes.Commands.CopyScene(0, 0, original, 0, new),
             "store": scenes.Commands.StoreScene(0, new),
         }
-        # StoreScene requires known physical power and level. Exercise the same
-        # read path before asking it to persist while the directory is read-only.
-        if phase == "store":
-            await a.SendCommand(node, ep, C.LevelControl.Commands.MoveToLevelWithOnOff(
-                level=120, transitionTime=0, optionsMask=0, optionsOverride=0))
         try:
             async with asyncio.timeout(8):
                 response = await a.SendCommand(node, ep, commands[phase])

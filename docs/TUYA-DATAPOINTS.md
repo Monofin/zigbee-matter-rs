@@ -2,10 +2,10 @@
 
 > **Results from the earlier Matter stack.** The bridge moved to
 > [Weft](https://github.com/Monofin/weft) on 19 December 2026. The native
-> two-fabric runs recorded here were made before that, and the suite does not
-> run against the current bridge ([why](../README.md#qualifying-a-migration)).
-> They still describe the Zigbee side; they are not evidence for the current
-> Matter side.
+> two-fabric runs recorded here were made before that, so they are evidence for
+> the Zigbee side only. The suite was ported to the current bridge on 2 January
+> 2027 and covers the Matter side
+> ([how to run it](../README.md#qualifying-a-migration)).
 
 The bridge imports `zigbee-devices::tuya::household::Device` from the locked
 shared library. That library owns manufacturer matching, DP numbers, wire types,
@@ -185,9 +185,10 @@ echo cannot confirm it. It may time out before a slow motor reaches its target; 
 movement is not automatically repeated or reversed.
 
 A valid report refreshes physical reachability for every projection of that
-device without refreshing sibling values. A leave or accepted rejoin retires
-the old membership's observations and cover inference, even when no further
-application report arrives. A refused admission preserves existing membership.
+device without refreshing sibling values. A leave, or a return without the
+network key, retires the old membership's observations and cover inference, even
+when no further application report arrives. A secured rejoin keeps them: it is the
+same device, in the same state. A refused admission preserves existing membership.
 Older queued reports cannot revive retired state. An uncertain submitted write
 invalidates its affected setting views, while preserving newer physical reports.
 

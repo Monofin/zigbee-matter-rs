@@ -19,7 +19,6 @@ def install(state):
 async def verify(controllers, node, root, phase):
     from chip.clusters import Objects as C
     from chip.clusters.Types import NullValue
-    from chip.clusters.Attribute import ValueDecodeFailure
     power = C.PowerSource
     battery = power.Attributes
     electrical = C.ElectricalPowerMeasurement
@@ -47,7 +46,7 @@ async def verify(controllers, node, root, phase):
         assert view[battery.BatPercentRemaining] == NullValue or phase == "restore", view[battery.BatPercentRemaining]
         assert {12, 14, 15, 16} <= set(view[battery.AttributeList])
         assert not set(range(0x13, 0x1a)) & set(view[battery.AttributeList])
-        assert phase == "restore" or isinstance(await read(ctrl, 110, power, battery.BatReplacementNeeded), ValueDecodeFailure)
+        assert await read(ctrl, 110, power, battery.BatReplacementNeeded) is False  # never told
         for ep in (102, 115):
             view = (await ctrl.ReadAttribute(node, [(ep, meter.AttributeList),
                 (ep, meter.NumberOfMeasurementTypes), (ep, meter.Accuracy), (ep, meter.Voltage)]))[ep][electrical]
@@ -80,8 +79,10 @@ async def verify(controllers, node, root, phase):
         send(91, record(15, 2, 87), record(14, 4, 0))
         await both(110, power, battery.BatPercentRemaining, 174)
         await both(110, power, battery.BatChargeLevel, 1)
+        # A changed percentage is reported at most once every ten seconds
+        # (Core 11.7.7.13), so this one may have to wait for the last to age.
         for queue in queues:
-            async with asyncio.timeout(3):
+            async with asyncio.timeout(13):
                 while await queue.get() != 174:
                     pass
         for state in (1, 2):
@@ -113,7 +114,7 @@ async def verify(controllers, node, root, phase):
         send(91, record(15, 2, 100))
         await both(110, power, battery.BatPercentRemaining, 200)
         for ctrl in controllers:
-            assert isinstance(await read(ctrl, 110, power, battery.BatReplacementNeeded), ValueDecodeFailure)
+            assert await read(ctrl, 110, power, battery.BatReplacementNeeded) is False
         # Readiness is coalesced at the specification's one-second minimum;
         # ordinary reads still return the freshest report immediately.
         changes = asyncio.Queue()

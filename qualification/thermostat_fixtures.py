@@ -76,10 +76,19 @@ async def verify(controllers,node,root,phase):
     def mutations():
         return sum(r["short"]==EP and r["cluster"]==513 and (bytes.fromhex(r["zcl"])[0]&3==1 or bytes.fromhex(r["zcl"])[2]==2)
             for r in (json.loads(l) for l in (root/"unicast.jsonl").read_text().splitlines()))
+    async def settled(before):
+        # The node answers a write when it takes it. The device has it once it
+        # was sent and the mode, the last attribute of the read-back, read.
+        async with asyncio.timeout(5):
+            while True:
+                rows=[r["zcl"] for r in map(json.loads,(root/"unicast.jsonl").read_text().splitlines()) if (r["short"],r["cluster"])==(EP,513)]
+                if mutations()>before and rows[-1].endswith("1b001c00"):return
+                await asyncio.sleep(.05)
     for attr,value in [(a.SystemMode,4),(a.OccupiedHeatingSetpoint,2200),(a.SystemMode,0)]:
         before=mutations()
         result=await controllers[0].WriteAttribute(node,[(EP,attr(value))])
         assert result[0].Status==Status.Success,result
+        await settled(before)
         await wait(attr,value)
         assert mutations()==before+1
     for mode,amount,expected in [(0,1,2210),(2,127,2800),(0,-128,1520),(0,-128,700)]:
@@ -87,14 +96,18 @@ async def verify(controllers,node,root,phase):
         await controllers[1].SendCommand(node,EP,th.Commands.SetpointRaiseLower(mode=mode,amount=amount))
         await wait(a.OccupiedHeatingSetpoint,expected)
         assert mutations()==before+1
+    before=mutations()
     await controllers[0].WriteAttribute(node,[(EP,a.OccupiedHeatingSetpoint(2000))])
+    await settled(before)
     (root/"thermostat-knob.json").write_text("2200")
     before=mutations()
     await controllers[1].SendCommand(node,EP,th.Commands.SetpointRaiseLower(mode=0,amount=1))
     await wait(a.OccupiedHeatingSetpoint,2210)
     assert mutations()==before+1
     # Restore the final setpoint used by the restart assertions.
+    before=mutations()
     await controllers[0].WriteAttribute(node,[(EP,a.OccupiedHeatingSetpoint(700))])
+    await settled(before)
     before=mutations()
     for attr,value in [(a.SystemMode,3),(a.OccupiedHeatingSetpoint,2900)]:
         result=await controllers[0].WriteAttribute(node,[(EP,attr(value))])

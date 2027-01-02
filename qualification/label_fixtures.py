@@ -15,7 +15,7 @@ async def verify(controllers, node, phase):
     expected = "Bench temperature" if phase == "commission" else "Workshop °C"
     for ctrl in controllers:
         assert await read(ctrl, 2, label) == expected
-        assert await read(ctrl, 520, label) == "Bench movement"
+        assert (got := await read(ctrl, 520, label)) == "Bench movement", got
     subscription = await controllers[1].ReadAttribute(node, [(2, label)], reportInterval=(0, 2))
     received = asyncio.Queue()
     loop = asyncio.get_running_loop()

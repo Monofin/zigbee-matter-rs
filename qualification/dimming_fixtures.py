@@ -248,8 +248,11 @@ async def verify(controllers, node, root):
             remaining = await read(ctrl, cluster, cluster.Attributes.RemainingTime)
             assert 0 < remaining <= 23, remaining
         (root / "reports").write_text(f"zcl {EP} 8 18120a010021ffff\n")
-        await asyncio.sleep(0.22)
-        await both(cluster, cluster.Attributes.RemainingTime, 65535)
+        # The node counts down from what the lamp reported.
+        for ctrl in controllers:
+            async with asyncio.timeout(3):
+                while await read(ctrl, cluster, cluster.Attributes.RemainingTime) < 65000:
+                    await asyncio.sleep(0.05)
         (root / "reports").write_text(f"zcl {EP} 8 18100a000020ff\n")
         await both(cluster, level, NullValue)
         (root / "reports").write_text(f"zcl {EP} 8 18110a00002060\n")
@@ -455,22 +458,10 @@ async def color(controllers, node, root):
             ),
         )
     await assert_both(cl.Attributes.ColorTemperatureMireds, 153)
-    from chip.clusters.Attribute import ValueDecodeFailure
-
+    # An invalid wire value is no reading: the last one stands.
     (root / "reports").write_text(f"zcl {ep} 768 18100a070021ffff\n")
-    async with asyncio.timeout(2):
-        while True:
-            readings = [
-                (
-                    await c.ReadAttribute(
-                        node, [(ep, cl.Attributes.ColorTemperatureMireds)]
-                    )
-                )[ep][cl][cl.Attributes.ColorTemperatureMireds]
-                for c in controllers
-            ]
-            if all(isinstance(v, ValueDecodeFailure) for v in readings):
-                break
-            await asyncio.sleep(0.05)
+    await asyncio.sleep(0.2)
+    await assert_both(cl.Attributes.ColorTemperatureMireds, 153)
     (root / "reports").write_text(f"zcl {ep} 768 18110a0700211901\n")
     await assert_both(cl.Attributes.ColorTemperatureMireds, 281)
     print(

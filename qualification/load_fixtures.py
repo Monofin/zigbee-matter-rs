@@ -41,7 +41,12 @@ async def verify(controllers, node, root, phase):
                     assert frame[2] == opcode, (row["short"], frame[2])
                     mutations[row["short"]] += 1
         assert mutations == Counter(accepted), (mutations, accepted)
+        # The commands are answered; the lights' own reports follow.
         for ctrl in controllers:
-            records = await ctrl.ReadAttribute(node, [(ep, C.OnOff.Attributes.OnOff) for ep in accepted])
-            assert all(records[ep][C.OnOff][C.OnOff.Attributes.OnOff] is expected for ep in accepted)
+            async with asyncio.timeout(5):
+                while True:
+                    records = await ctrl.ReadAttribute(node, [(ep, C.OnOff.Attributes.OnOff) for ep in accepted])
+                    if all(records[ep][C.OnOff][C.OnOff.Attributes.OnOff] is expected for ep in accepted):
+                        break
+                    await asyncio.sleep(.05)
     print(f"PASS {phase} concurrent commands on two fabrics: accepted counts and seconds {positions}; one wire mutation per success", flush=True)

@@ -46,30 +46,24 @@ with tempfile.TemporaryDirectory(prefix="identity-check-") as temporary:
     zones.write_text(json.dumps(damaged))
     run("--check-restore", "IAS backup belongs to another network")
     zones.write_bytes(original_zones)
-    fabric = copy / "fabrics" / "k_0002"
-    saved = fabric.read_bytes()
-    fabric.write_bytes(b"truncated")
-    run("--check-restore", "Error")
-    assert fabric.read_bytes() == b"truncated"
-    fabric.write_bytes((fabric.parent / "k_0001").read_bytes())
-    run("--check-restore", "Error")
-    fabric.write_bytes(saved)
-    run("--check-restore")
-    # All startup decoders run over a read-only mount, including scene owner
-    # reconciliation. A syntactically valid fabric alone cannot qualify a copy.
-    # Basic settings, UTC floor, time source, fan settings, scene ownership, label page zero,
-    # then endpoint 20's scene partition in this fixture's collision-free map.
-    for name in ("k_0100", "k_0105", "k_0106", "k_1002", "k_1004", "k_1100", "k_2114"):
-        path = copy / "fabrics" / name
-        content = path.read_bytes() if path.exists() else None
-        path.write_bytes(b"truncated")
-        run("--check-restore", "Error")
-        assert path.read_bytes() == b"truncated"
-        if content is None:
-            path.unlink()
-        else:
-            path.write_bytes(content)
-    run("--check-restore")
+    # The Matter node keeps its credentials and its state (fabrics, access
+    # control, groups, scenes) in two files. Neither may be missing, cut short
+    # or the other one, and a check must leave it as it found it.
+    node = copy / "fabrics" / "weft"
+    saved = {name: (node / name).read_bytes() for name in ("factory.tlv", "state.tlv")}
+    factory, state_record = saved.values()
+    for name, content in saved.items():
+        path = node / name
+        for damage in (b"", b"truncated", content[:len(content) // 2], content[:-1],
+                       state_record if name == "factory.tlv" else factory):
+            path.write_bytes(damage)
+            run("--check-restore", "Error")
+            assert path.read_bytes() == damage
+        path.unlink()
+        run("--check-restore", name)
+        assert not path.exists()
+        path.write_bytes(content)
+        run("--check-restore")
     changed = dict(original, sensor_ieee="112233445566ffff")
     manifest.write_text(json.dumps(changed))
     run("--check-config", "Matter endpoint 2 belongs to another physical device")

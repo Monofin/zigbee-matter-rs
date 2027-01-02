@@ -70,7 +70,7 @@ async def verify(controllers,node,root,phase):
         expected_mask=sum(1<<f for f in fields) | ((1<<17)|(1<<18) if fields is COVER else 0)
         await both(ep,0xfffc,expected_mask)
         attrs=await read(controllers[0],ep,0xfffb)
-        assert set(attrs)==set(fields)|set(range(0xfff8,0xfffe)),attrs
+        assert set(attrs)==set(fields)|{0xfff8,0xfff9,0xfffb,0xfffc,0xfffd},attrs
         send(short,[record(dp,ty,raw) for dp,ty,raw,value in fields.values()])
         for ident,(dp,ty,raw,value) in fields.items():
             await both(ep,ident,value);cases+=1

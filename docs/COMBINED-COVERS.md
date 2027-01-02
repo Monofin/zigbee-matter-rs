@@ -2,10 +2,10 @@
 
 > **Results from the earlier Matter stack.** The bridge moved to
 > [Weft](https://github.com/Monofin/weft) on 19 December 2026. The native
-> two-fabric runs recorded here were made before that, and the suite does not
-> run against the current bridge ([why](../README.md#qualifying-a-migration)).
-> They still describe the Zigbee side; they are not evidence for the current
-> Matter side.
+> two-fabric runs recorded here were made before that, so they are evidence for
+> the Zigbee side only. The suite was ported to the current bridge on 2 January
+> 2027 and covers the Matter side
+> ([how to run it](../README.md#qualifying-a-migration)).
 
 An interviewed Zigbee `Tilt Blind - Lift and Tilt` (type 8) can expose one
 standard Matter Window Covering endpoint with Lift, Tilt, PositionAwareLift

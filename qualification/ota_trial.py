@@ -112,7 +112,16 @@ def run(root, image):
             docker("restart", "-t", "5", container)
             until(ready, "coordinator failed to resume")
 
+        def serving():
+            # A bridge that exits leaves its state unlocked, and every later
+            # step fails for that alone: show why it exited instead.
+            log = docker("logs", container)
+            running = docker("inspect", "-f", "{{.State.Running}}", container).stdout.strip()
+            assert running == "true", f"bridge exited:\n{log.stdout}{log.stderr}"
+            return "Matter endpoints (bridge -> node)" in log.stdout + log.stderr
+
         until(ready, "coordinator failed to start")
+        until(serving, "Matter failed to start")
         assert admin("--ota-cancel", IEEE, check=False).returncode != 0
         assert request(21, 1, QUERY)[2:] == bytes.fromhex("0298")
         assert request(20, 1, QUERY[:-2] + bytes.fromhex("0600"))[2:] == bytes.fromhex("0298")

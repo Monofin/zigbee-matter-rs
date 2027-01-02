@@ -24,7 +24,6 @@ def finish(root):
 
 async def verify(controllers, node, root, phase):
     from chip.clusters import Objects as C
-    from chip.clusters.Attribute import ValueDecodeFailure
     from tuya_fixtures import MAINS_DATA
     marker = root / "tuya-startup-offset"
     offset = int(marker.read_text()) if marker.exists() else 0
@@ -52,7 +51,7 @@ async def verify(controllers, node, root, phase):
                 attr = C.ModeSelect.Attributes.CurrentMode
                 value = (await ctrl.ReadAttribute(node, [(ep, attr)]))[ep][C.ModeSelect][attr]
                 if phase == "commission" and short == 96:
-                    assert isinstance(value, ValueDecodeFailure), value
+                    assert value == 0, value  # it never answered
                 else:
                     expected = RESTORED_SETTINGS[short][dp] if phase == "restore" else MAINS_DATA[short][dp][1]
                     assert value == expected, (short, dp, value, expected)

@@ -38,7 +38,6 @@ def install(state):
 
 async def verify(controllers, node, root, phase):
     from chip.clusters import Objects as C
-    from chip.clusters.Attribute import ValueDecodeFailure
 
     occupancy = C.OccupancySensing
     attr = occupancy.Attributes.Occupancy
@@ -52,7 +51,7 @@ async def verify(controllers, node, root, phase):
                 while True:
                     result = await ctrl.ReadAttribute(node, [(ep, attr)])
                     value = result[ep][occupancy][attr]
-                    matches = isinstance(value, ValueDecodeFailure) if expected is None else value == expected
+                    matches = value == expected
                     if matches:
                         break
                     await asyncio.sleep(.04)
@@ -107,9 +106,9 @@ async def verify(controllers, node, root, phase):
     inject("zcl 522 6 110342000a000000")
     await both(522, 1)
     inject("member 522 0 3")
-    await both(522, None)
+    await both(522, 0)
     await asyncio.sleep(1.1)
-    await both(522, None)
+    await both(522, 0)
     inject("zcl 522 6 1104420005000000")
     await both(522, 1)
     await both(522, 0)

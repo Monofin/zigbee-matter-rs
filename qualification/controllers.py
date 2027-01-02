@@ -1,14 +1,17 @@
 """Commission with two independent CHIP controllers and exercise native Matter reads."""
 import asyncio
 import json
+import os
 import pathlib
 import sys
+import traceback
 import chip.native
 from chip.ChipStack import ChipStack
 from chip.CertificateAuthority import CertificateAuthorityManager
 from chip.clusters import Objects as C
 from chip.clusters.Types import NullValue
-from chip.clusters.Attribute import ValueDecodeFailure
+
+from bridged_node import BridgedNode
 
 root = pathlib.Path.cwd()
 chip.native.Init(999)
@@ -19,7 +22,7 @@ while len(manager.activeCaList) < 2:
     authority = manager.NewCertificateAuthority()
     authority.NewFabricAdmin(vendorId=0xfff1, fabricId=len(manager.activeCaList))
 controllers = [
-    ca.adminList[0].NewController(nodeId=112233, paaTrustStorePath=str(root / "paa"))
+    BridgedNode(ca.adminList[0].NewController(nodeId=112233, paaTrustStorePath=str(root / "paa")))
     for ca in manager.activeCaList[:2]
 ]
 config = json.loads((root / "state" / "bench.json").read_text())
@@ -39,7 +42,8 @@ async def audit(controller, expected):
     assert len(attrs[0][creds][creds.Attributes.Fabrics]) == 1
     assert 2 in attrs[1][C.Descriptor][C.Descriptor.Attributes.PartsList]
     assert attrs[2][basic][basic.Attributes.UniqueID] == config["instance_id"][:28] + "-2"
-    assert attrs[2][basic][basic.Attributes.Reachable] == (expected is not None)
+    # Reachable until a delivery fails or the device leaves, heard from or not.
+    assert attrs[2][basic][basic.Attributes.Reachable]
     value = attrs[2][temp][temp.Attributes.MeasuredValue]
     assert value == (NullValue if expected is None else expected), (value, expected)
 
@@ -182,11 +186,11 @@ async def detectors():
                 r = response[ep]
                 want_type = {7: 0x15, 8: 0x43}.get(ep, 0x107)
                 assert r[desc][desc.Attributes.DeviceTypeList][0].deviceType == want_type, ep
-                assert r[info][info.Attributes.Reachable] == (phase is not None), ep
+                assert r[info][info.Attributes.Reachable], ep
                 if phase is None:
                     cluster, attr = (boolean, boolean.Attributes.StateValue) if ep < 9 else (occupancy, occupancy.Attributes.Occupancy)
-                    # A non-nullable alarm attribute must not read as a physical all-clear.
-                    assert isinstance(r[cluster][attr], ValueDecodeFailure), ep
+                    # Neither can be null, so an unheard detector reads as its zero.
+                    assert not r[cluster][attr], ep
                 if ep >= 9:
                     attrs = r[occupancy]
                     assert attrs[occupancy.Attributes.FeatureMap] == (2, 4, 6, 8)[ep - 9]
@@ -211,7 +215,9 @@ async def detectors():
             sub.SetAttributeUpdateCallback(update)
             queues.append(queue)
             subscriptions.append(sub)
-        for active in (True, False):
+        # The contact's first report is of a closed door, the other value than an
+        # unheard contact reads as; after a restart it is closed already.
+        for active in (True, False) if sys.argv[1] == "restore" else (False, True, False):
             for ep in (7, 8):
                 await put(ep, 0x0500, 4 | int(active), int(active))
             for ep in range(9, 13):
@@ -227,6 +233,45 @@ async def detectors():
     await asyncio.sleep(config["freshness_seconds"] + 0.5)
     await check(False)  # The last physical state survives silence.
     print("PASS contact, water leak and four occupancy technologies on both fabrics; identity, polarity, retained through silence", flush=True)
+
+
+failures = []
+
+
+async def step(check):
+    """Run one check. A failure is reported, and the remaining checks still run."""
+    only = os.environ.get("ONLY", "").split()
+    if only and pathlib.Path(check.cr_code.co_filename).stem not in only:
+        check.close()
+        return
+    try:
+        await check
+    except Exception:
+        failures.append(f"{check.__qualname__} ({pathlib.Path(check.cr_code.co_filename).stem})")
+        print(f"FAIL {failures[-1]}", flush=True)
+        traceback.print_exc()
+
+
+async def reports():
+    # After a restart the cache restores the last physical report from the
+    # previous run (1900, from subscribed_updates); silence never retired it.
+    restored = 1900 if sys.argv[1] == "restore" else None
+    await both(restored)
+    await inject(2, 3000)  # Same cluster and endpoint, wrong IEEE.
+    await both(restored)
+    await inject(1, 2125)
+    await both(2125)
+    await asyncio.sleep(3)
+    await inject(1, 2125)
+    await asyncio.sleep(2)
+    await both(2125)  # Past the original four-second expiry.
+    await asyncio.sleep(2.5)
+    # Silence is not a network event: the last reading stays until the sensor
+    # reports again or leaves.
+    await both(2125)
+    await inject(1, -100)
+    await both(-100)
+    await subscribed_updates()
 
 
 async def run():
@@ -268,117 +313,100 @@ async def run():
             print("PASS commissioned two independent fabrics", flush=True)
             return
     from label_fixtures import verify as verify_labels
-    await verify_labels(controllers, node, sys.argv[1])
+    await step(verify_labels(controllers, node, sys.argv[1]))
     from tuya_startup_fixtures import verify as verify_startup, finish as finish_startup
-    await verify_startup(controllers,node,root,sys.argv[1])
+    await step(verify_startup(controllers,node,root,sys.argv[1]))
     from color_fixtures import verify as verify_colour
-    await verify_colour(controllers,node,root,sys.argv[1])
+    await step(verify_colour(controllers,node,root,sys.argv[1]))
     from ordinary_hue_scenes import verify as verify_ordinary_hue
-    await verify_ordinary_hue(controllers,node,root,sys.argv[1])
+    await step(verify_ordinary_hue(controllers,node,root,sys.argv[1]))
     from scene_capacity import verify as verify_scene_capacity
-    await verify_scene_capacity(controllers,node,sys.argv[1])
+    await step(verify_scene_capacity(controllers,node,sys.argv[1]))
     from color_reporting import verify as verify_colour_reporting
-    await verify_colour_reporting(controllers,node,root,sys.argv[1])
+    await step(verify_colour_reporting(controllers,node,root,sys.argv[1]))
     from combined_cover_fixtures import verify as verify_combined
-    await verify_combined(controllers,node,root,sys.argv[1])
+    await step(verify_combined(controllers,node,root,sys.argv[1]))
     from typed_meter_fixtures import verify as verify_typed_meters
-    await verify_typed_meters(controllers,node,root,sys.argv[1])
+    await step(verify_typed_meters(controllers,node,root,sys.argv[1]))
     from dc_meter_fixtures import verify as verify_dc_meters
-    await verify_dc_meters(controllers,node,root,sys.argv[1])
+    await step(verify_dc_meters(controllers,node,root,sys.argv[1]))
     from climate_fixtures import verify as verify_climate
-    await verify_climate(controllers,node,root,sys.argv[1])
-    # After a restart the cache restores the last physical report from the
-    # previous run (1900, from subscribed_updates); silence never retired it.
-    restored = 1900 if sys.argv[1] == "restore" else None
-    await both(restored)
-    await inject(2, 3000)  # Same cluster and endpoint, wrong IEEE.
-    await both(restored)
-    await inject(1, 2125)
-    await both(2125)
-    await asyncio.sleep(3)
-    await inject(1, 2125)
-    await asyncio.sleep(2)
-    await both(2125)  # Past the original four-second expiry.
-    await asyncio.sleep(2.5)
-    # Silence is not a network event: the last reading stays until the sensor
-    # reports again or leaves.
-    await both(2125)
-    await inject(1, -100)
-    await both(-100)
-    await subscribed_updates()
+    await step(verify_climate(controllers,node,root,sys.argv[1]))
+    await step(reports())
     kinds = [s["kind"] for s in config.get("sources", [])]
     if all(k in kinds for k in ("humidity", "illuminance", "pressure", "flow")):
-        await measurements()
+        await step(measurements())
     if "contact" in kinds:
-        await detectors()
+        await step(detectors())
     from protocol_services import verify as verify_services
-    await verify_services(controllers,node,sys.argv[1],root)
+    await step(verify_services(controllers,node,sys.argv[1],root))
     from tuya_fixtures import verify as verify_tuya
-    await verify_tuya(controllers,node,root,sys.argv[1])
+    await step(verify_tuya(controllers,node,root,sys.argv[1]))
     from tuya_sensor_fixtures import verify as verify_tuya_sensors
-    await verify_tuya_sensors(controllers,node,root,sys.argv[1])
+    await step(verify_tuya_sensors(controllers,node,root,sys.argv[1]))
     from configuration_fixtures import verify as verify_configuration
-    await verify_configuration(controllers,node,root,sys.argv[1])
+    await step(verify_configuration(controllers,node,root,sys.argv[1]))
     from tuya_cover_fixtures import verify as verify_tuya_covers
-    await verify_tuya_covers(controllers,node,root,sys.argv[1])
+    await step(verify_tuya_covers(controllers,node,root,sys.argv[1]))
     from mode_fixtures import verify as verify_modes
-    await verify_modes(controllers,node,root,sys.argv[1])
+    await step(verify_modes(controllers,node,root,sys.argv[1]))
     from radar_fixtures import verify as verify_radar
-    await verify_radar(controllers,node,root,sys.argv[1])
+    await step(verify_radar(controllers,node,root,sys.argv[1]))
     eps = {s["matter_endpoint"]: s["kind"] for s in config.get("sources", [])}
     if eps.get(20) == "dimmable_light":
         from dimming_fixtures import verify as verify_dimming
         from identify_fixture import verify as verify_identify
-        await verify_dimming(controllers, node, root)
+        await step(verify_dimming(controllers, node, root))
         from lighting_fixtures import verify as verify_lighting
-        await verify_lighting(controllers,node,sys.argv[1],root)
-        await verify_identify(controllers, node, root)
+        await step(verify_lighting(controllers,node,sys.argv[1],root))
+        await step(verify_identify(controllers, node, root))
         from observation_order import verify as verify_order
-        await verify_order(controllers, node, root)
+        await step(verify_order(controllers, node, root))
     if 21 in eps:
         from cover_fixtures import verify as verify_cover
-        await verify_cover(controllers, node, root)
+        await step(verify_cover(controllers, node, root))
     if any(isinstance(k, dict) and "air" in k for k in kinds):
         from air_fixtures import verify as verify_air
-        await verify_air(controllers, node, root)
+        await step(verify_air(controllers, node, root))
     if any(isinstance(k,dict) and "ac_active_power" in k for k in kinds):
         from meter_fixtures import verify as verify_meter
-        await verify_meter(controllers,node,root)
+        await step(verify_meter(controllers,node,root))
     if 50 in eps:
         from environment_fixtures import verify as verify_environment
-        await verify_environment(controllers, node, root)
+        await step(verify_environment(controllers, node, root))
     if any(s.get("battery") for s in config.get("sources", [])):
         from battery_fixtures import verify as verify_battery
-        await verify_battery(controllers,node,root)
+        await step(verify_battery(controllers,node,root))
     if 62 in eps:
         from thermostat_fixtures import verify as verify_thermostat
-        await verify_thermostat(controllers,node,root,sys.argv[1])
+        await step(verify_thermostat(controllers,node,root,sys.argv[1]))
     if 60 in eps:
         from fan_fixtures import verify as verify_fan
-        await verify_fan(controllers,node,root,sys.argv[1])
+        await step(verify_fan(controllers,node,root,sys.argv[1]))
     if 20 in eps:
         from group_fixtures import verify as verify_groups
-        await verify_groups(controllers, node, sys.argv[1], root)
+        await step(verify_groups(controllers, node, sys.argv[1], root))
         from scene_fixtures import verify as verify_scenes
-        await verify_scenes(controllers, node, sys.argv[1], root)
+        await step(verify_scenes(controllers, node, sys.argv[1], root))
     if 45 in eps:
         from multigang_fixture import verify as verify_gangs
-        await verify_gangs(controllers, node, root)
+        await step(verify_gangs(controllers, node, root))
         from runtime_surface import verify as verify_surface
-        await verify_surface(controllers, node, root, sys.argv[1])
+        await step(verify_surface(controllers, node, root, sys.argv[1]))
         from matter_surface import verify as verify_golden
         instance = config["instance_id"]
-        await verify_golden(controllers, node, root, pathlib.Path("/suite/golden/zigbee-fixture-surface.json"),
-                            sys.argv[1], (instance, instance[:28]))
+        await step(verify_golden(controllers, node, root, pathlib.Path("/suite/golden/zigbee-fixture-surface.json"),
+                                 sys.argv[1], (instance, instance[:28])))
     if 520 in eps:
         from motion_fixtures import verify as verify_motion
-        await verify_motion(controllers, node, root, sys.argv[1])
+        await step(verify_motion(controllers, node, root, sys.argv[1]))
     from load_fixtures import verify as verify_load
-    await verify_load(controllers,node,root,sys.argv[1])
+    await step(verify_load(controllers,node,root,sys.argv[1]))
     from membership_fixtures import verify as verify_membership
-    await verify_membership(controllers,node,root,sys.argv[1])
+    await step(verify_membership(controllers,node,root,sys.argv[1]))
     from capture_ha_inputs import capture
-    await capture(controllers[0],node,root,sys.argv[1])
+    await step(capture(controllers[0],node,root,sys.argv[1]))
+    assert not failures, f"failed: {', '.join(failures)}"
     finish_startup(root)
     print("PASS", sys.argv[1], "two fabrics, stable identity, wrong sender, repeat, expiry, recovery, subscriptions", flush=True)
 

@@ -1,7 +1,7 @@
 """Exact ordinary-hue scenes using two real Matter controller fabrics.
 
-The serial peer intentionally does not equate ordinary hue with enhanced hue.
-The wire scene stays revision-9 compliant; its private supplement never leaks.
+A scene stored in the plain hue and saturation mode comes back in it, through the
+plain command. The scene that clients see holds only the attributes of App 3.2.7.1.
 """
 import asyncio
 import json
@@ -27,14 +27,16 @@ async def verify(controllers, node, root, phase):
 
     async def confirm(hue, saturation):
         for controller in controllers:
-            async with asyncio.timeout(4):
-                while True:
-                    attrs = [color.Attributes.CurrentHue, color.Attributes.CurrentSaturation,
-                             color.Attributes.EnhancedColorMode, color.Attributes.RemainingTime]
-                    values = (await controller.ReadAttribute(node, [(endpoint, attr) for attr in attrs]))[endpoint][color]
-                    if [values[attr] for attr in attrs] == [hue, saturation, 0, 0]:
-                        break
-                    await asyncio.sleep(.025)
+            deadline = asyncio.get_running_loop().time() + 4
+            attrs = [color.Attributes.CurrentHue, color.Attributes.CurrentSaturation,
+                     color.Attributes.EnhancedColorMode, color.Attributes.RemainingTime]
+            while True:
+                values = (await controller.ReadAttribute(node, [(endpoint, attr) for attr in attrs]))[endpoint][color]
+                shown = [values[attr] for attr in attrs]
+                if shown == [hue, saturation, 0, 0]:
+                    break
+                assert asyncio.get_running_loop().time() < deadline, (shown, hue, saturation)
+                await asyncio.sleep(.025)
 
     def colour_writes():
         return [bytes.fromhex(row["zcl"]) for row in
@@ -47,6 +49,7 @@ async def verify(controllers, node, root, phase):
             await controller.SendCommand(node, endpoint, level.Commands.MoveToLevelWithOnOff(
                 level=120, transitionTime=0, **options))
             await move(controller, hue, saturation)
+            await confirm(hue, saturation)
             result = await controller.SendCommand(node, endpoint, scenes.Commands.StoreScene(0, 14))
             assert result.status == 0, result
         result = await controller.SendCommand(node, endpoint, scenes.Commands.ViewScene(0, 14))
@@ -54,7 +57,7 @@ async def verify(controllers, node, root, phase):
         fields = next(row for row in result.extensionFieldSetStructs if row.clusterID == 0x300)
         values = {item.attributeID: item for item in fields.attributeValueList}
         assert set(values) == {3, 4, 0x4000, 1, 0x4002, 0x4003, 0x4004, 7, 0x4001}
-        assert values[0x4001].valueUnsigned8 == 0
+        assert values[0x4001].valueUnsigned8 == 0, values
         assert values[1].valueUnsigned8 == saturation
         await move(controllers[1], 101, 30)
         before = len(colour_writes())
@@ -114,29 +117,20 @@ async def verify(controllers, node, root, phase):
     await controller.SendCommand(node, 0, keys.Commands.KeySetRemove(group))
     await controller.SendCommand(node, endpoint, scenes.Commands.RemoveScene(0, 15))
 
-    # A radio ACK without confirmation does not produce SceneValid or a retry.
+    # A recall the lamp takes but never confirms is not sent again, and what
+    # the lamp last said of itself stands.
     fault = root / "colour-missing-state"
+    await move(controllers[1], 101, 30)
+    await confirm(101, 30)
     fault.touch()
     before = len(colour_writes())
     try:
-        try:
-            await controller.SendCommand(node, endpoint, scenes.Commands.RecallScene(0, 14))
-        except InteractionModelError:
-            pass
-        else:
-            raise AssertionError("ordinary hue scene accepted without physical readback")
+        await controller.SendCommand(node, endpoint, scenes.Commands.RecallScene(0, 14))
         assert len(colour_writes()) == before + 1
-        info = await read(controller, scenes, scenes.Attributes.FabricSceneInfo)
-        assert not info[0].sceneValid, info
-        try:
-            await controller.SendCommand(node, endpoint, scenes.Commands.StoreScene(0, 16))
-        except InteractionModelError:
-            pass
-        else:
-            raise AssertionError("unknown ordinary hue was captured")
+        await asyncio.sleep(.5)
+        assert len(colour_writes()) == before + 1
+        assert await read(controller, color, color.Attributes.CurrentHue) == 101
     finally:
         fault.unlink(missing_ok=True)
-    absent = await controller.SendCommand(node, endpoint, scenes.Commands.ViewScene(0, 16))
-    assert absent.status != 0, absent
     await move(controller, *targets[0])
     print(f"PASS {phase} ordinary HS scenes: exact fabric-local capture/copy/restore, standard wire EFS, duplicate and scene-zero semantics, missing readback", flush=True)

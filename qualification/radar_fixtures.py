@@ -18,7 +18,6 @@ def install(state):
 
 async def verify(controllers, node, root, phase):
     from chip.clusters import Objects as C
-    from chip.clusters.Attribute import ValueDecodeFailure
     from chip.interaction_model import InteractionModelError
 
     sensitivity = C.BooleanStateConfiguration
@@ -44,11 +43,6 @@ async def verify(controllers, node, root, phase):
                 while await read(ctrl, cluster, attr) != expected:
                     await asyncio.sleep(.025)
 
-    async def unknown(cluster, attr):
-        for ctrl in controllers:
-            async with asyncio.timeout(3):
-                while not isinstance(await read(ctrl, cluster, attr), ValueDecodeFailure):
-                    await asyncio.sleep(.025)
 
     await both(sensitivity, sensitivity.Attributes.FeatureMap, 8)
     await both(sensitivity, sensitivity.Attributes.SupportedSensitivityLevels, 10)
@@ -73,7 +67,9 @@ async def verify(controllers, node, root, phase):
         before = len(writes())
         result = await ctrl.WriteAttribute(node, [(EP, attr(value))])
         assert all(int(r.Status) == 0 for r in result), result
-        new = writes()[before:]
+        async with asyncio.timeout(5):
+            while not (new := writes()[before:]):
+                await asyncio.sleep(.05)
         assert len(new) == 1 and bytes.fromhex(new[0]["zcl"])[5:] == record(dp, 2, wire), new
         await both(sensitivity if attr is level else occupancy, attr, value)
 
@@ -86,7 +82,8 @@ async def verify(controllers, node, root, phase):
 
     # A fractional device setting is not changed or rounded to fit the standard.
     send(record(102, 2, 25))
-    await unknown(occupancy, hold)
+    await asyncio.sleep(.2)
+    await both(occupancy, hold, 1)
     await both(sensitivity, level, 9)
     send(record(102, 2, 20))
     await both(occupancy, hold, 2)
@@ -95,11 +92,15 @@ async def verify(controllers, node, root, phase):
     (root / "tuya-drop-all").touch()
     before = len(writes())
     try:
-        try:
-            result = await controllers[1].WriteAttribute(node, [(EP, hold(2))])
-            assert all(int(r.Status) != 0 for r in result), result
-        except (InteractionModelError, TimeoutError):
-            pass
+        # The node answers a write when it takes it; the setting stays the
+        # radar's last until the radar confirms another.
+        result = await controllers[1].WriteAttribute(node, [(EP, hold(3))])
+        assert all(int(r.Status) == 0 for r in result), result
+        async with asyncio.timeout(5):
+            while len(writes()) == before:
+                await asyncio.sleep(.05)
+        await asyncio.sleep(.5)
+        await both(occupancy, hold, 2)
         assert len(writes()) == before + 1
     finally:
         (root / "tuya-drop-all").unlink()
