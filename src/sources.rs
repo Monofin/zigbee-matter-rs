@@ -40,7 +40,8 @@ pub struct Routes {
     pub motion: crate::motion::Motion,
     pub tuya: crate::tuya::Routes,
     pub lighting: BTreeMap<u16, (u64, u8)>,
-    /// Lighting parts the bridge owns, for endpoints in `lighting`.
+    /// Lighting parts the bridge owns. An endpoint here but not in `lighting`
+    /// is an outlet without On/Off, so it has no Lighting attributes to read.
     pub emulated: BTreeMap<u16, crate::emulation::Parts>,
     /// Endpoints whose Identify TriggerEffect the bridge plays as timed Identify.
     pub emulated_effects: BTreeSet<u16>,
@@ -360,6 +361,19 @@ impl Routes {
                     }
                     if let Some(definition) = projection.mode_definition() {
                         features.modes.insert(s.matter_endpoint, definition);
+                    }
+                    // As for any plug-in unit (see below): the device keeps its
+                    // own power-on setting, and the bridge emulates the rest.
+                    if matches!(s.kind, Kind::Outlet | Kind::OnOffLight) {
+                        features.lighting.insert(s.matter_endpoint);
+                        emulated.insert(
+                            s.matter_endpoint,
+                            crate::emulation::Parts {
+                                timers: true,
+                                startup: projection.startup_field().is_none(),
+                                ..Default::default()
+                            },
+                        );
                     }
                     tuya.insert(s.matter_endpoint, projection)?;
                     if let Some((path, a)) = s.kind.meter() {
@@ -712,7 +726,8 @@ impl Routes {
                             power.insert(s.matter_endpoint, (ieee, s.endpoint));
                         }
                         // An outlet without On/Off: a settable Binary Output
-                        // or Value is its OnOff, without Lighting.
+                        // or Value is its OnOff, and the bridge owns all its
+                        // Lighting.
                         Kind::Outlet
                             if !servers.contains(&6)
                                 && let Some(cluster) =
@@ -720,6 +735,15 @@ impl Routes {
                         {
                             binary_cluster = Some(cluster);
                             binary_outputs.insert(s.matter_endpoint, ((ieee, s.endpoint), cluster));
+                            features.lighting.insert(s.matter_endpoint);
+                            emulated.insert(
+                                s.matter_endpoint,
+                                crate::emulation::Parts {
+                                    timers: true,
+                                    startup: true,
+                                    ..Default::default()
+                                },
+                            );
                         }
                         Kind::Outlet | Kind::DimmableOutlet => {
                             ensure!(
@@ -1025,6 +1049,17 @@ impl Routes {
     /// Whether some Matter endpoint comes from this device.
     pub fn bridges(&self, ieee: u64) -> bool {
         self.profiles.keys().any(|&(i, _)| i == ieee)
+    }
+    /// Where the bridge-owned Lighting of `id` is kept (see `emulation`).
+    pub fn emulation_key(&self, id: u16) -> String {
+        if let Some(outlet) = self.tuya.power(id) {
+            return crate::emulation::Emulation::key(outlet.peer, outlet.component());
+        }
+        let peer = match self.binary_outputs.get(&id) {
+            Some(&(peer, _)) => peer,
+            None => self.lighting[&id],
+        };
+        crate::emulation::Emulation::key(peer, None)
     }
     pub fn interested(&self, ep: u8, cl: u16) -> bool {
         self.wanted.contains(&(ep, cl)) || self.tuya.interested(ep, cl)
@@ -1511,6 +1546,78 @@ mod tests {
         Ok(())
     }
 
+    /// The check the bridge makes of its configuration before it starts.
+    fn served(routes: &Routes) -> Result<()> {
+        let settings = matter_frontend::Instance {
+            instance_id: "0123456789abcdef0123456789abcdef",
+            passcode: 20202021,
+            discriminator: 3840,
+            matter_port: 5540,
+            freshness: std::time::Duration::from_secs(3600),
+            bridge_name: "Test",
+        };
+        matter_frontend::check_served(&settings, &routes.kinds, &routes.features)
+    }
+
+    /// Matter requires the Lighting feature on every plug-in unit, so an
+    /// outlet without it is refused when the bridge starts.
+    #[test]
+    fn reviewed_tuya_outlets_are_served_and_keep_their_own_power_on_setting() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let text = |s: &str| {
+            let mut b = vec![s.len() as u8];
+            b.extend(s.bytes());
+            b
+        };
+        let sockets = |maker: &str, properties: &[&str]| -> Result<Routes> {
+            let rows = [
+                serde_json::json!({"unix_ms":0,"event":"target","ieee":"1122334455660010","short":9,"identity_source":"announcement"}),
+                serde_json::json!({"unix_ms":0,"event":"active_endpoints","sequence":1,"endpoints":[1]}),
+                serde_json::json!({"unix_ms":0,"event":"simple_descriptor","sequence":2,"endpoint":1,
+                    "descriptor":{"profile":260,"device":0x0051,"version":1,"servers":[0,0xef00],"clients":[]}}),
+                serde_json::json!({"unix_ms":0,"event":"attribute","sequence":3,"endpoint":1,"cluster":0,"attribute":4,
+                    "result":"value","data_type":0x42,"bytes":text(maker)}),
+                serde_json::json!({"unix_ms":0,"event":"attribute","sequence":3,"endpoint":1,"cluster":0,"attribute":5,
+                    "result":"value","data_type":0x42,"bytes":text("TS0601")}),
+                serde_json::json!({"unix_ms":0,"event":"finished"}),
+            ]
+            .iter()
+            .map(|r| format!("{r}\n"))
+            .collect::<String>();
+            std::fs::write(dir.join("tuya.jsonl"), rows)?;
+            let sources: Vec<_> = (2..)
+                .zip(properties)
+                .map(|(id, property)| Source {
+                    matter_endpoint: id,
+                    interview: Some("tuya.jsonl".into()),
+                    tuya: Some(crate::tuya::Binding {
+                        property: (*property).into(),
+                        radar_hold_time_default: None,
+                    }),
+                    ..source(Kind::Outlet, "1122334455660010")
+                })
+                .collect();
+            Routes::new(&sources, dir)
+        };
+        let timers = crate::emulation::Parts { timers: true, ..Default::default() };
+        let double = sockets("_TZE284_lq0ffndf", &["state_left", "state_right"])?;
+        served(&double)?;
+        assert_eq!(double.emulated, BTreeMap::from([(2, timers), (3, timers)]));
+        // Two outlets on one Zigbee endpoint each keep their own timers.
+        assert_eq!(double.emulation_key(2), "1122334455660010-01-left");
+        assert_eq!(double.emulation_key(3), "1122334455660010-01-right");
+        // There are no Lighting attributes to read or to expect in reports.
+        assert!(double.lighting.is_empty() && double.power.is_empty());
+        for maker in ["_TZE200_gbagoilo", "_TZE284_xnwxmj8z"] {
+            let single = sockets(maker, &["state"])?;
+            served(&single)?;
+            assert_eq!(single.emulated, BTreeMap::from([(2, timers)]));
+            assert_eq!(single.emulation_key(2), "1122334455660010-01");
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_settable_binary_output_is_an_outlet() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -1542,6 +1649,12 @@ mod tests {
         let routes = Routes::new(&[outlet("output.jsonl")], dir)?;
         assert_eq!(routes.binary_outputs[&2], ((0x1122334455660010, 1), 0x10));
         assert!(routes.power.is_empty() && routes.interested(1, 0x10));
+        // It has nothing but its OnOff, so the bridge owns all its Lighting.
+        served(&routes)?;
+        let all = crate::emulation::Parts { timers: true, startup: true, ..Default::default() };
+        assert_eq!(routes.emulated[&2], all);
+        assert!(routes.lighting.is_empty());
+        assert_eq!(routes.emulation_key(2), "1122334455660010-01");
         let on = [0x18, 1, 0x0a, 0x55, 0x00, 0x10, 1];
         assert_eq!(routes.observe(0x1122334455660010, 1, 0x10, &on), vec![((2, 6, 0), Some(1))]);
         assert!(Routes::new(&[outlet("readonly.jsonl")], dir).is_err());

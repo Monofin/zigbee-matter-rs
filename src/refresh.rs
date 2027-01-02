@@ -70,8 +70,21 @@ pub fn startup(routes: &Routes) -> Vec<(u16, Function)> {
     work
 }
 
+/// The state read `key` stands for on a device without On/Off. A Binary Output
+/// has only its OnOff to read, whatever Lighting the bridge adds to it. A Tuya
+/// datapoint has none: its own report or read-all confirms every command.
+fn physical(routes: &Routes, (ep, function): Key) -> Option<Key> {
+    match function {
+        Function::Lighting | Function::Power if routes.tuya.power(ep).is_some() => None,
+        Function::Lighting if routes.binary_outputs.contains_key(&ep) => {
+            Some((ep, Function::Power))
+        }
+        _ => Some((ep, function)),
+    }
+}
+
 pub async fn read(
-    (ep, function): (u16, Function),
+    key: Key,
     routes: &Routes,
     radio: &mut Ezsp<'_>,
     directory: &mut Directory,
@@ -79,6 +92,9 @@ pub async fn read(
     until: Instant,
     other: &mut impl FnMut(&Report) -> anyhow::Result<()>,
 ) -> anyhow::Result<Vec<Observation>> {
+    let Some((ep, function)) = physical(routes, key) else {
+        return Ok(Vec::new());
+    };
     match function {
         // The receive loop runs emulation work itself.
         Function::Emulation | Function::Alive => Ok(Vec::new()),

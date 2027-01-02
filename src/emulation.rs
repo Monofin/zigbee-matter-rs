@@ -657,11 +657,20 @@ pub fn unix_ms() -> u64 {
 }
 
 impl Emulation {
-    /// `endpoints` maps each Matter endpoint to its peer, parts and dimmability.
+    /// The state key of one physical function. `part` tells apart the outlets
+    /// that share a Zigbee endpoint, as the sockets of a Tuya double socket do.
+    pub fn key((ieee, zep): (u64, u8), part: Option<&str>) -> String {
+        match part {
+            Some(part) => format!("{ieee:016x}-{zep:02x}-{part}"),
+            None => format!("{ieee:016x}-{zep:02x}"),
+        }
+    }
+
+    /// `endpoints` maps each Matter endpoint to its key, parts and dimmability.
     /// State is keyed by the physical device, so a renumbered endpoint keeps it.
     pub fn load(
         dir: &Path,
-        endpoints: impl IntoIterator<Item = (u16, (u64, u8), Parts, bool)>,
+        endpoints: impl IntoIterator<Item = (u16, String, Parts, bool)>,
     ) -> Result<Self> {
         let path = dir.join(FILE);
         let file: File = match std::fs::read(&path) {
@@ -673,8 +682,7 @@ impl Emulation {
         let (now, unix) = (Instant::now(), unix_ms());
         let mut lights = BTreeMap::new();
         let mut keys = BTreeMap::new();
-        for (ep, (ieee, zep), parts, dimmable) in endpoints {
-            let key = format!("{ieee:016x}-{zep:02x}");
+        for (ep, key, parts, dimmable) in endpoints {
             let saved = file.endpoints.get(&key).cloned().unwrap_or_default();
             lights.insert(ep, Light::new(parts, dimmable, saved, now, unix));
             keys.insert(ep, key);
@@ -762,6 +770,18 @@ pub async fn execute(
     other: &mut impl FnMut(&ember_coordinator::device_reports::Report) -> Result<()>,
     mutation: &mut crate::controls::Mutation,
 ) -> Result<Vec<Observation>> {
+    // An outlet may be switched by its own means instead of On/Off.
+    if let Action::Power(op) = action {
+        if let Some(tuya) = routes.tuya.power(ep) {
+            return tuya.power(radio, directory, op, seq, until, other, mutation).await;
+        }
+        if let Some(&output) = routes.binary_outputs.get(&ep) {
+            return crate::binary_output::execute(
+                radio, directory, output, op, seq, until, other, mutation,
+            )
+            .await;
+        }
+    }
     let peer = routes.power[&ep];
     match action {
         Action::Power(op) => {
@@ -1121,8 +1141,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("zmr-emulation-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let _ = std::fs::remove_file(dir.join(FILE));
-        let peer = (0x1122334455667788, 1);
-        let mut em = Emulation::load(&dir, [(4, peer, ALL, true)]).unwrap();
+        let key = || Emulation::key((0x1122334455667788, 1), None);
+        let mut em = Emulation::load(&dir, [(4, key(), ALL, true)]).unwrap();
         let t0 = Instant::now();
         {
             let l = em.lights.get_mut(&4).unwrap();
@@ -1147,7 +1167,7 @@ mod tests {
         assert!(text.contains("1122334455667788-01"), "{text}");
         // Restart with the timer still running: it keeps counting once the lamp
         // is seen on, and the settings are back.
-        let em2 = Emulation::load(&dir, [(4, peer, ALL, true)]).unwrap();
+        let em2 = Emulation::load(&dir, [(4, key(), ALL, true)]).unwrap();
         let l = &em2.lights[&4];
         assert_eq!(l.startup_on_off(), Some(0));
         assert_eq!(l.startup_level(), Some(42));
@@ -1161,7 +1181,7 @@ mod tests {
         let saved = file.endpoints.get_mut("1122334455667788-01").unwrap();
         saved.timers.zero_unix_ms = Some(1);
         std::fs::write(dir.join(FILE), serde_json::to_vec(&file).unwrap()).unwrap();
-        let mut em3 = Emulation::load(&dir, [(4, peer, ALL, true)]).unwrap();
+        let mut em3 = Emulation::load(&dir, [(4, key(), ALL, true)]).unwrap();
         let l = em3.lights.get_mut(&4).unwrap();
         assert!(is_off(l.observe_on_off(true, Instant::now())));
         // Owed only once, and not when the lamp is already off.
@@ -1169,7 +1189,7 @@ mod tests {
             l.observe_on_off(true, Instant::now() + Duration::from_secs(1))
                 .is_none()
         );
-        let mut em4 = Emulation::load(&dir, [(4, peer, ALL, true)]).unwrap();
+        let mut em4 = Emulation::load(&dir, [(4, key(), ALL, true)]).unwrap();
         let l = em4.lights.get_mut(&4).unwrap();
         assert!(l.observe_on_off(false, Instant::now()).is_none());
         std::fs::remove_dir_all(&dir).unwrap();

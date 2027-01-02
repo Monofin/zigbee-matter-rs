@@ -120,11 +120,8 @@ The runtime qualifies individual functions. Groups and Scenes are implemented al
 ## Reviewed Tuya datapoints
 
 Reviewed soil, radar, metered-switch and dual-socket profiles project their
-supported measurements and settings directly into Matter. The switch and socket
-On/Off controls are implemented but [not served at
-present](docs/TUYA-DATAPOINTS.md#not-served-on-weft).
-Soil moisture has its own Soil Measurement cluster; radar advertises its actual
-modality. Reviewed proprietary settings also map to standard Mode Select,
+supported controls, measurements and settings directly into Matter. Soil moisture
+has its own Soil Measurement cluster; radar advertises its actual modality. Reviewed proprietary settings also map to standard Mode Select,
 On/Off indicator lights, battery/voltage measurements and radar configuration.
 Legacy covers distinguish requested targets from arrived positions. The
 [Tuya field ledger](docs/TUYA-DATAPOINTS.md) distinguishes these standard mappings,

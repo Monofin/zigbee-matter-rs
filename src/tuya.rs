@@ -27,6 +27,9 @@ impl Binding {
         component(&self.property)
     }
 }
+/// The device-wide power-on setting of the metered families: off, on, previous.
+const STARTUP: &str = "power_on_behavior";
+const STARTUP_PREVIOUS: i64 = 2;
 fn component(property: &str) -> Option<&str> {
     match property {
         "configuration" => Some("configuration"),
@@ -124,6 +127,9 @@ impl Projection {
                 .then_some(crate::tuya_radar::settings(binding.radar_hold_time_default)),
         })
     }
+    pub fn component(&self) -> Option<&str> {
+        component(&self.property)
+    }
     pub fn mode_definition(&self) -> Option<matter_frontend::modes::Definition> {
         if self.kind != Kind::ModeSelect {
             return None;
@@ -157,6 +163,19 @@ impl Projection {
             .iter()
             .position(|f| f.name == self.property)
             .map(|i| i as u32)
+    }
+    /// The setting that is this outlet's Matter StartUpOnOff. The device keeps
+    /// it and applies it itself; the sockets of a double socket share it.
+    pub fn startup_field(&self) -> Option<u32> {
+        (matches!(self.kind, Kind::Outlet | Kind::OnOffLight)
+            && self.device.fields().iter().any(|f| f.key == STARTUP && f.writable))
+        .then(|| config::FIELDS.iter().position(|f| f.name == STARTUP))
+        .flatten()
+        .map(|id| id as u32)
+    }
+    /// The ZCL StartUpOnOff of a power_on_behavior value: previous is null.
+    fn startup(value: i64) -> i64 {
+        if value == STARTUP_PREVIOUS { 255 } else { value }
     }
     pub fn value(&self, value: &serde_json::Value) -> Option<i64> {
         let scaled = |factor: f64| {
@@ -443,10 +462,11 @@ impl Routes {
         endpoint: u16,
         operation: matter_frontend::Operation,
     ) -> Vec<matter_frontend::AttributePath> {
-        use matter_frontend::Operation;
+        use matter_frontend::{LightingCommand, Operation};
         let source = match operation {
             Operation::Power(_) => self.power(endpoint),
             Operation::Configure { .. } => self.configuration(endpoint),
+            Operation::Lighting(LightingCommand::Startup(_)) => self.power(endpoint),
             _ => self.setting(endpoint),
         };
         let Some(source) = source else {
@@ -454,6 +474,7 @@ impl Routes {
         };
         let name = match operation {
             Operation::Power(_) => source.property.as_str(),
+            Operation::Lighting(_) => STARTUP,
             Operation::SelectMode(_) if source.kind == Kind::ModeSelect => source.property.as_str(),
             Operation::Sensitivity(_) => "radar_sensitivity",
             Operation::HoldTime(_) => "fading_time",
@@ -468,6 +489,11 @@ impl Routes {
             for p in ports.iter().filter(|p| p.peer == source.peer) {
                 match p.kind {
                     Kind::Outlet | Kind::OnOffLight if p.property == name => paths.push((id, 6, 0)),
+                    Kind::Outlet | Kind::OnOffLight
+                        if name == STARTUP && p.startup_field().is_some() =>
+                    {
+                        paths.push((id, 6, 0x4003))
+                    }
                     Kind::ModeSelect if p.property == name => paths.push((id, 0x50, 3)),
                     Kind::DeviceConfiguration(mask) => {
                         if let Some((index, _)) = config::FIELDS
@@ -586,8 +612,22 @@ impl Routes {
                                 ));
                             }
                         }
-                    } else if let Some(o) = p.observation(values, r.received) {
-                        result.push((id, o));
+                    } else {
+                        result.extend(p.observation(values, r.received).map(|o| (id, o)));
+                        if let Some(field) = p.startup_field()
+                            && let Some(value) = values.get(STARTUP)
+                        {
+                            result.push((
+                                id,
+                                Observation {
+                                    cluster: 6,
+                                    attr: 0x4003,
+                                    value: configuration_value(p.device, field, value)
+                                        .map(Projection::startup),
+                                    received: r.received,
+                                },
+                            ));
+                        }
                     }
                 }
             }
@@ -705,6 +745,14 @@ fn configuration_value(device: Device, id: u32, value: &serde_json::Value) -> Op
     (n.is_finite() && n.abs() < (1i64 << 53) as f64 && (n - n.round()).abs() < 1e-5)
         .then(|| n.round() as i64)
 }
+/// The power_on_behavior value of a Matter StartUpOnOff.
+fn startup_request(value: Option<u8>) -> Result<i64> {
+    match value {
+        None => Ok(STARTUP_PREVIOUS),
+        Some(value @ (0 | 1)) => Ok(value.into()),
+        Some(_) => bail!("the outlet cannot toggle at power-on"),
+    }
+}
 fn configuration_request(
     device: Device,
     id: u32,
@@ -759,6 +807,26 @@ fn configuration_request(
     device.set(key, &v, seq)
 }
 impl Projection {
+    /// Write Matter StartUpOnOff. The device has no Toggle to apply, so that
+    /// value is refused and StartUpOnOff stays what the device holds.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_startup(
+        &self,
+        radio: &mut Ezsp<'_>,
+        directory: &mut Directory,
+        value: Option<u8>,
+        seq: &mut u8,
+        until: Instant,
+        other: &mut impl FnMut(&Report) -> Result<()>,
+        mutation: &mut Mutation,
+    ) -> Result<Vec<Observation>> {
+        let field = self
+            .startup_field()
+            .ok_or_else(|| anyhow::anyhow!("the outlet has no power-on setting"))?;
+        let value = startup_request(value)?;
+        self.configure(radio, directory, field, value, seq, until, other, mutation)
+            .await
+    }
     pub async fn configure(
         &self,
         radio: &mut Ezsp<'_>,
@@ -774,6 +842,7 @@ impl Projection {
             matches!(self.kind, Kind::DeviceConfiguration(_))
                 || (self.kind == Kind::ModeSelect
                     && config::field(id).is_some_and(|f| f.name == self.property))
+                || self.startup_field() == Some(id)
                 || (matches!(self.kind, Kind::Occupancy(Technology::Radar)) && matches!(id, 4 | 7)),
             "setting is not bound to this endpoint"
         );
@@ -845,6 +914,14 @@ impl Projection {
                 .and_then(|v| configuration_value(self.device, id, v))
                 == Some(value)
             {
+                if self.startup_field().is_some() {
+                    return Ok(vec![Observation::known(
+                        6,
+                        0x4003,
+                        Self::startup(value),
+                        r.received,
+                    )]);
+                }
                 return Ok(vec![Observation::known(
                     if self.kind == Kind::ModeSelect {
                         0x50
@@ -942,6 +1019,70 @@ mod tests {
             expected
         );
     }
+    /// power_on_behavior is StartUpOnOff of every socket of the device, as well
+    /// as a Mode Select or configuration field where one is bound.
+    #[test]
+    fn the_power_on_setting_is_the_startup_on_off_of_each_socket() {
+        use matter_frontend::{LightingCommand, Operation};
+        let maker = "_TZE284_lq0ffndf";
+        let mut routes = Routes::default();
+        for (ep, property, kind) in [
+            (10, "state_left", Kind::Outlet),
+            (11, "state_right", Kind::Outlet),
+            (12, STARTUP, Kind::ModeSelect),
+        ] {
+            routes.insert(ep, p(maker, property, kind)).unwrap();
+        }
+        let report = |choice: u8| Report {
+            received: Instant::now(),
+            ieee: 1,
+            endpoint: 1,
+            profile: 0x104,
+            destination: 1,
+            cluster: CLUSTER,
+            body: vec![0x19, 1, 2, 0, 1, 14, 4, 0, 1, choice],
+        };
+        // Matter and ZCL: 0 off, 1 on, null (255) previous.
+        for (choice, startup) in [(0, 0), (1, 1), (2, 255)] {
+            let seen: Vec<_> = routes
+                .observe(&report(choice))
+                .into_iter()
+                .map(|(ep, o)| ((ep, o.cluster, o.attr), o.value))
+                .collect();
+            assert_eq!(
+                seen,
+                [
+                    ((10, 6, 0x4003), Some(startup)),
+                    ((11, 6, 0x4003), Some(startup)),
+                    ((12, 0x50, 3), Some(i64::from(choice))),
+                ]
+            );
+        }
+        // A switch report says nothing about the setting.
+        let mut switched = report(0);
+        switched.body = vec![0x19, 1, 2, 0, 1, 1, 1, 0, 1, 1];
+        assert_eq!(routes.observe(&switched).len(), 1);
+
+        assert_eq!(startup_request(None).unwrap(), STARTUP_PREVIOUS);
+        assert_eq!(startup_request(Some(0)).unwrap(), 0);
+        assert_eq!(startup_request(Some(1)).unwrap(), 1);
+        assert!(startup_request(Some(2)).is_err(), "the device cannot toggle");
+        let device = routes.power(10).unwrap().device;
+        let field = routes.power(10).unwrap().startup_field().unwrap();
+        for value in 0..=STARTUP_PREVIOUS {
+            assert!(configuration_request(device, field, value, 1).is_ok());
+        }
+
+        // An uncertain write leaves every view of it unknown.
+        let views = vec![(10, 6, 0x4003), (11, 6, 0x4003), (12, 0x50, 3)];
+        for (ep, operation) in [
+            (11, Operation::Lighting(LightingCommand::Startup(Some(0)))),
+            (12, Operation::SelectMode(0)),
+        ] {
+            assert_eq!(routes.affected_setting(ep, operation), views);
+        }
+    }
+
     #[test]
     fn indicator_uncertainty_spans_standard_and_configuration_views_only() {
         let maker = "_TZE284_lq0ffndf";

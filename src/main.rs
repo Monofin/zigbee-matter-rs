@@ -816,7 +816,7 @@ async fn main() -> Result<()> {
         let emulation = std::cell::RefCell::new(emulation::Emulation::load(
             &dir,
             routes.emulated.iter().map(|(&ep, &parts)| {
-                (ep, routes.lighting[&ep], parts, routes.kinds[&ep].dimmable())
+                (ep, routes.emulation_key(ep), parts, routes.kinds[&ep].dimmable())
             }),
         )?);
         if !routes.emulated.is_empty() {
@@ -1829,6 +1829,15 @@ async fn main() -> Result<()> {
                                     (Some(seconds), Some(&peer)) => identification::execute(&mut radio, &mut directory, peer, seconds, &mut sequence, q.deadline, &mut handle, &mut mutation).await,
                                 }
                             }
+                            // The outlet reports its power-on setting with its other
+                            // datapoints, and the read-all at startup asks for them.
+                            Operation::ReadStartup { level: false } if routes.tuya.power(q.endpoint).is_some() => {
+                                let path = (q.endpoint, 6, 0x4003);
+                                Ok(tx.borrow().get(&path).map(|s| Observation { cluster: 6, attr: 0x4003, value: s.value, received: s.received }).into_iter().collect())
+                            }
+                            Operation::Lighting(matter_frontend::LightingCommand::Startup(value)) if routes.tuya.power(q.endpoint).is_some() => {
+                                routes.tuya.power(q.endpoint).expect("checked").set_startup(&mut radio, &mut directory, value, &mut sequence, q.deadline, &mut handle, &mut mutation).await
+                            }
                             Operation::ReadStartup { level } => match routes
                                 .lighting
                                 .get(&q.endpoint)
@@ -2229,15 +2238,14 @@ async fn main() -> Result<()> {
                         };
                         if let Some(up) = up.filter(|up| up.on.is_some() || up.level.is_some() || up.mireds.is_some()) {
                             // Read what the lamp chose by itself before correcting it.
-                            let peer = routes.power[&ep];
                             let mut seen = Vec::new();
-                            if let Ok(on) = controls::read(&mut radio, &mut directory, peer, &mut sequence, until, &mut handle).await {
-                                seen.push(Observation::known(6, 0, i32::from(on.value), on.received));
+                            if let Ok(on) = refresh::read((ep, refresh::Function::Power), &routes, &mut radio, &mut directory, &mut sequence, until, &mut handle).await {
+                                seen.extend(on);
                             }
-                            if up.level.is_some() && let Ok(values) = dimming::refresh(&mut radio, &mut directory, peer, false, &mut sequence, until, &mut handle).await {
+                            if up.level.is_some() && let Some(&peer) = routes.power.get(&ep) && let Ok(values) = dimming::refresh(&mut radio, &mut directory, peer, false, &mut sequence, until, &mut handle).await {
                                 seen.extend(values);
                             }
-                            if up.mireds.is_some() && let Some(mut features) = routes.kinds[&ep].color() {
+                            if up.mireds.is_some() && let Some(&peer) = routes.power.get(&ep) && let Some(mut features) = routes.kinds[&ep].color() {
                                 features.startup_temperature = false;
                                 if let Ok(values) = color::refresh(&mut radio, &mut directory, peer, features, &mut sequence, until, &mut handle).await {
                                     seen.extend(values);
