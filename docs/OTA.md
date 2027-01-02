@@ -143,6 +143,7 @@ a restored instance.
 The isolated Linux test is `BRIDGE_IMAGE=<candidate> python3 qualification/ota_trial.py`.
 It uses an emulated Zigbee client, an otherwise empty synthetic firmware
 payload and the packaged bridge. It compares the recovered file after a restart
-and checks the response to a repeated completion request.
+and checks the response to a repeated completion request. It was written for the
+earlier Matter stack and does not pass on the current bridge.
 
 [Zigbee OTA Upgrade cluster, §§6.10–6.13](https://e2echina.ti.com/cfs-file/__key/communityserver-discussions-components-files/104/2047.docs_2D00_09_2D00_5264_2D00_21_2D00_00zi_2D00_zigbee_2D00_ota_2D00_upgrade_2D00_cluster_2D00_specification.pdf)
