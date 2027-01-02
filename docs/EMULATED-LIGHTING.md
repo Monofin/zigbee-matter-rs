@@ -12,9 +12,15 @@ The bridge provides the services the interview did not establish, on every
 light and outlet, so each one meets its Matter device type. Nothing needs to be
 configured; the `"emulate_lighting"` setting older configurations carry is
 accepted and has no effect. A device with no typed OnOff value at all is
-refused, because the bridge could not follow its state. The services are not
-provided for an outlet controlled through Tuya datapoints, so
-[those outlets are refused too](TUYA-DATAPOINTS.md#not-served-on-weft).
+refused, because the bridge could not follow its state.
+
+Some outlets have no Zigbee On/Off at all. The bridge emulates every service for
+one served from a settable Binary Output or Binary Value. For a reviewed Tuya
+outlet it emulates the timers and global scene, while StartUpOnOff is the
+device's own `power_on_behavior`: 0 is off, 1 is on and null is previous. The
+device applies that setting itself, also while the bridge is stopped. It cannot
+toggle at power-on, so writing 2 fails and the value stays what the device
+holds. Both sockets of a double socket share the one setting.
 
 The services are judged in three groups, so the lamp keeps any group it has:
 
@@ -77,6 +83,6 @@ changes only when the lamp confirms or reports it.
 
 Settings, the global scene and running timers are kept in
 `lighting-emulation.json` in the state directory, keyed by IEEE address and
-Zigbee endpoint so a renumbered Matter endpoint keeps them. The file is written
+Zigbee endpoint (and socket, for a Tuya double socket) so a renumbered Matter endpoint keeps them. The file is written
 and synced only when a controller changes a setting or a timer starts, stops or
 is cleared by an OnOff change, never per report.

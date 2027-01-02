@@ -22,18 +22,12 @@ Apple Home or Home Assistant interoperability.
 
 ## Not served on Weft
 
-Two kinds of endpoint described in this guide are refused when the bridge starts,
-because the Matter side does not serve them since the move to Weft. The reviewed
-decoders and the control code for them are still there.
+The diagnostic cluster `0xFFF1FC00` (`device_configuration`), described under
+[Additional configuration and diagnostic functions](#additional-configuration-and-diagnostic-functions),
+is refused when the bridge starts, because the Matter side does not serve it since
+the move to Weft. The reviewed decoder and the control code for it are still there.
 
-- **Reviewed Tuya outlets**: `state` of the metered switch, and `state_left` and
-  `state_right` of the double socket. Matter requires an outlet to have the OnOff
-  Lighting feature, and the bridge does not provide it for a Tuya datapoint.
-- **The diagnostic cluster** `0xFFF1FC00` (`device_configuration`), described under
-  [Additional configuration and diagnostic functions](#additional-configuration-and-diagnostic-functions).
-
-The other projections in the table below are served: power, energy, voltage and the
-Mode Select settings of the same devices included.
+Everything else in the table below is served.
 
 ## Implemented functions
 
@@ -47,14 +41,14 @@ Mode Select settings of the same devices included.
 | Radar | `radar_sensitivity` | Boolean State Configuration, 0–9, co-located with occupancy |
 | Radar | `fading_time` | Occupancy HoldTime, whole seconds 1–1500; requires an evidenced default |
 | Radar | `illuminance` | Illuminance Measurement; lux converted to the standard logarithmic value |
-| Both metered families | `power_on_behavior` | Mode Select: off/on/previous, without claiming unsupported OnOff Lighting commands |
+| Both metered families | `power_on_behavior` | Mode Select: off/on/previous, and StartUpOnOff of each outlet of the device |
 | Both metered families | `backlight_mode` | Mode Select indicator setting with reviewed OFF/ON choices |
 | Both metered families | `voltage` | Electrical Power Measurement Voltage in mV, with independent calibration and co-located ActivePower |
 | Double socket | `child_lock` | Mode Select: unlocked/locked; does not pretend to be a door lock or outlet |
 | Legacy covers | `position`, open/close/stop, reversal | Standard Window Covering controls; target and arrival kept separate; [limitations](TUYA-COVERS.md) |
-| Metered switch | `state` | On/Off outlet with confirmed control; [not served on Weft](#not-served-on-weft) |
+| Metered switch | `state` | On/Off outlet with confirmed control and the [Lighting services](EMULATED-LIGHTING.md) Matter requires of it |
 | Metered switch | `power` | Electrical Power Measurement, mW; configured accuracy |
-| Double socket | `state_left`, `state_right` | Two independently identified On/Off endpoints; [not served on Weft](#not-served-on-weft) |
+| Double socket | `state_left`, `state_right` | Two independently identified On/Off endpoints, each with the same services |
 | Double socket | `power`, `energy` | Shared Electrical Power/Energy Measurement, mW/mWh; configured accuracy |
 
 The source profiles cover `_TZE284_oitavov2`, `_TZE204_qasjif9e`,
