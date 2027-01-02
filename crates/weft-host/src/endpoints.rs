@@ -191,9 +191,20 @@ pub fn check_served(
     features: &EndpointFeatures,
 ) -> Result<()> {
     let store = weft_node::runtime::MemoryStore::default();
-    let now = std::time::Instant::now();
-    let mut node = Node::new(make_factory(settings)?, config("lo"), store, None, now)
+    let mut node = Node::new(make_factory(settings)?, config("lo"), store, None, std::time::Instant::now())
         .map_err(|e| anyhow!("Matter node: {e}"))?;
+    expose_all(&mut node, settings.instance_id, kinds, features)
+}
+
+/// Exposes the aggregator and every endpoint on `node`, and fails naming
+/// each endpoint the node refuses.
+fn expose_all<St: Store>(
+    node: &mut Node<St>,
+    instance_id: &str,
+    kinds: &std::collections::BTreeMap<u16, Kind>,
+    features: &EndpointFeatures,
+) -> Result<()> {
+    let now = std::time::Instant::now();
     let aggregator = Endpoint {
         device_types: vec![AGGREGATOR],
         full_family: true,
@@ -204,7 +215,7 @@ pub fn check_served(
         .map_err(|e| anyhow!("aggregator: {e:?}"))?;
     let mut refused = Vec::new();
     for (&ep, &kind) in kinds {
-        let r = endpoint(&node, parent, ep, kind, features, settings.instance_id)
+        let r = endpoint(node, parent, ep, kind, features, instance_id)
             .and_then(|e| node.expose(&key(ep), e, now).map_err(|e| anyhow!("{e:?}")));
         if let Err(e) = r {
             refused.push(format!("endpoint {ep} ({kind:?}): {e:#}"));
@@ -1009,30 +1020,40 @@ pub fn shape(ep: u16, kind: Kind, features: &EndpointFeatures) -> Result<String>
     Ok(out)
 }
 
-/// Checks a restored state directory: its Weft node state must decode, and
-/// every endpoint it describes must be one this host can serve. Returns the
-/// number of commissioned fabrics.
-pub fn verify_restored_state(root: &Path, kinds: &std::collections::BTreeMap<u16, Kind>) -> Result<usize> {
+/// Checks the restored fabric directory `root`: its Weft node state must
+/// decode, and a node restored from it must take every endpoint with the
+/// features the bridge serves it with. Writes nothing. Returns the number of
+/// commissioned fabrics.
+pub fn verify_restored_state(
+    root: &Path,
+    instance_id: &str,
+    kinds: &std::collections::BTreeMap<u16, Kind>,
+    features: &EndpointFeatures,
+) -> Result<usize> {
     use std::os::unix::fs::PermissionsExt;
-    let metadata = std::fs::symlink_metadata(root)?;
+    // The state directory above keeps others out, whatever the mode of the
+    // directories in it: bridges before this check made `fabrics` with the
+    // process's umask.
+    let above = root.parent().context("the fabric directory has no state directory")?;
     anyhow::ensure!(
-        metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0,
-        "restored fabric directory must be private"
+        std::fs::symlink_metadata(root)?.is_dir(),
+        "restored fabric directory must be a directory"
     );
-    for (&ep, &kind) in kinds {
-        device(ep, kind, &EndpointFeatures::default())?;
-    }
+    anyhow::ensure!(
+        std::fs::metadata(above)?.permissions().mode() & 0o077 == 0,
+        "restored state directory must be private"
+    );
     let dir = root.join("weft");
     let raw = std::fs::read(dir.join("factory.tlv")).context("weft/factory.tlv")?;
     let factory = FactoryData::decode(&raw).map_err(|e| anyhow!("factory data: {}", e.0))?;
-    let state = match std::fs::read(dir.join("state.tlv")) {
-        Ok(b) => Some(b),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e).context("weft/state.tlv"),
-    };
+    // A node keeps its state from its first start: without it, this one
+    // would come up with no fabrics.
+    let state = std::fs::read(dir.join("state.tlv")).context(
+        "weft/state.tlv: the backup is incomplete, or is of an instance that never served Matter",
+    )?;
     let store = weft_node::runtime::MemoryStore::default();
-    *store.0.lock().expect("store lock") = state;
-    let node = Node::new(
+    *store.0.lock().expect("store lock") = Some(state);
+    let mut node = Node::new(
         factory,
         config("lo"),
         store,
@@ -1040,8 +1061,8 @@ pub fn verify_restored_state(root: &Path, kinds: &std::collections::BTreeMap<u16
         std::time::Instant::now(),
     )
     .map_err(|e| anyhow!("restored node state: {e}"))?;
-    let n = node.core().fabrics.len();
-    Ok(n)
+    expose_all(&mut node, instance_id, kinds, features)?;
+    Ok(node.core().fabrics.len())
 }
 
 #[cfg(test)]
@@ -1321,5 +1342,77 @@ mod tests {
         // No meter, no Electrical Sensor.
         let bare = [(5, Kind::AcActivePower(a(0, 100, 1)))];
         assert_eq!(refused(&bare, &EndpointFeatures::default()).len(), 1);
+    }
+
+    /// A backup of an instance as the bridge leaves it, with the kinds that
+    /// need their features, is good whatever the mode of `fabrics`; one
+    /// that lost or damaged its node state, or that others can read, is not.
+    #[test]
+    fn a_restored_instance_is_checked_as_it_is_served() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        let state = tempfile::tempdir().unwrap();
+        mode(state.path(), 0o700);
+        let fabrics = state.path().join("fabrics");
+        let dir = fabrics.join("weft");
+        std::fs::create_dir_all(&dir).unwrap();
+        mode(&fabrics, 0o755);
+        let id = "0123456789abcdef0123456789abcdef";
+        let settings = Instance {
+            instance_id: id,
+            passcode: 20202021,
+            discriminator: 3840,
+            matter_port: 5540,
+            freshness: std::time::Duration::from_secs(3600),
+            bridge_name: "Test bridge",
+        };
+        let a = Accuracy { minimum: 0, maximum: 100_000, fixed_max: 100 };
+        let mut features = EndpointFeatures::default();
+        features.meters.entry(2).or_default().insert((0x90, 8), a);
+        features.modes.insert(
+            3,
+            matter_api::modes::Definition { description: "Mode".into(), labels: vec!["A".into(), "B".into()] },
+        );
+        features.door_locks.insert(4, matter_api::DoorLock { lock_type: 0, door: false });
+        features.pumps.insert(5, matter_api::Pump { features: 1 << 3, ..Default::default() });
+        let kinds: BTreeMap<u16, Kind> = [
+            (2, Kind::AcActivePower(a)),
+            (3, Kind::ModeSelect),
+            (4, Kind::DoorLock),
+            (5, Kind::Pump),
+        ]
+        .into();
+        let mut node = Node::new(
+            factory(&settings, &dir).unwrap(),
+            config("lo"),
+            weft_node::runtime::FileStore::new(dir.join("state.tlv")),
+            None,
+            std::time::Instant::now(),
+        )
+        .unwrap();
+        expose_all(&mut node, id, &kinds, &features).unwrap();
+        drop(node);
+        let check = || verify_restored_state(&fabrics, id, &kinds, &features);
+        let saved = std::fs::read(dir.join("state.tlv")).unwrap();
+        assert_eq!(check().unwrap(), 0);
+        assert_eq!(std::fs::read(dir.join("state.tlv")).unwrap(), saved, "the check wrote to the backup");
+        // What the configuration cannot serve is still refused.
+        let e = verify_restored_state(&fabrics, id, &kinds, &EndpointFeatures::default()).unwrap_err();
+        assert!(e.to_string().contains("endpoint 2"), "{e:#}");
+        mode(state.path(), 0o750);
+        assert!(check().unwrap_err().to_string().contains("private"));
+        mode(state.path(), 0o700);
+        for name in ["state.tlv", "factory.tlv"] {
+            let path = dir.join(name);
+            let good = std::fs::read(&path).unwrap();
+            std::fs::write(&path, &good[..good.len() / 2]).unwrap();
+            assert!(check().is_err(), "truncated {name}");
+            std::fs::write(&path, b"").unwrap();
+            assert!(check().is_err(), "empty {name}");
+            std::fs::remove_file(&path).unwrap();
+            assert!(check().is_err(), "missing {name}");
+            std::fs::write(&path, &good).unwrap();
+        }
+        assert_eq!(check().unwrap(), 0);
     }
 }

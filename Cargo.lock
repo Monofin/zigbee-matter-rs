@@ -1426,6 +1426,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "matter-api",
+ "tempfile",
  "tokio",
  "weft-crypto",
  "weft-dnssd",

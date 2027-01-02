@@ -17,6 +17,7 @@ mod views;
 use anyhow::{Context as _, Result};
 pub use matter_api::*;
 use std::collections::BTreeMap;
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::Path;
 use tokio::sync::watch;
 
@@ -90,7 +91,12 @@ pub async fn serve_with_updates(
         check_endpoints(kinds, features)?;
     }
     let dir = fabric_dir.join("weft");
-    std::fs::create_dir_all(&dir).with_context(|| format!("{}", dir.display()))?;
+    // It holds the node's keys.
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .with_context(|| format!("{}", dir.display()))?;
     let factory = endpoints::factory(&settings, &dir)?;
     net::serve(
         settings, &dir, factory, kinds, features, rx, gestures, requests, updates, &STOP,
