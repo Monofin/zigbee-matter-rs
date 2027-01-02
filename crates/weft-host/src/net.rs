@@ -114,6 +114,9 @@ fn choose_interface(ipv4: &str, ipv6: &str, interfaces: Vec<InterfaceInfo>) -> R
 /// for operations that hold up the radio loop while they wait.
 const OPERATION_WORK: Duration = Duration::from_secs(8);
 
+/// The Identify cluster.
+const IDENTIFY: u32 = 0x0003;
+
 /// Why a job runs, and so what its end means.
 #[derive(Debug)]
 enum Purpose {
@@ -128,8 +131,10 @@ enum Purpose {
     Thermostat,
     /// The setting the fan is to run at.
     Fan(Fan),
-    /// Identify.
-    Identify,
+    /// Identify for this IdentifyTime.
+    Identify(u16),
+    /// Show an Identify effect.
+    IdentifyEffect,
     /// The valve closing as its open duration ran out.
     Valve,
 }
@@ -475,6 +480,10 @@ impl Bridge {
                     }
                 }
             }
+            // The countdown the client wrote starts, or ends, with the
+            // device's; the node told us of its own end of it, too, which
+            // changes nothing here.
+            Purpose::Identify(time) if outcome.is_ok() => self.identify_set(node, job.ep, time),
             Purpose::Startup if outcome.is_err() && self.served.contains_key(&job.ep) => {
                 self.startup.insert(job.ep);
             }
@@ -493,6 +502,16 @@ impl Bridge {
             if let Err(e) = node.report_attribute(&s.key, 0x0202, attribute, Value::Unsigned(v.into()), now) {
                 eprintln!("Matter: endpoint {ep}: fan {attribute:#06x}: {e:?}");
             }
+        }
+    }
+
+    /// IdentifyTime is set as a client wrote it. The node counts it down.
+    fn identify_set(&mut self, node: &mut N, ep: u16, time: u16) {
+        let Some(s) = self.served.get(&ep) else {
+            return;
+        };
+        if let Err(e) = node.report_attribute(&s.key, IDENTIFY, 0, Value::Unsigned(time.into()), Instant::now()) {
+            eprintln!("Matter: endpoint {ep}: IdentifyTime: {e:?}");
         }
     }
 
@@ -557,10 +576,10 @@ impl Bridge {
         let i = identifies(ep, &s.features);
         let (purpose, op) = match e {
             Effect::Identify { time } if i.physically => {
-                (Purpose::Identify, Operation::Identify(time))
+                (Purpose::Identify(time), Operation::Identify(time))
             }
             Effect::TriggerEffect { effect, .. } if i.physically && i.effects => {
-                (Purpose::Identify, Operation::IdentifyEffect(effect))
+                (Purpose::IdentifyEffect, Operation::IdentifyEffect(effect))
             }
             Effect::Fan(ref f) => {
                 let given = &self.given;
@@ -591,6 +610,13 @@ impl Bridge {
                 Purpose::Valve,
                 Operation::Power(if m.open { matter_api::PowerCommand::On } else { matter_api::PowerCommand::Off }),
             ),
+            // With nothing to ask of the device, IdentifyTime is set.
+            Effect::Written { cluster: IDENTIFY, attribute: 0, value: Value::Unsigned(time) } => {
+                if !i.physically {
+                    self.identify_set(node, ep, time as u16);
+                }
+                return;
+            }
             Effect::Written { cluster, attribute, ref value } => {
                 match commands::written(cluster, attribute, value) {
                     Some(op) => (Purpose::Write((ep, cluster, attribute)), op),
@@ -1302,6 +1328,69 @@ mod tests {
         assert_eq!(bridge.refused, [setpoint].into());
         say(&mut bridge, maximum, 2800);
         assert!(bridge.refused.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An IdentifyTime a client writes counts down on the node, as the
+    /// Identify command's does: at once for a device that does not identify
+    /// itself, else from when the device has taken it.
+    #[test]
+    fn a_written_identify_time_counts_down() {
+        let dir = std::env::temp_dir().join(format!("weft-host-identify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = Instance {
+            instance_id: "0123456789abcdef0123456789abcdef",
+            passcode: 20202021,
+            discriminator: 3840,
+            matter_port: 5540,
+            freshness: Duration::from_secs(3600),
+            bridge_name: "Test bridge",
+        };
+        let factory = endpoints::factory(&settings, &dir).unwrap();
+        let mut node = Node::new(factory, endpoints::config("lo"), FileStore::new(dir.join("state.tlv")), None, Instant::now()).unwrap();
+        let aggregator = Endpoint { device_types: vec![AGGREGATOR], full_family: true, ..Default::default() };
+        let aggregator = node.expose(AGGREGATOR_KEY, aggregator, Instant::now()).unwrap();
+        let (requests, mut backend) = mpsc::channel(4);
+        let mut bridge = Bridge {
+            aggregator,
+            served: BTreeMap::new(),
+            given: BTreeMap::new(),
+            refused: BTreeSet::new(),
+            numbers: BTreeMap::new(),
+            commands: Commands::new(requests),
+            jobs: Vec::new(),
+            startup: BTreeSet::new(),
+            instance_id: settings.instance_id.to_string(),
+        };
+        let mut features = EndpointFeatures { lighting: [2, 3].into(), ..Default::default() };
+        features.identification.insert(2, matter_api::Presentation::LightOutput);
+        features.identification_effects.insert(2);
+        let kinds = [(2, Kind::OnOffLight), (3, Kind::OnOffLight)].into();
+        bridge.apply(&mut node, &matter_api::Update { kinds, features, same_id_reshape: false }).unwrap();
+        // What a client's write of 5 asks for, and whether the node then
+        // ends the countdown by itself.
+        let mut write = |ep: u16, outcome: Result<Receipt, CommandError>| {
+            let number = *bridge.numbers.iter().find(|n| *n.1 == ep).unwrap().0;
+            bridge.effect(&mut node, number, Effect::Identify { time: 5 });
+            bridge.effect(&mut node, number, Effect::Written { cluster: IDENTIFY, attribute: 0, value: Value::Unsigned(5) });
+            let mut asked = 0;
+            while let Ok(request) = backend.try_recv() {
+                assert!(matches!(request.operation, Operation::Identify(5)));
+                asked += 1;
+            }
+            if asked > 0 {
+                bridge.replied(&mut node, 0, outcome);
+            }
+            node.take_effects();
+            node.handle_timeout(Instant::now() + Duration::from_secs(6)).unwrap();
+            let ended = node.take_effects().contains(&(number, Effect::Identify { time: 0 }));
+            (asked, ended)
+        };
+        assert_eq!(write(3, Err(CommandError::Failure)), (0, true));
+        assert_eq!(write(2, Err(CommandError::Failure)), (1, false));
+        let taken = Receipt { revision: 1, confirmed: Vec::new(), settled: None };
+        assert_eq!(write(2, Ok(taken)), (1, true));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
