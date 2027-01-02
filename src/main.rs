@@ -481,8 +481,12 @@ async fn main() -> Result<()> {
             } = validate(&dir, &read_manifest(&dir)?, false)?;
             identity::verify_backup(&dir, &config.instance_id, &sources)?;
             ember_coordinator::ias::verify_backup(&dir, config.extended_pan)?;
-            let count =
-                matter_frontend::verify_restored_state(&dir.join("fabrics"), &routes.kinds)?;
+            let count = matter_frontend::verify_restored_state(
+                &dir.join("fabrics"),
+                &config.instance_id,
+                &routes.kinds,
+                &routes.features,
+            )?;
             println!("Restored instance valid: {count} commissioned fabrics");
             Ok(())
         });
