@@ -4,8 +4,9 @@
 # Covers the "Linux tests" and "Dependency policy" jobs in
 # .github/workflows/ci.yml: the qualification tests, the workspace tests and
 # cargo-deny. Weft, the Matter stack, comes from Monofin/weft, whose own
-# tests run there. It leaves out the release build and the
-# container image, which rarely fail on their own and take much longer.
+# tests run there. It leaves out the release build, the
+# container image, and the two trials that run that image, which take much
+# longer: qualification/ota_trial.py and qualification/runtime_trial.sh.
 #
 # Needs cargo, python3, git and cargo-deny (`cargo install --locked cargo-deny`).
 # tests/live_inventory.rs runs the bridge itself, uncommissioned, on the
