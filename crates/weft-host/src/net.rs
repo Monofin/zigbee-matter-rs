@@ -14,6 +14,7 @@ use tokio::io::unix::AsyncFd;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use weft_im::Status;
 use weft_im::engine::model::Endpoint;
+use weft_dnssd::linux::InterfaceInfo;
 use weft_node::app::switch as sw;
 use weft_node::app::{DeviceCommand, Effect};
 use weft_node::factory::FactoryData;
@@ -59,18 +60,49 @@ fn ex(e: ExposeError) -> anyhow::Error {
     anyhow!("{e:?}")
 }
 
-/// The interface of the IPv4 default route, from /proc/net/route.
-fn default_interface() -> Result<String> {
-    let routes = std::fs::read_to_string("/proc/net/route").context("/proc/net/route")?;
-    routes
-        .lines()
-        .skip(1)
-        .filter_map(|l| {
+/// The interface Matter uses: the one with the default route, IPv4 first.
+/// Matter needs only IPv6 on the link, so a network without a router, or one
+/// whose router is away, is no reason not to serve: then it is the only
+/// interface that can carry Matter.
+fn matter_interface() -> Result<InterfaceInfo> {
+    let interfaces = weft_dnssd::linux::interfaces().context("interfaces")?;
+    let routes = |path| std::fs::read_to_string(path).unwrap_or_default();
+    choose_interface(&routes("/proc/net/route"), &routes("/proc/net/ipv6_route"), interfaces)
+}
+
+/// `ipv4` and `ipv6` are the texts of /proc/net/route and
+/// /proc/net/ipv6_route; `interfaces` are those with IPv6 addresses.
+fn choose_interface(ipv4: &str, ipv6: &str, interfaces: Vec<InterfaceInfo>) -> Result<InterfaceInfo> {
+    let default4 = ipv4.lines().skip(1).find_map(|l| {
+        let f: Vec<_> = l.split_whitespace().collect();
+        (f.len() > 2 && f[1] == "00000000").then(|| f[0])
+    });
+    // The kernel lists its own reject route for ::/0 on lo.
+    let default6 = || {
+        ipv6.lines().find_map(|l| {
             let f: Vec<_> = l.split_whitespace().collect();
-            (f.len() > 2 && f[1] == "00000000").then(|| f[0].to_string())
+            (f.len() == 10 && f[0].bytes().all(|b| b == b'0') && f[1] == "00" && f[9] != "lo")
+                .then(|| f[9])
         })
-        .next()
-        .context("no default route: cannot choose the Matter interface")
+    };
+    if let Some(name) = default4.or_else(default6) {
+        return interfaces
+            .into_iter()
+            .find(|i| i.name == name)
+            .with_context(|| format!("{name} has the default route but no IPv6 address, which Matter needs"));
+    }
+    let mut able: Vec<_> = interfaces
+        .into_iter()
+        .filter(|i| i.up && i.multicast && !i.loopback && i.mac.is_some())
+        .collect();
+    match able.len() {
+        1 => Ok(able.remove(0)),
+        0 => anyhow::bail!("no network interface with IPv6 and multicast, which Matter needs"),
+        _ => {
+            let names: Vec<_> = able.iter().map(|i| i.name.as_str()).collect();
+            anyhow::bail!("no default route: cannot choose the Matter interface among {}", names.join(", "))
+        }
+    }
 }
 
 /// How long the backend may work on one operation: its radio exchanges,
@@ -730,12 +762,8 @@ pub async fn serve(
     mut updates: Option<Updates>,
     stop: &Notify,
 ) -> Result<()> {
-    let ifname = default_interface()?;
-    let iface = weft_dnssd::linux::interfaces()
-        .context("interfaces")?
-        .into_iter()
-        .find(|i| i.name == ifname)
-        .with_context(|| format!("no interface {ifname}"))?;
+    let iface = matter_interface()?;
+    let ifname = iface.name.clone();
     let mac = iface.mac.clone().with_context(|| format!("{ifname} has no MAC address"))?;
     let host = MdnsHost {
         host: weft_dnssd::matter::host_name(&mac).map_err(|e| anyhow!("host name: {e:?}"))?,
@@ -926,6 +954,43 @@ pub async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The default route says which interface is the network's; without one,
+    /// the only interface that can carry Matter is.
+    #[test]
+    fn matter_needs_no_default_route() {
+        let interface = |index: u32, name: &str| InterfaceInfo {
+            index,
+            name: name.into(),
+            mac: Some(vec![2, 0, 0, 0, 0, index as u8]),
+            up: true,
+            multicast: true,
+            loopback: false,
+            addresses: Vec::new(),
+        };
+        let lo = InterfaceInfo { mac: None, loopback: true, multicast: false, ..interface(1, "lo") };
+        let down = InterfaceInfo { up: false, ..interface(4, "eth9") };
+        let one = vec![lo.clone(), interface(2, "eth0"), down.clone()];
+        let two = vec![lo.clone(), interface(2, "eth0"), interface(3, "docker0")];
+        let header = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n";
+        let on_link = format!("{header}eth0\t0000A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n");
+        let routed = format!("{on_link}eth0\t00000000\t0100A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n");
+        let zero = "0".repeat(32);
+        let reject = format!("{zero} 00 {zero} 00 {zero} ffffffff 00000001 00000000 00200200       lo\n");
+        let routed6 = format!("{zero} 00 {zero} 00 fe800000000000000000000000000001 00000400 00000001 00000000 00000003     eth0\n{reject}");
+        let chosen = |v4: &str, v6: &str, i: &[InterfaceInfo]| choose_interface(v4, v6, i.to_vec()).map(|i| i.name);
+
+        assert_eq!(chosen(&routed, &reject, &two).unwrap(), "eth0");
+        assert_eq!(chosen(&on_link, &routed6, &two).unwrap(), "eth0");
+        // An isolated network, or no IPv4 at all.
+        assert_eq!(chosen(&on_link, &reject, &one).unwrap(), "eth0");
+        assert_eq!(chosen("", "", &one).unwrap(), "eth0");
+        // Nothing tells two networks apart, so neither is guessed.
+        let refused = chosen(&on_link, &reject, &two).unwrap_err().to_string();
+        assert!(refused.contains("eth0, docker0"), "{refused}");
+        assert!(chosen("", "", &[lo, down]).is_err());
+        assert!(chosen(&routed, "", &[interface(3, "docker0")]).unwrap_err().to_string().contains("eth0"));
+    }
 
     #[test]
     fn lifecycle_lines_name_the_controller_and_session() {
