@@ -54,9 +54,9 @@ non-Zigbee deadbands as well as Zigbee's usual range.
 In Auto, a standard Zigbee fan reports its selected mode but not the speed it
 currently chooses. Matter PercentSetting is therefore null; PercentCurrent is
 unavailable rather than invented. Manual percentages remain quantized to the
-physical sequence: a requested percentage selects the mode whose range holds it,
-and once the fan confirms that mode, both setting and current show the mode's own
-percentage. A controller's null percentage write changes nothing.
+physical sequence: a requested percentage selects the mode whose range holds it.
+Once the fan confirms that mode, PercentSetting shows the percentage asked for and
+PercentCurrent the mode's own. A controller's null percentage write changes nothing.
 
 ## Qualification and consumer limits
 

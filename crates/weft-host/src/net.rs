@@ -15,6 +15,7 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use weft_im::Status;
 use weft_im::engine::model::Endpoint;
 use weft_dnssd::linux::InterfaceInfo;
+use weft_node::app::fan_control::Fan;
 use weft_node::app::switch as sw;
 use weft_node::app::{DeviceCommand, Effect};
 use weft_node::factory::FactoryData;
@@ -125,8 +126,8 @@ enum Purpose {
     Startup,
     /// The setpoints and SystemMode the thermostat is to use.
     Thermostat,
-    /// The mode the fan is to run in.
-    Fan,
+    /// The setting the fan is to run at.
+    Fan(Fan),
     /// Identify.
     Identify,
     /// The valve closing as its open duration ran out.
@@ -458,9 +459,11 @@ impl Bridge {
                     self.give(node, path, v, now, now);
                 }
             }
-            // The fan runs in the mode it ran in.
-            Purpose::Fan if outcome.is_err() => {
-                if let Some(v) = self.given.remove(&(job.ep, 0x0202, 0)) {
+            Purpose::Fan(setting) => {
+                if outcome.is_ok() {
+                    self.fan_set(node, job.ep, setting);
+                // The fan runs in the mode it ran in.
+                } else if let Some(v) = self.given.remove(&(job.ep, 0x0202, 0)) {
                     self.give(node, (job.ep, 0x0202, 0), v, now, now);
                 }
             }
@@ -476,6 +479,20 @@ impl Bridge {
                 self.startup.insert(job.ep);
             }
             _ => {}
+        }
+    }
+
+    /// The fan is set as a client asked.
+    fn fan_set(&mut self, node: &mut N, ep: u16, setting: Fan) {
+        let Some(s) = self.served.get(&ep) else {
+            return;
+        };
+        let mode = self.given.get(&(ep, 0x0202, 0)).copied().flatten();
+        let now = Instant::now();
+        for (attribute, v) in fan_percents(s.kind, mode, setting) {
+            if let Err(e) = node.report_attribute(&s.key, 0x0202, attribute, Value::Unsigned(v.into()), now) {
+                eprintln!("Matter: endpoint {ep}: fan {attribute:#06x}: {e:?}");
+            }
         }
     }
 
@@ -552,11 +569,11 @@ impl Bridge {
                 })
                 .unwrap_or_default();
                 if ops.is_empty() {
-                    return;
+                    return self.fan_set(node, ep, *f);
                 }
                 return self.advance(
                     node,
-                    Job { ep, purpose: Purpose::Fan, ops: VecDeque::from(ops), permit: None, waiting: None },
+                    Job { ep, purpose: Purpose::Fan(*f), ops: VecDeque::from(ops), permit: None, waiting: None },
                 );
             }
             Effect::Thermostat(ref t) => {
@@ -754,6 +771,21 @@ fn value(path: AttributePath, v: Option<i64>, received: Instant, now: Instant) -
         (0x0300, _) if v < 0 => return None,
         _ => Value::Unsigned(v.max(0) as u64),
     })
+}
+
+/// The percents of a fan set as a client asked. It knows only the mode; the
+/// percent the client chose within that mode's range is its PercentSetting
+/// (App 4.4.6.3), the mode's share of full speed its PercentCurrent. None
+/// when the fan is in another `mode`, changed since.
+fn fan_percents(kind: Kind, mode: Option<i64>, setting: Fan) -> Vec<(u32, u8)> {
+    let (Kind::Fan(sequence), Some(percent)) = (kind, setting.percent) else {
+        return Vec::new();
+    };
+    if mode != Some(setting.mode.into()) {
+        return Vec::new();
+    }
+    let share = endpoints::fan_percent(sequence, setting.mode);
+    std::iter::once((2, percent)).chain(share.map(|p| (3, p))).collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1041,6 +1073,16 @@ mod tests {
         assert!(v((1, 0x0201, 0x0007), 40).is_none());
         assert!(matches!(v((1, 0x0204, 1), 3), Some(Value::Unsigned(3))));
         assert!(matches!(v((1, 0x002F, 0x0F), 1), Some(Value::Bool(true))));
+    }
+
+    #[test]
+    fn a_fan_keeps_the_percent_a_client_chose() {
+        let fan = Kind::Fan(matter_api::FanSequence::LowMediumHigh);
+        let set = |mode, percent| Fan { mode, percent, ..Default::default() };
+        assert_eq!(fan_percents(fan, Some(2), set(2, Some(64))), [(2, 64), (3, 66)]);
+        // Auto has no percent, and the fan may have been turned since.
+        assert!(fan_percents(fan, Some(5), set(5, None)).is_empty());
+        assert!(fan_percents(fan, Some(3), set(2, Some(64))).is_empty());
     }
 
     fn samples(values: &[(u32, Option<i64>, Instant)]) -> Samples {
