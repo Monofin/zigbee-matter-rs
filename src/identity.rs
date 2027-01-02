@@ -171,17 +171,22 @@ fn merge(old: Option<Ledger>, instance: &str, sources: &[Source]) -> Result<Ledg
     Ok(ledger)
 }
 
+/// Whether a Matter node has run here: Weft's files in `fabrics/weft`, or the
+/// `k_` files of the stack before it. Either needs an explicit adoption of the
+/// mapping, also after an interrupted or otherwise incomplete commissioning. The
+/// ledger is written before the node first starts, so a new instance has neither.
 fn has_fabric_storage(dir: &Path) -> Result<bool> {
-    let entries = match fs::read_dir(dir.join("fabrics")) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e.into()),
-    };
-    for entry in entries {
-        // Any persisted stack key needs an explicit legacy mapping adoption.
-        // This also catches an interrupted or otherwise incomplete commissioning.
-        if entry?.file_name().to_string_lossy().starts_with("k_") {
-            return Ok(true);
+    let fabrics = dir.join("fabrics");
+    for (path, prefix) in [(fabrics.join("weft"), ""), (fabrics, "k_")] {
+        let entries = match fs::read_dir(path) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            if entry?.file_name().to_string_lossy().starts_with(prefix) {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -350,9 +355,17 @@ mod tests {
     #[test]
     fn legacy_fabrics_need_explicit_adoption_and_corruption_cannot_reset_the_ledger() -> Result<()>
     {
+        for file in ["k_0001", "weft/state.tlv", "weft/factory.tlv"] {
+            fabrics_need_adoption(file)?;
+        }
+        Ok(())
+    }
+    fn fabrics_need_adoption(file: &str) -> Result<()> {
         let dir = tempfile::tempdir()?;
-        fs::create_dir(dir.path().join("fabrics"))?;
-        fs::write(dir.path().join("fabrics/k_0001"), b"synthetic")?;
+        // An empty store is a new instance's.
+        fs::create_dir_all(dir.path().join("fabrics/weft"))?;
+        assert!(!has_fabric_storage(dir.path())?);
+        fs::write(dir.path().join("fabrics").join(file), b"synthetic")?;
         assert!(
             reconcile(
                 dir.path(),
