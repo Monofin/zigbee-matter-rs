@@ -40,8 +40,8 @@ fabric can use half, and eight group key sets per fabric including the identity
 protection key set.
 
 The scene projection covers OnOff, level, enhanced hue, XY and colour
-temperature. A scene of a light with only ordinary hue/saturation keeps its
-saturation but not its hue; see [colour-controls.md](colour-controls.md).
+temperature, and the ordinary hue of a light without enhanced hue in scenes it
+stores itself; see [colour-controls.md](colour-controls.md).
 
 The following light-profile gaps remain distinct from Groups and Scenes:
 

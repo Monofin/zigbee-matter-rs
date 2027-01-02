@@ -128,9 +128,9 @@ unclassified electrical current and uncalibrated motor speed remain the
 specific gaps in the field ledger. Their development cluster is diagnostic
 access, not evidence that ordinary HA or Apple clients can use them.
 
-The current schema cannot capture ordinary mode-0 hue in a standard Scene. Exact
-enhanced-hue, XY and CT scenes work; an ordinary HS scene keeps only its saturation.
-The [colour guide](colour-controls.md) explains the distinction. Legacy bare
+A standard Scene has no field for ordinary mode-0 hue. The bridge keeps it beside
+a scene it stores itself; one a controller writes field by field has only the
+saturation for such a light. Enhanced-hue, XY and CT scenes are exact. The [colour guide](colour-controls.md) explains the distinction. Legacy bare
 On/Off light/outlet profiles, including the Tuya indicator projections, still
 lack evidence for every mandatory Lighting service. Existing basic controls
 are preserved; the new ports' stricter admission is not global device-type

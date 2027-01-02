@@ -22,7 +22,7 @@ The Extended Color Light device type requires XY and colour temperature. A featu
 
 Scenes use the nine standard Color Control extension fields, including explicit defaults for unsupported fields. Weft stores and recalls them. A recall acts on the stored colour mode, or on XY when the light does not have that mode, and the bridge sends the matching colour command to the light. A colour field set that lacks a field is rejected. Scene records are fabric-scoped and persist across restart.
 
-The standard fields hold `EnhancedCurrentHue` but not ordinary `CurrentHue`. A light with ordinary hue/saturation and no enhanced hue therefore keeps only its saturation in a scene: recalling it restores the saturation and leaves the hue as it is. The earlier Matter stack kept the hue privately beside the scene; the bridge on Weft does not. Scenes in enhanced hue, XY and colour temperature restore their colour.
+The standard fields hold `EnhancedCurrentHue` but not ordinary `CurrentHue`. For a light with ordinary hue/saturation and no enhanced hue, StoreScene keeps the hue privately beside the scene, and CopyScene and RecallScene carry it. Controllers do not see it, so a scene that a controller writes with AddScene has no hue for such a light: recalling it restores the saturation and leaves the hue as it is. The same goes for a scene stored before the bridge kept the hue; store it again. A light with both is recalled in the hue mode it was stored in. Scenes in enhanced hue, XY and colour temperature restore their colour.
 
 References used for the implementation:
 
@@ -33,4 +33,4 @@ References used for the implementation:
 
 `qualification/color_fixtures.py` exercises the Matter front end with two independent commissioning fabrics and a deterministic serial peer. It includes controls, unsolicited reports, invalid sentinels, refusal, missing confirmation, per-fabric scenes, restart and dimmable plug Lighting services. These are software qualification cases, not evidence that a particular physical lamp or Apple Home build has been tested; the aggregate qualification report records which cases have actually run.
 
-`qualification/ordinary_hue_scenes.py` tests the private hue capture of the earlier Matter stack, which the current bridge does not have.
+`qualification/ordinary_hue_scenes.py` tests scenes stored in ordinary hue/saturation.

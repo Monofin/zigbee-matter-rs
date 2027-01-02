@@ -1383,7 +1383,7 @@ dependencies = [
 [[package]]
 name = "weft-cert"
 version = "0.1.0"
-source = "git+https://github.com/Monofin/weft?rev=d1409f7839085a18061352a92e6ed01ffd7de3ae#d1409f7839085a18061352a92e6ed01ffd7de3ae"
+source = "git+https://github.com/Monofin/weft?rev=ea107aa760a4b6e726889909c9e022394ecbedac#ea107aa760a4b6e726889909c9e022394ecbedac"
 dependencies = [
  "sha1",
  "weft-crypto",
@@ -1393,7 +1393,7 @@ dependencies = [
 [[package]]
 name = "weft-crypto"
 version = "0.1.0"
-source = "git+https://github.com/Monofin/weft?rev=d1409f7839085a18061352a92e6ed01ffd7de3ae#d1409f7839085a18061352a92e6ed01ffd7de3ae"
+source = "git+https://github.com/Monofin/weft?rev=ea107aa760a4b6e726889909c9e022394ecbedac#ea107aa760a4b6e726889909c9e022394ecbedac"
 dependencies = [
  "aes",
  "ccm",
@@ -1412,7 +1412,7 @@ dependencies = [
 [[package]]
 name = "weft-dnssd"
 version = "0.1.0"
-source = "git+https://github.com/Monofin/weft?rev=d1409f7839085a18061352a92e6ed01ffd7de3ae#d1409f7839085a18061352a92e6ed01ffd7de3ae"
+source = "git+https://github.com/Monofin/weft?rev=ea107aa760a4b6e726889909c9e022394ecbedac#ea107aa760a4b6e726889909c9e022394ecbedac"
 dependencies = [
  "socket2",
  "weft-crypto",
@@ -1440,7 +1440,7 @@ dependencies = [
 [[package]]
 name = "weft-im"
 version = "0.1.0"
-source = "git+https://github.com/Monofin/weft?rev=d1409f7839085a18061352a92e6ed01ffd7de3ae#d1409f7839085a18061352a92e6ed01ffd7de3ae"
+source = "git+https://github.com/Monofin/weft?rev=ea107aa760a4b6e726889909c9e022394ecbedac#ea107aa760a4b6e726889909c9e022394ecbedac"
 dependencies = [
  "weft-message",
  "weft-tlv",
@@ -1449,7 +1449,7 @@ dependencies = [
 [[package]]
 name = "weft-message"
 version = "0.1.0"
-source = "git+https://github.com/Monofin/weft?rev=d1409f7839085a18061352a92e6ed01ffd7de3ae#d1409f7839085a18061352a92e6ed01ffd7de3ae"
+source = "git+https://github.com/Monofin/weft?rev=ea107aa760a4b6e726889909c9e022394ecbedac#ea107aa760a4b6e726889909c9e022394ecbedac"
 dependencies = [
  "weft-crypto",
 ]
@@ -1457,7 +1457,7 @@ dependencies = [
 [[package]]
 name = "weft-node"
 version = "0.1.0"
-source = "git+https://github.com/Monofin/weft?rev=d1409f7839085a18061352a92e6ed01ffd7de3ae#d1409f7839085a18061352a92e6ed01ffd7de3ae"
+source = "git+https://github.com/Monofin/weft?rev=ea107aa760a4b6e726889909c9e022394ecbedac#ea107aa760a4b6e726889909c9e022394ecbedac"
 dependencies = [
  "log",
  "nix 0.32.0",
@@ -1478,7 +1478,7 @@ dependencies = [
 [[package]]
 name = "weft-onboarding"
 version = "0.1.0"
-source = "git+https://github.com/Monofin/weft?rev=d1409f7839085a18061352a92e6ed01ffd7de3ae#d1409f7839085a18061352a92e6ed01ffd7de3ae"
+source = "git+https://github.com/Monofin/weft?rev=ea107aa760a4b6e726889909c9e022394ecbedac#ea107aa760a4b6e726889909c9e022394ecbedac"
 dependencies = [
  "qrcode",
  "weft-crypto",
@@ -1488,7 +1488,7 @@ dependencies = [
 [[package]]
 name = "weft-session"
 version = "0.1.0"
-source = "git+https://github.com/Monofin/weft?rev=d1409f7839085a18061352a92e6ed01ffd7de3ae#d1409f7839085a18061352a92e6ed01ffd7de3ae"
+source = "git+https://github.com/Monofin/weft?rev=ea107aa760a4b6e726889909c9e022394ecbedac#ea107aa760a4b6e726889909c9e022394ecbedac"
 dependencies = [
  "weft-cert",
  "weft-crypto",
@@ -1500,7 +1500,7 @@ dependencies = [
 [[package]]
 name = "weft-tlv"
 version = "0.1.0"
-source = "git+https://github.com/Monofin/weft?rev=d1409f7839085a18061352a92e6ed01ffd7de3ae#d1409f7839085a18061352a92e6ed01ffd7de3ae"
+source = "git+https://github.com/Monofin/weft?rev=ea107aa760a4b6e726889909c9e022394ecbedac#ea107aa760a4b6e726889909c9e022394ecbedac"
 
 [[package]]
 name = "windows-link"
