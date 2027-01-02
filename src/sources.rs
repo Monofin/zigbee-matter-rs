@@ -492,6 +492,8 @@ impl Routes {
                         | Kind::SmokeAlarm
                         | Kind::CoAlarm
                         | Kind::Occupancy(_) => {
+                            // Any frame shows the sensor awake (see `first_state`).
+                            wanted.extend(servers.iter().map(|&cluster| (s.endpoint, cluster)));
                             ensure!(
                                 s.phase == crate::meter::Phase::A
                                     || s.kind.meter().is_some() && s.tuya.is_none(),
@@ -1061,6 +1063,20 @@ impl Routes {
         };
         crate::emulation::Emulation::key(peer, None)
     }
+    /// What to ask the sensor behind `id` for its state, if it reports only
+    /// changes and has an attribute that holds it. A motion sensor whose
+    /// profile decides when it clears is left to that profile.
+    pub fn first_state(&self, id: u16) -> Option<crate::first_state::Question> {
+        let kind = *self.kinds.get(&id)?;
+        if !matches!(kind, Kind::Contact | Kind::WaterLeak | Kind::SmokeAlarm | Kind::CoAlarm | Kind::Occupancy(_)) {
+            return None;
+        }
+        self.routes
+            .iter()
+            .filter(|&(_, &to)| to == id)
+            .map(|(&(ieee, ep, cluster), _)| crate::first_state::Question { peer: (ieee, ep), cluster, kind })
+            .find(|q| q.is_state() && self.motion.state_is_plain(q.peer))
+    }
     pub fn interested(&self, ep: u8, cl: u16) -> bool {
         self.wanted.contains(&(ep, cl)) || self.tuya.interested(ep, cl)
     }
@@ -1352,13 +1368,23 @@ fn colour_subset(
         && (!selected.startup_temperature || physical.startup_temperature)
 }
 
+/// Where the state of a sensor of this kind is kept once it is known.
+pub fn state_path(id: u16, kind: Kind) -> matter_frontend::AttributePath {
+    let attribute = match kind {
+        Kind::SmokeAlarm => 1,
+        Kind::CoAlarm => 2,
+        _ => 0,
+    };
+    (id, kind.cluster(), attribute)
+}
+
 /// The outer option rejects malformed values. The inner option represents a
 /// correctly typed Zigbee unknown, which must clear the previous measurement.
 /// A smoke or CO alarm's IAS ZoneStatus (ZCL 8.2.2.2.1.3) as Smoke CO Alarm
 /// state (App 2.11.6): Alarm1 is the detector's alarm, Critical while
 /// active; Battery is a low battery, a Warning; Trouble a hardware fault;
 /// Test the self-test in progress.
-fn alarm(id: u16, kind: Kind, status: u16) -> Vec<(matter_frontend::AttributePath, Option<i32>)> {
+pub(crate) fn alarm(id: u16, kind: Kind, status: u16) -> Vec<(matter_frontend::AttributePath, Option<i32>)> {
     let bit = |b: u16| i32::from(status & (1 << b) != 0);
     let state = if kind == Kind::SmokeAlarm { 1 } else { 2 };
     vec![

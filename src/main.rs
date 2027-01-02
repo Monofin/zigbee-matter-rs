@@ -13,6 +13,7 @@ mod dimming;
 mod emulation;
 mod fan;
 mod firmware;
+mod first_state;
 mod identification;
 mod identity;
 mod inputs;
@@ -746,6 +747,8 @@ async fn main() -> Result<()> {
         let pending_meters = std::cell::RefCell::new(std::collections::BTreeSet::new());
         // Device settings heard and writes in progress, across live inventory changes.
         let parameter_values = parameters::Shared::default();
+        // Sensors asked for a state they have not reported.
+        let first_state = std::rc::Rc::new(first_state::FirstState::default());
         let result = loop {
         let pass: Result<Option<Next>> = async {
         let (sources, routes) = (&current.0, &current.1);
@@ -954,9 +957,18 @@ async fn main() -> Result<()> {
                     continue;
                 }
                 parameters::retire(&parameter_values, ieee);
+                for &ep in endpoints { first_state.forget(ep); }
                 routes.tuya.reset(ieee);
                 routes.motion.reset(ieee, at);
                 tx.send_modify(|s| latest.borrow_mut().invalidate(s, endpoints.iter().copied(), at));
+            }
+        };
+        // A sensor whose state nobody has told: it listens now if it ever does.
+        let ask_first_state = |ep: u16| {
+            if let Some(question) = routes.first_state(ep)
+                && !tx.borrow().contains_key(&sources::state_path(ep, question.kind))
+            {
+                first_state.ask(ep, question);
             }
         };
         let handle_report = |report: &device_reports::Report| -> Result<()> {
@@ -1075,6 +1087,9 @@ async fn main() -> Result<()> {
                     }
                 });
             }
+            for &ep in peer_endpoints.get(&report.ieee).into_iter().flatten() {
+                ask_first_state(ep);
+            }
             emulated_sync();
             Ok(())
         };
@@ -1094,6 +1109,14 @@ async fn main() -> Result<()> {
             }
             handle_report(report)
         };
+        // A sensor just paired has usually been heard moments ago.
+        if let Some(reloaded) = &reloaded {
+            for &ep in &reloaded.fresh {
+                if endpoint_peers.get(&ep).is_some_and(|&ieee| directory.mesh().heard(ieee).is_some()) {
+                    ask_first_state(ep);
+                }
+            }
+        }
         let receive = async {
             // After a live inventory change only endpoints with new sources are read.
             let mut startup = match &reloaded {
@@ -1266,6 +1289,15 @@ async fn main() -> Result<()> {
                         {
                             transitions.insert((ep, refresh::Function::Alive), now);
                         }
+                    }
+                }
+                for (ep, ieee, states) in first_state.answers() {
+                    // A report may have come meanwhile, or another device have the endpoint.
+                    if endpoint_peers.get(&ep) == Some(&ieee) {
+                        tx.send_modify(|s| {
+                            let mut latest = latest.borrow_mut();
+                            for o in states { latest.merge(s, ep, o); }
+                        });
                     }
                 }
                 let ready = std::mem::take(&mut *reacquired.borrow_mut());
@@ -2434,6 +2466,7 @@ async fn main() -> Result<()> {
                 // afresh; the rest keep their values, timers and schedules.
                 let now = Instant::now();
                 tx.send_modify(|s| latest.borrow_mut().forget(s, next.replaced.iter().copied(), now));
+                for &ep in &next.replaced { first_state.forget(ep); }
                 transitions.retain(|(ep, _), _| !next.replaced.contains(ep));
                 pending_reads.retain(|(ep, _)| !next.replaced.contains(ep));
                 meter_due.retain(|(ep, _, _), _| !next.replaced.contains(ep));

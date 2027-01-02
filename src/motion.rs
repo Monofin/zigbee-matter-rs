@@ -231,6 +231,15 @@ impl Motion {
         Ok(())
     }
 
+    /// Whether this device's state is its zone's alarm bit or its occupancy
+    /// as it stands, with no hold or vendor message behind it.
+    pub fn state_is_plain(&self, device: (u64, u8)) -> bool {
+        self.peers
+            .borrow()
+            .get(&device)
+            .is_none_or(|peer| matches!(peer.decoder, Decoder::Ias { pulse: false }))
+    }
+
     pub fn add_lux(&mut self, device: (u64, u8), lux: Lux) -> Result<()> {
         anyhow::ensure!(
             !self.lux.get_mut().contains_key(&device),
