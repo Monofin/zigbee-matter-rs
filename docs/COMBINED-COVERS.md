@@ -1,5 +1,12 @@
 # Lift and tilt on one Window Covering endpoint
 
+> **Results from the earlier Matter stack.** The bridge moved to
+> [Weft](https://github.com/Monofin/weft) on 19 December 2026. The native
+> two-fabric runs recorded here were made before that, and the suite does not
+> run against the current bridge ([why](../README.md#qualifying-a-migration)).
+> They still describe the Zigbee side; they are not evidence for the current
+> Matter side.
+
 An interviewed Zigbee `Tilt Blind - Lift and Tilt` (type 8) can expose one
 standard Matter Window Covering endpoint with Lift, Tilt, PositionAwareLift
 and PositionAwareTilt (FeatureMap `0x17`). Both closed-loop flags, both current
@@ -32,9 +39,10 @@ both axes.
 There is a protocol information limit. Zigbee Shade Configuration provides one
 adjusting flag and one direction flag. On a two-axis motor these cannot identify
 whether lift, tilt or both are moving. A not-adjusting report supports Stopped;
-an adjusting report makes Matter OperationalStatus unavailable until sufficient
-evidence returns. The bridge neither copies global motion into both axes nor
-uses the reserved Matter motion encoding as an unknown value. Positions remain
+an adjusting report leaves the motion unknown to the bridge. Matter
+OperationalStatus cannot say so: the Matter node then works it out from each
+axis's target and current position. The bridge neither copies global motion into
+both axes nor uses the reserved Matter motion encoding as an unknown value. Positions remain
 independently readable; a Zigbee null percentage explicitly clears only its own
 axis. Full per-axis motion indication needs a reviewed device-specific source.
 

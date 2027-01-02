@@ -1,5 +1,12 @@
 # Standard-interface qualification
 
+> **Results from the earlier Matter stack.** The bridge moved to
+> [Weft](https://github.com/Monofin/weft) on 19 December 2026. The native
+> two-fabric runs recorded here were made before that, and the suite does not
+> run against the current bridge ([why](../README.md#qualifying-a-migration)).
+> They still describe the Zigbee side; they are not evidence for the current
+> Matter side.
+
 The device profiles supply meaning, units, ranges, choices and wire encoding.
 The frontend exposes standard Matter clusters where those meanings fit. Its
 Mode Select, radar, battery and electrical measurement handlers are reusable
@@ -122,7 +129,7 @@ specific gaps in the field ledger. Their development cluster is diagnostic
 access, not evidence that ordinary HA or Apple clients can use them.
 
 The current schema cannot capture ordinary mode-0 hue in a standard Scene. Exact
-enhanced-hue, XY and CT scenes work; ordinary HS scene capture/recall is rejected.
+enhanced-hue, XY and CT scenes work; an ordinary HS scene keeps only its saturation.
 The [colour guide](colour-controls.md) explains the distinction. Legacy bare
 On/Off light/outlet profiles, including the Tuya indicator projections, still
 lack evidence for every mandatory Lighting service. Existing basic controls

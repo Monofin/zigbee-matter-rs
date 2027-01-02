@@ -1,5 +1,12 @@
 # Standard fan and heating thermostat projections
 
+> **Results from the earlier Matter stack.** The bridge moved to
+> [Weft](https://github.com/Monofin/weft) on 19 December 2026. The native
+> two-fabric runs recorded here were made before that, and the suite does not
+> run against the current bridge ([why](../README.md#qualifying-a-migration)).
+> They still describe the Zigbee side; they are not evidence for the current
+> Matter side.
+
 These projections use standard Zigbee attributes, the shared coordinator transaction path,
 and Matter handlers. They do not call MQTT, Home Assistant, or an external heating controller.
 A successful control response requires a correlated Zigbee readback. An uncertain write is
@@ -12,13 +19,13 @@ a compatible typed `FanMode`, and an Identify server. The projected Fan device a
 host-side Matter Groups support. Three manual modes map to Off/Low/Medium/High;
 two manual modes map to Off/Low/High.
 
-The mandatory Matter percent interface uses contiguous mode ranges from the pinned Matter
-implementation. An exact PercentSetting request is retained across bridge restart. PercentCurrent
+The mandatory Matter percent interface uses contiguous mode ranges. A PercentSetting request
+selects the mode whose range holds it; the exact percentage is not kept. PercentCurrent
 is the canonical percentage of the confirmed discrete mode, not a claim of measured RPM or an
-arbitrary requested percentage. A different externally reported mode replaces the prior intent.
+arbitrary requested percentage.
 Unknown/expired mode evidence is not presented as a current speed. There is no startup motor command.
 
-AUTO, variable speed, Step, oscillation, direction and wind features are not advertised. In
+This manual profile does not advertise AUTO; the [standard climate ports](STANDARD-CLIMATE.md) add it for the sequences that have it. Variable speed, Step, oscillation, direction and wind features are not advertised. In
 particular, a Zigbee automatic mode alone does not establish the operating speed required by
 Matter PercentCurrent. Manufacturer-specific fan controls require separate adapters.
 
@@ -63,5 +70,5 @@ suite must also run with the shared Groups, identity and persistence implementat
   (especially percent mapping 4.4.6.3 and actual current speed 4.4.6.4).
 - [Matter Device Library 1.3](https://csa-iot.org/wp-content/uploads/2024/05/matter-1-3-device-library-specification.pdf):
   Thermostat 9.1 and Fan 9.2, including Identify and Groups conformance.
-- The pinned Matter generated definitions and Zigbee ZCL type catalogue supply identifiers,
+- Weft's cluster definitions and the Zigbee ZCL type catalogue supply identifiers,
   wire types and enum values. No specification document is included in this repository.

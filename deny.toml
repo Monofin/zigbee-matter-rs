@@ -8,10 +8,6 @@ exceptions = [
     # Mozilla's certificate authorities as data, for firmware downloads.
     { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
     { crate = "serialport", allow = ["MPL-2.0"] },
-    # Matter IDL generator and its build-time parser helpers.
-    { crate = "nom-supreme@0.8.0", allow = ["MPL-2.0"] },
-    { crate = "brownstone@3.0.0", allow = ["MPL-2.0"] },
-    { crate = "indent_write@2.2.0", allow = ["MPL-2.0"] },
 ]
 
 [sources]

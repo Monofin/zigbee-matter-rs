@@ -1,5 +1,12 @@
 # Colour controls and dimmable outlets
 
+> **Results from the earlier Matter stack.** The bridge moved to
+> [Weft](https://github.com/Monofin/weft) on 19 December 2026. The native
+> two-fabric runs recorded here were made before that, and the suite does not
+> run against the current bridge ([why](../README.md#qualifying-a-migration)).
+> They still describe the Zigbee side; they are not evidence for the current
+> Matter side.
+
 An interviewed colour endpoint supplies its Zigbee ColorCapabilities. The bridge exposes ordinary hue/saturation, native enhanced hue, XY and colour-temperature features independently. Enhanced hue requires the physical capability bit and ordinary hue/saturation; colour-loop capability is not advertised. Temperature bounds, the level-coupling limit and startup behaviour require evidence from the same endpoint. The mandatory coupling limit is read from the device and invalidates on an unknown report; it is never substituted with the gamut minimum. The CT feature is admitted only with its required physical startup support.
 
 | Interface | Behaviour |
@@ -13,11 +20,9 @@ An interviewed colour endpoint supplies its Zigbee ColorCapabilities. The bridge
 
 The Extended Color Light device type requires XY and colour temperature. A feature-bearing implementation must not select that descriptor for an HS-only or XY-only endpoint. Feature bits and device types are validated separately.
 
-Scenes use the nine standard Color Control extension fields, including explicit defaults for unsupported fields. Recall acts only on the selected colour mode and confirms the active coordinates, mode and transition timer from its own physical readback. A CT-only endpoint uses the invariant mode 2, without requiring a nonexistent physical mode read. Missing values, malformed tuples and unknown confirmation cannot be treated as successful restoration. Scene records are fabric-scoped and persist across restart.
+Scenes use the nine standard Color Control extension fields, including explicit defaults for unsupported fields. Weft stores and recalls them. A recall acts on the stored colour mode, or on XY when the light does not have that mode, and the bridge sends the matching colour command to the light. A colour field set that lacks a field is rejected. Scene records are fabric-scoped and persist across restart.
 
-Ordinary `StoreScene` captures the exact confirmed hue privately beside the standard nine-field tuple. Recall uses an ordinary Hue/Saturation command and verifies the resulting hue, saturation, mode and timer. The supplement is bounded, fabric-scoped, copied and persisted with the scene; replacing a record with `AddScene` discards the old supplement. `ViewScene` never publishes an invented `CurrentHue` scene field or translates ordinary hue into a device-specific enhanced gamut index.
-
-Revision 9 still cannot transfer an exact ordinary-hue scene through a `ViewScene`/`AddScene` round trip to a different bridge: its standard fields omit ordinary `CurrentHue`. An incoming mode-0 tuple without this bridge's private capture is rejected before any physical command. This is a wire-format limitation, distinct from exact local capture/recall, and is not described as interoperable scene export. The future `CurrentHue-scenable` refinement is outside the pinned schema.
+The standard fields hold `EnhancedCurrentHue` but not ordinary `CurrentHue`. A light with ordinary hue/saturation and no enhanced hue therefore keeps only its saturation in a scene: recalling it restores the saturation and leaves the hue as it is. The earlier Matter stack kept the hue privately beside the scene; the bridge on Weft does not. Scenes in enhanced hue, XY and colour temperature restore their colour.
 
 References used for the implementation:
 
@@ -28,4 +33,4 @@ References used for the implementation:
 
 `qualification/color_fixtures.py` exercises the Matter front end with two independent commissioning fabrics and a deterministic serial peer. It includes controls, unsolicited reports, invalid sentinels, refusal, missing confirmation, per-fabric scenes, restart and dimmable plug Lighting services. These are software qualification cases, not evidence that a particular physical lamp or Apple Home build has been tested; the aggregate qualification report records which cases have actually run.
 
-`qualification/ordinary_hue_scenes.py` adds exact ordinary-hue capture and recall on both fabrics, restart and copy, replacement cleanup, duplicate-field handling, legal scene zero in a nonzero group and missing confirmation. It is a software qualification fixture, with execution status recorded by the aggregate run.
+`qualification/ordinary_hue_scenes.py` tests the private hue capture of the earlier Matter stack, which the current bridge does not have.

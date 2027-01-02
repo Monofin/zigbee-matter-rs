@@ -1,5 +1,12 @@
 # Standard climate ports
 
+> **Results from the earlier Matter stack.** The bridge moved to
+> [Weft](https://github.com/Monofin/weft) on 19 December 2026. The native
+> two-fabric runs recorded here were made before that, and the suite does not
+> run against the current bridge ([why](../README.md#qualifying-a-migration)).
+> They still describe the Zigbee side; they are not evidence for the current
+> Matter side.
+
 The thermostat and fan ports use the physical Zigbee endpoint's standard
 attributes. They do not import MQTT state, schedules, vendor mode names, or a
 house-wide heating controller.
@@ -47,9 +54,9 @@ non-Zigbee deadbands as well as Zigbee's usual range.
 In Auto, a standard Zigbee fan reports its selected mode but not the speed it
 currently chooses. Matter PercentSetting is therefore null; PercentCurrent is
 unavailable rather than invented. Manual percentages remain quantized to the
-physical sequence; a confirmed manual mode retains the requested percentage
-inside that range for both setting and current. A null percentage write is accepted only while already in
-Auto, following the pinned Matter implementation's state constraint.
+physical sequence: a requested percentage selects the mode whose range holds it,
+and once the fan confirms that mode, both setting and current show the mode's own
+percentage. A controller's null percentage write changes nothing.
 
 ## Qualification and consumer limits
 
@@ -85,6 +92,6 @@ and live client error handling remain separate limits.
 
 ## References
 
-- [Pinned Matter IDL](https://github.com/project-chip/rs-matter/blob/caeeff5835ed31af12b36da3146ac55c751535c8/rs-matter-codegen/src/idl/parser/controller-clusters-V1.6.0.0.matter)
+- [Matter 1.6 Thermostat data model](https://github.com/project-chip/connectedhomeip/blob/master/data_model/1.6/clusters/Thermostat.xml)
 - [CSA Matter 1.4.2 application clusters](https://csa-iot.org/wp-content/uploads/2025/08/3-27350_matter-1-4-2-adopted-application-cluster-specification.pdf)
 - [NXP Zigbee Fan Control](https://mcuxpresso.nxp.com/mcuxsdk/25.12.00/html/middleware/wireless/zigbee/Docs/JNUG3132/Fan_Control_cluster/topics/fan_control_cluster.html)

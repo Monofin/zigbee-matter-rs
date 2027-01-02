@@ -1,5 +1,12 @@
 # Reviewed Tuya datapoint ports
 
+> **Results from the earlier Matter stack.** The bridge moved to
+> [Weft](https://github.com/Monofin/weft) on 19 December 2026. The native
+> two-fabric runs recorded here were made before that, and the suite does not
+> run against the current bridge ([why](../README.md#qualifying-a-migration)).
+> They still describe the Zigbee side; they are not evidence for the current
+> Matter side.
+
 The bridge imports `zigbee-devices::tuya::household::Device` from the locked
 shared library. That library owns manufacturer matching, DP numbers, wire types,
 scaling, alternate report commands and write encodings. `src/tuya.rs` translates
@@ -12,6 +19,21 @@ TS0601 by itself is not a match. `--describe` distinguishes standard projections
 development-API-only functions and unmapped fields. A development cluster path
 is not a consumer integration. A standard projection is not, by itself, proof of
 Apple Home or Home Assistant interoperability.
+
+## Not served on Weft
+
+Two kinds of endpoint described in this guide are refused when the bridge starts,
+because the Matter side does not serve them since the move to Weft. The reviewed
+decoders and the control code for them are still there.
+
+- **Reviewed Tuya outlets**: `state` of the metered switch, and `state_left` and
+  `state_right` of the double socket. Matter requires an outlet to have the OnOff
+  Lighting feature, and the bridge does not provide it for a Tuya datapoint.
+- **The diagnostic cluster** `0xFFF1FC00` (`device_configuration`), described under
+  [Additional configuration and diagnostic functions](#additional-configuration-and-diagnostic-functions).
+
+The other projections in the table below are served: power, energy, voltage and the
+Mode Select settings of the same devices included.
 
 ## Implemented functions
 
@@ -30,9 +52,9 @@ Apple Home or Home Assistant interoperability.
 | Both metered families | `voltage` | Electrical Power Measurement Voltage in mV, with independent calibration and co-located ActivePower |
 | Double socket | `child_lock` | Mode Select: unlocked/locked; does not pretend to be a door lock or outlet |
 | Legacy covers | `position`, open/close/stop, reversal | Standard Window Covering controls; target and arrival kept separate; [limitations](TUYA-COVERS.md) |
-| Metered switch | `state` | On/Off outlet with confirmed control |
+| Metered switch | `state` | On/Off outlet with confirmed control; [not served on Weft](#not-served-on-weft) |
 | Metered switch | `power` | Electrical Power Measurement, mW; configured accuracy |
-| Double socket | `state_left`, `state_right` | Two independently identified On/Off endpoints |
+| Double socket | `state_left`, `state_right` | Two independently identified On/Off endpoints; [not served on Weft](#not-served-on-weft) |
 | Double socket | `power`, `energy` | Shared Electrical Power/Energy Measurement, mW/mWh; configured accuracy |
 
 The source profiles cover `_TZE284_oitavov2`, `_TZE204_qasjif9e`,
@@ -108,8 +130,11 @@ operation waits. Ordinary source freshness applies independently to each value.
 
 ## Additional configuration and diagnostic functions
 
-The full diagnostic interface remains available in the typed development cluster `0xFFF1FC00`,
-revision 1, on a dedicated Bridged Node endpoint. They use the development/test VID, matching
+**The current bridge refuses this endpoint kind** ([not served on Weft](#not-served-on-weft)).
+This section records its design.
+
+The full diagnostic interface is the typed development cluster `0xFFF1FC00`,
+revision 1, on a dedicated Bridged Node endpoint. Its fields use the development/test VID, matching
 this prototype's attestation; these are not assigned production identifiers.
 This is a custom Matter API, **not an automatic Apple Home tile or HA entity**.
 Controllers need this cluster's schema to expose its settings and diagnostics.
@@ -207,7 +232,7 @@ The following fields still have no qualified standard consumer projection:
 | `countdown` | This is a delayed toggle, not OnWithTimedOff. Operational State could represent remaining duration, but DP 7's remaining-time, cancellation and restart reporting still need evidence; it would not supply the duration-setting control. |
 | `motor_speed` | The reviewed 0–255 scale has no established calibration to the three-level speed in Matter 1.6's provisional closure clusters, which HA 2026.11.3 does not consume. The existing Window Covering path has no equivalent speed control. |
 
-Fractional `fading_time` remains exact in the development API; the standard
+Fractional `fading_time` is exact only in the development API; the standard
 HoldTime view cannot represent it. These are explicit remaining consumer gaps,
 not functions considered complete because a private schema transports them.
 The [MG-ZG01W reference](https://www.zigbee2mqtt.io/devices/MG-ZG01W.html)
