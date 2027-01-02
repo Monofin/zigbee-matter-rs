@@ -575,6 +575,10 @@ fn configuration(mask: u32) -> vendor::VendorCluster {
     }
 }
 
+/// SceneTableSize of a light or outlet. Matter asks for at least 16 (App
+/// 1.4.8.1) and gives one fabric less than half (App 1.4.6), so 63 of these.
+const SCENE_SLOTS: u16 = 128;
+
 fn device(ep: u16, kind: Kind, features: &EndpointFeatures) -> Result<(Vec<(u32, u16)>, Device)> {
     let sensor = || {
         Device::new().with_identify(idf::Config {
@@ -595,7 +599,10 @@ fn device(ep: u16, kind: Kind, features: &EndpointFeatures) -> Result<(Vec<(u32,
                 features: if lighting { oo::feature::LT } else { 0 },
                 on: false,
             })
-            .with_scenes(scenes::Config::default())
+            .with_scenes(scenes::Config {
+                table_size: SCENE_SLOTS,
+                ..Default::default()
+            })
             .following_reports()
             .powered_by_application()
     };

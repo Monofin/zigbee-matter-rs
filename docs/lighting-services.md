@@ -18,7 +18,7 @@ type is complete, and are not approval for a house cutover.
   superseding an earlier recall; a full queue returns Busy.
 - The current scene is tracked separately for each endpoint and fabric. Any other
   change of state ends its SceneValid, and no scene is valid after a restart.
-- 16 scene slots per endpoint, of which one fabric can use seven.
+- 128 scene slots per endpoint, of which one fabric can use 63.
 - Scenes belong to their fabric and are removed with it.
 
 ## Evidence and remaining work

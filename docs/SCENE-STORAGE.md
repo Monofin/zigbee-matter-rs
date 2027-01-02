@@ -6,7 +6,8 @@ directory, beside the fabrics, access control and group memberships. The whole
 record is replaced atomically, so scenes cannot be out of step with the fabric or
 the group they belong to.
 
-- Each light or outlet has 16 scene slots, of which one fabric can use seven.
+- Each light or outlet has 128 scene slots, of which one fabric can use 63. A
+  slot takes space in the record only while it holds a scene.
 - A scene belongs to the fabric that made it. Removing the fabric removes its
   scenes, and removing a group removes the scenes of that group.
 - Which scene is current is not stored: after a restart no scene is valid until

@@ -231,7 +231,7 @@ records the earlier Matter stack.
 
 The bridge supports up to five Matter fabrics. It holds 4,000 group memberships,
 of which one fabric can use half, and eight group key sets per fabric including
-the fabric's own. Each light or outlet has 16 scene slots, of which one fabric
-can use seven. A recall sends the device the commands that set the scene's values.
+the fabric's own. Each light or outlet has 128 scene slots, of which one fabric
+can use 63. A recall sends the device the commands that set the scene's values.
 See [lighting services qualification](docs/lighting-services.md) for tested
 behaviour, persistence bounds and remaining profile limits.
