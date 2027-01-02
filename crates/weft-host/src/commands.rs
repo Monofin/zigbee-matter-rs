@@ -518,16 +518,18 @@ fn scene_color(
     c: &ColorEffect,
     (mask, overrides): (u8, u8),
 ) -> Option<ColorCommand> {
-    // The 8-bit hue of an EnhancedCurrentHue (App 3.2.7.1).
-    let hue8 = |h: u16| u8::try_from((u32::from(h) * 254).div_ceil(65536)).unwrap_or(254);
+    // The CurrentHue the node serves for an EnhancedCurrentHue (App
+    // 3.2.7.12): the nearest of 0 to 254 round the circle.
+    let hue8 = |h: u16| ((u32::from(h) * 254 + 32767) / 65535) as u8;
     Some(match *c {
         ColorEffect::HueSaturation {
             hue: Some(hue),
             saturation: Some(saturation),
+            enhanced,
             transition_ms,
         } => {
             let time = tenths(transition_ms);
-            if f.enhanced_hue {
+            if enhanced && f.enhanced_hue {
                 ColorCommand::EnhancedHueSaturation { hue, saturation, time, mask, overrides }
             } else {
                 ColorCommand::HueSaturation { hue: hue8(hue), saturation, time, mask, overrides }
@@ -536,10 +538,11 @@ fn scene_color(
         ColorEffect::HueSaturation {
             hue: Some(hue),
             saturation: None,
+            enhanced,
             transition_ms,
         } => {
             let time = tenths(transition_ms);
-            if f.enhanced_hue {
+            if enhanced && f.enhanced_hue {
                 ColorCommand::EnhancedHueTo { hue, direction: 0, time, mask, overrides }
             } else {
                 ColorCommand::HueTo { hue: hue8(hue), direction: 0, time, mask, overrides }
@@ -549,6 +552,7 @@ fn scene_color(
             hue: None,
             saturation: Some(saturation),
             transition_ms,
+            ..
         } => ColorCommand::SaturationTo {
             saturation,
             time: tenths(transition_ms),
@@ -758,6 +762,29 @@ mod tests {
                 Operation::Power(PowerCommand::On),
             ]
         ));
+    }
+
+    /// A scene's hue reaches the lamp in the mode it was stored in, and as
+    /// the CurrentHue that was shown: every one of them, to the unit.
+    #[test]
+    fn a_scene_s_hue_keeps_its_mode_and_value() {
+        let lamp = ColorFeatures {
+            hue_saturation: true,
+            enhanced_hue: true,
+            xy: false,
+            temperature: None,
+            startup_temperature: false,
+        };
+        let sent = |hue: u16, enhanced| {
+            let e = ColorEffect::HueSaturation { hue: Some(hue), saturation: Some(88), enhanced, transition_ms: 0 };
+            scene_color(lamp, &e, (1, 1))
+        };
+        for shown in 0..=254u8 {
+            // As Weft keeps a CurrentHue (App 3.2.7.12).
+            let hue = (f64::from(shown) * 65535.0 / 254.0).round() as u16;
+            assert!(matches!(sent(hue, false), Some(ColorCommand::HueSaturation { hue, .. }) if hue == shown));
+        }
+        assert!(matches!(sent(11264, true), Some(ColorCommand::EnhancedHueSaturation { hue: 11264, .. })));
     }
 
     #[test]

@@ -28,7 +28,7 @@ loss, every device quirk or controller UI behaviour.
 | Family | Implemented boundary | Remaining breadth |
 | --- | --- | --- |
 | Lights and outlets | Confirmed On/Off, Toggle once, level, HS/enhanced hue/XY/CT and dimmable sockets; required Lighting/Identify services verified from discovery | Weaker legacy command discovery, physical fade/effect qualification and device-specific power-on behaviours |
-| Groups and Scenes | Fabric-scoped group membership; 16 scene slots per endpoint, seven per fabric | Hue of ordinary-HS scenes; physical multicast/fade qualification and commissioning power interruption |
+| Groups and Scenes | Fabric-scoped group membership; 16 scene slots per endpoint, seven per fabric | Physical multicast/fade qualification and commissioning power interruption |
 | Environment and occupancy | Typed quantities, independent freshness/unknowns, composed environmental endpoints, interviewed occupancy technology and reviewed IAS, IKEA and Aqara PIR inputs | More hardware profiles; do not infer an occupancy technology from a model name |
 | Contact and leak | Typed IAS status; durable automatic enrollment and ownership reconciliation | Real sensor enrollment/rejoin qualification and broader IAS device classes |
 | Air measurements | Standard typed concentrations and reviewed PM2.5 units | Additional substances, manufacturer encodings, Air Quality summary semantics |
