@@ -172,12 +172,9 @@ docker run --rm --network none --read-only --user "$MATTER_UID:$MATTER_GID" \
   "$MATTER_IMAGE" --check-restore /state
 ```
 
-The check takes shared locks and validates every active endpoint against the identity ledger. It checks IAS allocations against the configured network, decodes the Matter node's factory data and saved state in `fabrics/weft`, and starts a node on them in memory, so the backup stays read-only.
+The check takes shared locks and validates every active endpoint against the identity ledger, as the bridge serves it. It checks IAS allocations against the configured network, decodes the Matter node's factory data and saved state in `fabrics/weft`, and starts a node on them in memory, so the backup stays read-only.
 
-Two limits apply at present:
-
-- The `fabrics` directory in the copy must have mode 0700, or the check fails with `restored fabric directory must be private`. A bridge started from the container image creates it with mode 0755. Run `chmod 700 "$BACKUP/fabrics"` on the copy first.
-- The check refuses some endpoints that the bridge serves normally: an electrical meter on an endpoint of its own, Mode Select, door locks and pumps. A message such as `electrical sensor without a calibrated meter` for one of these does not mean that the backup is damaged. Use `--check-config` to validate the endpoints.
+The state directory of the copy must be private (mode 0700). The mode of `fabrics` inside it does not matter: a bridge older than this check created it with mode 0755. A backup of an instance that never served Matter has no `fabrics/weft/state.tlv`, and the check refuses it as incomplete.
 
 The command reports the number of recovered fabrics. Compare the count to the controllers commissioned before backup. To prove that each controller still holds the matching credentials, reconnect each one and read an existing endpoint after the controlled restart.
 
