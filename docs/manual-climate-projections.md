@@ -20,7 +20,8 @@ host-side Matter Groups support. Three manual modes map to Off/Low/Medium/High;
 two manual modes map to Off/Low/High.
 
 The mandatory Matter percent interface uses contiguous mode ranges. A PercentSetting request
-selects the mode whose range holds it; the exact percentage is not kept. PercentCurrent
+selects the mode whose range holds it, and stands once the fan confirms that mode, until the fan
+changes to another. PercentCurrent
 is the canonical percentage of the confirmed discrete mode, not a claim of measured RPM or an
 arbitrary requested percentage.
 Unknown/expired mode evidence is not presented as a current speed. There is no startup motor command.
